@@ -69,12 +69,12 @@ export const config = {
   location: process.env.GOOGLE_CLOUD_LOCATION ?? 'global',
 
   models: {
-    live: process.env.MODEL_LIVE ?? 'gemini-3.5-flash-lite',
+    live: process.env.MODEL_LIVE || 'gemini-3.5-flash-lite',
     /** Also used by the roll-call check. */
-    digest: process.env.MODEL_DIGEST ?? 'gemini-3.5-flash-lite',
-    transcribe: process.env.MODEL_TRANSCRIBE ?? 'gemini-3.5-flash-lite',
-    identify: process.env.MODEL_IDENTIFY ?? 'gemini-3.8-flash',
-    minutes: process.env.MODEL_MINUTES ?? 'gemini-3.8-flash',
+    digest: process.env.MODEL_DIGEST || 'gemini-3.5-flash-lite',
+    transcribe: process.env.MODEL_TRANSCRIBE || 'gemini-3.5-flash-lite',
+    identify: process.env.MODEL_IDENTIFY || 'gemini-3.8-flash',
+    minutes: process.env.MODEL_MINUTES || 'gemini-3.8-flash',
   },
 
   gcsBucket: process.env.GCS_BUCKET || undefined,
