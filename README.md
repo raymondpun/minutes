@@ -243,8 +243,10 @@ Auto-Lock → Never**, and do not switch apps.
 ## Privacy
 
 - Audio goes to Vertex AI in **your** project. Not to a third-party SaaS.
-- The recording is deleted as soon as the minutes are drafted — locally and from
-  GCS. Transcript and minutes are kept.
+- The recording is kept for `RETAIN_AUDIO_DAYS` — 30 days by default, enforced by
+  the bucket — and then deleted. `0` deletes it as soon as the minutes are
+  drafted; `forever` never does. Transcript and minutes are always kept. See
+  [Retention](#retention).
 - The app makes you confirm you have told the room before it will start. You are
   recording colleagues; under the PDPO they are entitled to know what is being
   collected and why.
