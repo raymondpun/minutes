@@ -26,6 +26,9 @@ const server = spawn('node', ['dist/index.js'], {
     ...process.env,
     GOOGLE_CLOUD_PROJECT: 'smoke-test-project',
     GOOGLE_CLOUD_LOCATION: 'us-central1',
+    // An exported bucket must not reach the server under test. Empty rather than
+    // absent, so a .env cannot put it back.
+    GCS_BUCKET: '',
     PORT: String(PORT),
     DATA_DIR: DATA,
   },

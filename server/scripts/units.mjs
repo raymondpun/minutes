@@ -4,7 +4,7 @@
  */
 // config.js validates env at import time, so this must be set before the
 // dynamic imports below. No Vertex calls are made by these tests.
-process.env.GOOGLE_CLOUD_PROJECT ??= 'unit-test';
+process.env.GOOGLE_CLOUD_PROJECT = 'unit-test';
 
 const { spawnSync } = await import('node:child_process');
 const fs = await import('node:fs');
@@ -418,6 +418,12 @@ console.log('\n8. Model per stage');
         JSON.stringify(got),
       );
     }
+
+    // A blank line in .env, or an unset variable passed through by a deploy.
+    const blank = modelsWith(
+      Object.fromEntries(Object.keys(expected).map((s) => [`MODEL_${s.toUpperCase()}`, ''])),
+    );
+    check('empty MODEL_* variables fall back to the defaults', same(blank, expected), JSON.stringify(blank));
   } finally {
     fs.rmSync(cwd, { recursive: true, force: true });
   }

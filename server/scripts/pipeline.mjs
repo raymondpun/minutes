@@ -9,9 +9,11 @@
  * speaker labels forward, refusing a hallucinated speaker, and deciding whether
  * the result is confident enough to draft without stopping to ask.
  */
-process.env.GOOGLE_CLOUD_PROJECT ??= 'pipeline-test';
+// Assigned, not defaulted: nothing here may run against a real project.
+process.env.GOOGLE_CLOUD_PROJECT = 'pipeline-test';
 
 import fs from 'node:fs';
+import net from 'node:net';
 import os from 'node:os';
 import path from 'node:path';
 import { Writable } from 'node:stream';
@@ -26,8 +28,8 @@ for (const stage of ['LIVE', 'DIGEST', 'TRANSCRIBE', 'IDENTIFY', 'MINUTES']) {
 }
 
 const { __setGeneratorForTests, ai, generate } = await import('../dist/gemini.js');
-const { ThinkingLevel } = await import('@google/genai');
-const { File: GcsFile } = await import('@google-cloud/storage');
+const { ApiError, ThinkingLevel } = await import('@google/genai');
+const { Bucket: GcsBucket, File: GcsFile } = await import('@google-cloud/storage');
 const { buildTranscript } = await import('../dist/pipeline/transcribe.js');
 const { config } = await import('../dist/config.js');
 const { identifySpeakers, applySpeakerNames } = await import('../dist/pipeline/identify.js');
@@ -36,6 +38,27 @@ const { transcribeChunk } = await import('../dist/pipeline/live.js');
 const { buildDigest } = await import('../dist/pipeline/digest.js');
 const { checkRollCall } = await import('../dist/pipeline/rollcall.js');
 const store = await import('../dist/store.js');
+
+// Cloud Storage is off unless a test turns it on, whatever the machine exports.
+config.gcsBucket = undefined;
+/** Not a legal bucket name, so a call that escapes its stub cannot find one. */
+const FAKE_BUCKET = 'NOT A REAL BUCKET';
+
+/**
+ * Between tests, reaching the model at either level is an error rather than a
+ * real call.
+ */
+const noModel = async () => {
+  throw new Error('no model stub installed');
+};
+const noSdk = async () => {
+  throw new Error('SDK called outside withSdk');
+};
+function blockModelCalls() {
+  __setGeneratorForTests(noModel);
+  ai.models.generateContent = noSdk;
+}
+blockModelCalls();
 
 let failures = 0;
 function check(name, ok, detail = '') {
@@ -68,7 +91,6 @@ async function withSdk(respond, run) {
   const requests = [];
   const delays = [];
   const real = {
-    generateContent: ai.models.generateContent,
     setTimeout: globalThis.setTimeout,
     log: console.log,
     warn: console.warn,
@@ -90,7 +112,7 @@ async function withSdk(respond, run) {
   } catch (err) {
     error = err;
   } finally {
-    ai.models.generateContent = real.generateContent;
+    blockModelCalls();
     globalThis.setTimeout = real.setTimeout;
     console.log = real.log;
     console.warn = real.warn;
@@ -124,6 +146,12 @@ async function seedAudio(id, seconds) {
 }
 
 try {
+  check(
+    'no real project or bucket in reach',
+    config.projectId === 'pipeline-test' && config.gcsBucket === undefined,
+    `${config.projectId}, ${config.gcsBucket}`,
+  );
+
   /* ------------------------------------- segmented transcription stitching - */
 
   console.log('\n1. Segmented transcription (no GCS bucket)');
@@ -369,12 +397,9 @@ try {
       [['draft-minutes', 'model-for-minutes', MEDIUM, 65_536]],
     );
 
-    // Set rather than assumed: the two routes without a bucket come first, then
-    // the two with one.
-    const bucket = config.gcsBucket;
+    // The two routes without a bucket come first, then the two with one.
     const { createWriteStream, exists } = GcsFile.prototype;
     try {
-      config.gcsBucket = undefined;
       await seedAudio('2026-08-02-mod00001', 2);
       await asksFor(
         'final transcript, sent inline',
@@ -395,7 +420,7 @@ try {
       );
 
       // Cloud Storage, with the two calls that would reach it replaced.
-      config.gcsBucket = 'test-bucket';
+      config.gcsBucket = FAKE_BUCKET;
       GcsFile.prototype.createWriteStream = () =>
         new Writable({ write: (_chunk, _encoding, done) => done() });
       GcsFile.prototype.exists = async () => [true];
@@ -415,7 +440,7 @@ try {
         [['transcribe-archived', 'model-for-transcribe', MINIMAL, 65_536]],
       );
     } finally {
-      config.gcsBucket = bucket;
+      config.gcsBucket = undefined;
       Object.assign(GcsFile.prototype, { createWriteStream, exists });
     }
   }
@@ -457,6 +482,23 @@ try {
       JSON.stringify(omitted.requests[0]?.config),
     );
 
+    check(
+      'temperature 0 and the default cap when nothing else is asked for',
+      JSON.stringify(omitted.requests[0]?.config) ===
+        JSON.stringify({ temperature: 0, maxOutputTokens: 32_768 }),
+      JSON.stringify(omitted.requests[0]?.config),
+    );
+
+    const schema = { type: 'object', properties: { ok: { type: 'boolean' } } };
+    const structured = await send({ model: 'gemini-3.8-flash', responseSchema: schema });
+    all.push(...structured.requests);
+    check(
+      'a schema is sent, with JSON as the response type',
+      structured.requests[0]?.config.responseMimeType === 'application/json' &&
+        JSON.stringify(structured.requests[0].config.responseSchema) === JSON.stringify(schema),
+      JSON.stringify(structured.requests[0]?.config),
+    );
+
     // The old option. A caller still passing it must not get a budget through.
     const legacy = await send({ model: 'gemini-3.8-flash', thinkingBudget: 0 });
     all.push(...legacy.requests);
@@ -472,7 +514,7 @@ try {
     );
     all.push(...staged.requests);
     check(
-      'stages reach the SDK with a level their model accepts',
+      'MINIMAL stages are sent as LOW, like LOW ones, on a model that rejects MINIMAL',
       !staged.error &&
         staged.requests.map((r) => r.config.thinkingConfig?.thinkingLevel).join() ===
           [LOW, LOW, LOW].join(),
@@ -481,7 +523,7 @@ try {
 
     check(
       'thinkingBudget never sent',
-      all.length === 10 && all.every((r) => !JSON.stringify(r).includes('thinkingBudget')),
+      all.length === 11 && all.every((r) => !JSON.stringify(r).includes('thinkingBudget')),
       `${all.length} requests`,
     );
   }
@@ -518,6 +560,7 @@ try {
 
     for (const message of [
       '{"error":{"code":400,"message":"Input token count 150321 exceeds the limit"}}',
+      '{"code":400,"message":"limit of 1500 tokens"}',
       '{"error":{"code":403,"message":"Permission denied"}}',
     ]) {
       const { requests, error } = await withSdk(fails(message), () => call());
@@ -535,11 +578,39 @@ try {
       '503 Service Unavailable',
       'Deadline exceeded',
       'upstream timeout',
+      'The service is currently unavailable',
+      'The model is overloaded',
     ]) {
       const { requests, delays, error } = await withSdk(fails(message), () => call());
       check(
         `retried: ${message}`,
         requests.length === 4 && delays.join() === '2000,4000,8000' && Boolean(error),
+        `${requests.length} call(s), waits ${delays.join('/')}ms`,
+      );
+    }
+
+    // The SDK's own errors carry the HTTP status, which outranks the text.
+    const failsWith = (status, message) => () => {
+      throw new ApiError({ status, message });
+    };
+    for (const [status, message] of [
+      [400, '{"code":400,"message":"limit of 2,500 tokens"}'],
+      [400, 'deadline must be in the future'],
+      [403, 'Service unavailable in your country'],
+      [404, 'timeout 503 overloaded'],
+    ]) {
+      const { requests, error } = await withSdk(failsWith(status, message), () => call());
+      check(
+        `not retried: status ${status}, ${message}`,
+        requests.length === 1 && Boolean(error),
+        `${requests.length} call(s)`,
+      );
+    }
+    for (const status of [429, 500, 502, 503, 504]) {
+      const { requests, delays } = await withSdk(failsWith(status, 'Something went wrong'), () => call());
+      check(
+        `retried: status ${status}, whatever the text`,
+        requests.length === 4 && delays.join() === '2000,4000,8000',
         `${requests.length} call(s), waits ${delays.join('/')}ms`,
       );
     }
@@ -554,11 +625,132 @@ try {
       `${recovered.requests.length} call(s), ${recovered.result}`,
     );
   }
+
+  /* ----------------------------------------------- failure and restart --- */
+
+  console.log('\n9. A failed meeting across a cold start');
+  {
+    check(
+      'the SDK stays blocked after withSdk',
+      ai.models.generateContent === noSdk,
+    );
+    const escaped = await generate({ model: 'm', label: 'x', parts: [] }).catch((e) => e.message);
+    check('and so does the generator', escaped === 'no model stub installed', String(escaped));
+
+    // The real server, booted twice against a bucket held in memory. Only the
+    // local disk is lost between the two, as on Cloud Run.
+    const bucket = new Map();
+    const proto = GcsFile.prototype;
+    const real = {
+      save: proto.save,
+      exists: proto.exists,
+      download: proto.download,
+      getFiles: GcsBucket.prototype.getFiles,
+      error: console.error,
+      warn: console.warn,
+      log: console.log,
+    };
+    const idT = '2026-08-02-fail0001';
+    const metaName = (id) => `meetings/${id}/meta.json`;
+    const stored = (id) => JSON.parse(bucket.get(metaName(id)));
+    const until = async (done) => {
+      for (let i = 0; i < 100 && !done(); i++) await new Promise((r) => setTimeout(r, 20));
+      return done();
+    };
+    const freePort = () =>
+      new Promise((resolve) => {
+        const probe = net.createServer().listen(0, '127.0.0.1', () => {
+          const { port } = probe.address();
+          probe.close(() => resolve(port));
+        });
+      });
+    /** A cold start: its own copy of the server module, on its own port. */
+    let boots = 0;
+    const coldStart = async () => {
+      config.port = await freePort();
+      const base = `http://127.0.0.1:${config.port}/api/meetings`;
+      await import(`../dist/index.js?boot=${++boots}`);
+      // Answered only once the index is restored.
+      const list = await (await fetch(base)).json();
+      return { base, list };
+    };
+
+    try {
+      config.gcsBucket = FAKE_BUCKET;
+      proto.save = async function (contents) {
+        bucket.set(this.name, Buffer.from(contents));
+      };
+      proto.exists = async function () {
+        return [bucket.has(this.name)];
+      };
+      proto.download = async function () {
+        return [bucket.get(this.name)];
+      };
+      GcsBucket.prototype.getFiles = async function () {
+        return [[...bucket.keys()].filter((n) => n.endsWith('/meta.json')).map((n) => this.file(n))];
+      };
+      console.log = console.warn = console.error = () => {};
+
+      // A meeting cut off while transcribing.
+      {
+        const meta = {
+          id: idT, status: 'transcribing', title: 'T', createdAt: '2026-08-02T00:00:00Z',
+          expectedAttendees: [], apologies: [], agenda: [], pauses: [],
+        };
+        bucket.set(metaName(idT), Buffer.from(JSON.stringify(meta)));
+        bucket.set(`meetings/${idT}/audio.wav`, Buffer.alloc(44));
+      }
+
+      const failing = stub([
+        () => {
+          throw new Error('model says no');
+        },
+      ]);
+      await coldStart();
+      await until(() => stored(idT).status === 'failed');
+      const resumed = failing.map((c) => c.label).sort().join();
+      const first = stored(idT);
+
+      fs.rmSync(path.join(DATA, 'meetings', idT), { recursive: true });
+      failing.length = 0;
+      const second = await coldStart();
+      await new Promise((r) => setTimeout(r, 200)); // The stall scan is not awaited by the list.
+      const listed = second.list.find((m) => m.id === idT)?.status;
+      const paidAgain = failing.length;
+
+      // And the button on the failed meeting, which is all that is left to do.
+      const retry = stub([{ segments: [{ start: 0, end: 1, speaker: 'Speaker 1', text: 'x' }] }, { speakers: [] }]);
+      const response = await fetch(`${second.base}/${idT}/retranscribe`, { method: 'POST' });
+      await until(() => stored(idT).status === 'awaiting_speakers');
+      const retried = retry.map((c) => c.label).join();
+
+      console.log = real.log;
+      check('the stalled transcription was resumed', resumed === 'transcribe-archived', resumed);
+      check(
+        'failed transcription recorded in the bucket',
+        first.status === 'failed' && first.error === 'model says no',
+        `${first.status}: ${first.error}`,
+      );
+      check('still failed after a cold start', listed === 'failed', String(listed));
+      check('and not run again', paidAgain === 0, `${paidAgain} model call(s)`);
+      check('retry is accepted on the restored meeting', response.status === 200, `${response.status}`);
+      check(
+        'and runs it from the archived recording',
+        retried === 'transcribe-archived,identify-speakers' && stored(idT).status === 'awaiting_speakers',
+        `${retried} -> ${stored(idT).status}`,
+      );
+    } finally {
+      Object.assign(console, { log: real.log, warn: real.warn, error: real.error });
+      config.gcsBucket = undefined;
+      Object.assign(proto, { save: real.save, exists: real.exists, download: real.download });
+      GcsBucket.prototype.getFiles = real.getFiles;
+    }
+  }
 } catch (err) {
   console.error('\nFATAL', err);
   failures++;
 } finally {
-  __setGeneratorForTests(undefined);
+  blockModelCalls();
   fs.rmSync(DATA, { recursive: true, force: true });
 }
 
