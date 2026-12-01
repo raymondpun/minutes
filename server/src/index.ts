@@ -638,6 +638,9 @@ async function runTranscription(id: string): Promise<void> {
   } catch (err) {
     console.error(`[pipeline] transcription failed for ${id}:`, err);
     await store.fail(id, err);
+    // Or the bucket still says "transcribing", and every cold start resumes it
+    // and pays for the whole transcription again.
+    await archive(id);
   } finally {
     running.delete(id);
   }

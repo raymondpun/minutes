@@ -1,3 +1,4 @@
+import { ThinkingLevel } from '@google/genai';
 import { config } from '../config.js';
 import { audioPart, generateJson } from '../gemini.js';
 import { uploadAudioFromFile } from '../gcs.js';
@@ -59,9 +60,9 @@ export async function buildTranscript(
         ],
         responseSchema: TRANSCRIPT_SCHEMA,
         maxOutputTokens: 65_536,
-        // Transcription is perception, not reasoning. Uncapped, the model can
+        // Transcription is perception, not reasoning. Unchecked, the model can
         // think for minutes and starve the transcript of output tokens.
-        thinkingBudget: 0,
+        thinkingLevel: ThinkingLevel.MINIMAL,
       });
       return normalise(result.segments ?? [], 0);
     }
@@ -99,9 +100,9 @@ export async function buildTranscript(
       ],
       responseSchema: TRANSCRIPT_SCHEMA,
       maxOutputTokens: 65_536,
-      // Transcription is perception, not reasoning. Uncapped, the model can
+      // Transcription is perception, not reasoning. Unchecked, the model can
       // think for minutes and starve the transcript of output tokens.
-      thinkingBudget: 0,
+      thinkingLevel: ThinkingLevel.MINIMAL,
     });
     return normalise(result.segments ?? [], 0);
   }
@@ -125,9 +126,9 @@ export async function buildTranscript(
       ],
       responseSchema: TRANSCRIPT_SCHEMA,
       maxOutputTokens: 65_536,
-      // Transcription is perception, not reasoning. Uncapped, the model can
+      // Transcription is perception, not reasoning. Unchecked, the model can
       // think for minutes and starve the transcript of output tokens.
-      thinkingBudget: 0,
+      thinkingLevel: ThinkingLevel.MINIMAL,
     });
     return normalise(result.segments ?? [], 0);
   }
@@ -180,9 +181,9 @@ export async function buildTranscript(
       ],
       responseSchema: TRANSCRIPT_SCHEMA,
       maxOutputTokens: 65_536,
-      // Transcription is perception, not reasoning. Uncapped, the model can
+      // Transcription is perception, not reasoning. Unchecked, the model can
       // think for minutes and starve the transcript of output tokens.
-      thinkingBudget: 0,
+      thinkingLevel: ThinkingLevel.MINIMAL,
     });
 
     // Clamp to the segment's own length. A model that reports a timestamp

@@ -1,7 +1,7 @@
 /**
  * Preflight check. Run this before you are in a room with people.
  *
- *   npm run check                      -- ~4 tiny calls, a fraction of a cent
+ *   npm run check                      -- a few tiny calls, a fraction of a cent
  *   npm run check -- recording.m4a     -- also run a real recording all the way
  *                                         through to drafted minutes
  *
@@ -54,8 +54,7 @@ if (!process.env.GOOGLE_CLOUD_PROJECT) {
 const { config } = await import('../dist/config.js');
 pass('project', config.projectId);
 pass('region', config.location);
-// Usually all four are the same model, so collapse them rather than printing
-// the same id four times.
+// If every stage uses the same model, print it once rather than repeating the id.
 const modelSet = [...new Set(Object.values(config.models))];
 pass(
   modelSet.length === 1 ? 'model' : 'models',
@@ -119,78 +118,128 @@ try {
 
 heading('3. Vertex AI');
 
-const { generate, generateJson, audioPart } = await import('../dist/gemini.js');
+const { ThinkingLevel } = await import('@google/genai');
+const { generate, generateJson, audioPart, resolveThinkingLevel } = await import('../dist/gemini.js');
+
+// Thinking shares the output cap, so the probes set a cap they cannot exhaust.
+// Only tokens used are billed.
+const PROBE_MAX_OUTPUT_TOKENS = 8_192;
+
+/** What each stage asks for. Must match server/src/pipeline. */
+const STAGE_THINKING = {
+  live: ThinkingLevel.MINIMAL,
+  digest: ThinkingLevel.MINIMAL,
+  transcribe: ThinkingLevel.MINIMAL,
+  identify: ThinkingLevel.LOW,
+  minutes: ThinkingLevel.MEDIUM,
+};
+
+/**
+ * Distinct (model, thinking level) pairs among the given stages, each with the
+ * stages that use it. A model can accept one level and reject another, so the
+ * model alone is not enough. Compared as sent, so a MINIMAL that becomes LOW is
+ * not probed twice.
+ */
+function probesFor(stages) {
+  const byPair = new Map();
+  for (const stage of stages) {
+    const model = config.models[stage];
+    const level = resolveThinkingLevel(model, STAGE_THINKING[stage]);
+    const key = `${model} (${level} thinking)`;
+    const probe = byPair.get(key) ?? { key, model, level, stages: [] };
+    probe.stages.push(stage);
+    byPair.set(key, probe);
+  }
+  return [...byPair.values()];
+}
+
+/** Pairs whose probe failed, so there is no point sending them audio. */
+const failedProbes = new Set();
 
 // Structured output first: it exercises auth, region, model availability and
 // responseSchema in one call, and every stage of the pipeline depends on it.
-try {
-  const result = await generateJson({
-    model: config.models.minutes,
-    label: 'check-schema',
-    parts: [
-      {
-        text: 'Reply with ok set to true and note set to the single word "ready".',
+for (const { key, model, level, stages } of probesFor(Object.keys(config.models))) {
+  try {
+    const result = await generateJson({
+      model,
+      label: 'check-schema',
+      parts: [
+        {
+          text: 'Reply with ok set to true and note set to the single word "ready".',
+        },
+      ],
+      responseSchema: {
+        type: 'object',
+        properties: { ok: { type: 'boolean' }, note: { type: 'string' } },
+        required: ['ok', 'note'],
       },
-    ],
-    responseSchema: {
-      type: 'object',
-      properties: { ok: { type: 'boolean' }, note: { type: 'string' } },
-      required: ['ok', 'note'],
-    },
-    maxOutputTokens: 256,
-  });
-  if (typeof result?.ok !== 'boolean') throw new Error('schema not honoured');
-  pass(`${config.models.minutes} reachable, structured output works`);
-} catch (err) {
-  const message = err instanceof Error ? err.message : String(err);
-  let fix = 'Check the model id and region in .env.';
-  if (/permission|denied|forbidden|403/i.test(message)) {
-    fix = 'gcloud services enable aiplatform.googleapis.com --project ' + config.projectId +
-      '\n         and grant roles/aiplatform.user to whoever you authenticated as.';
-  } else if (/not found|404|does not exist|unsupported/i.test(message)) {
-    fix =
-      `"${config.models.minutes}" is not served in ${config.location}.\n` +
-      `         Either point the models at one that is, e.g.\n` +
-      `           MODEL_TRANSCRIBE=gemini-3.5-flash MODEL_MINUTES=gemini-3.5-flash\n` +
-      `         or use the global endpoint, which routes to wherever the model lives\n` +
-      `         but gives up regional data residency:\n` +
-      `           GOOGLE_CLOUD_LOCATION=global`;
-  } else if (/billing/i.test(message)) {
-    fix = 'Enable billing on the project.';
+      maxOutputTokens: PROBE_MAX_OUTPUT_TOKENS,
+      thinkingLevel: level,
+    });
+    if (typeof result?.ok !== 'boolean') throw new Error('schema not honoured');
+    pass(`${key} reachable, structured output works`);
+  } catch (err) {
+    failedProbes.add(key);
+    const message = err instanceof Error ? err.message : String(err);
+    let fix = 'Check the model id and region in .env.';
+    if (/permission|denied|forbidden|403/i.test(message)) {
+      fix = 'gcloud services enable aiplatform.googleapis.com --project ' + config.projectId +
+        '\n         and grant roles/aiplatform.user to whoever you authenticated as.';
+    } else if (/not found|404|does not exist|unsupported/i.test(message)) {
+      const settings = stages.map((s) => `MODEL_${s.toUpperCase()}`).join(', ');
+      fix =
+        `"${model}" is not served in ${config.location}.\n` +
+        `         Either point these at a model that is:\n` +
+        `           ${settings}\n` +
+        `         or use the global endpoint, which routes to wherever the model lives\n` +
+        `         but gives up regional data residency:\n` +
+        `           GOOGLE_CLOUD_LOCATION=global\n` +
+        `         If that is already set, the model id is wrong or retired.`;
+    } else if (/billing/i.test(message)) {
+      fix = 'Enable billing on the project.';
+    }
+    fail(`${key} reachable (used by ${stages.join(', ')})`, message, fix);
   }
-  fail(`${config.models.minutes} reachable`, message, fix);
 }
 
 // Audio input is a separate capability from text, and the whole app rests on
 // it, so prove the model accepts an inline audio part rather than assuming.
-if (!failed) {
-  try {
-    const { pcmToWav } = await import('../dist/wav.js');
-    // Two seconds of a quiet tone. It contains no speech, so an empty
-    // transcription is the correct answer -- what is being tested is that the
-    // request shape is accepted at all.
-    const samples = new Int16Array(16_000 * 2);
-    for (let i = 0; i < samples.length; i++) {
-      samples[i] = Math.round(Math.sin((2 * Math.PI * 220 * i) / 16_000) * 1200);
-    }
-    const wav = pcmToWav(Buffer.from(samples.buffer));
+{
+  const { pcmToWav } = await import('../dist/wav.js');
+  // Two seconds of a quiet tone. It contains no speech, so an empty
+  // transcription is the correct answer -- what is being tested is that the
+  // request shape is accepted at all.
+  const samples = new Int16Array(16_000 * 2);
+  for (let i = 0; i < samples.length; i++) {
+    samples[i] = Math.round(Math.sin((2 * Math.PI * 220 * i) / 16_000) * 1200);
+  }
+  const wav = pcmToWav(Buffer.from(samples.buffer));
 
-    await generate({
-      model: config.models.transcribe,
-      label: 'check-audio',
-      parts: [
-        audioPart({ bytes: wav, mimeType: 'audio/wav' }),
-        { text: 'Transcribe any speech in this clip. If there is none, reply with the single word NONE.' },
-      ],
-      maxOutputTokens: 128,
-    });
-    pass(`${config.models.transcribe} accepts inline audio`);
-  } catch (err) {
-    fail(
-      `${config.models.transcribe} accepts inline audio`,
-      err instanceof Error ? err.message : String(err),
-      'The model may not support audio input in this region.',
-    );
+  // Live and transcribe are the two stages that send audio.
+  for (const { key, model, level, stages } of probesFor(['live', 'transcribe'])) {
+    if (failedProbes.has(key)) {
+      console.log(`  ${DIM}- ${key} audio not checked: its own check failed above${RESET}`);
+      continue;
+    }
+    try {
+      await generate({
+        model,
+        label: 'check-audio',
+        parts: [
+          audioPart({ bytes: wav, mimeType: 'audio/wav' }),
+          { text: 'Transcribe any speech in this clip. If there is none, reply with the single word NONE.' },
+        ],
+        maxOutputTokens: PROBE_MAX_OUTPUT_TOKENS,
+        thinkingLevel: level,
+      });
+      pass(`${key} accepts inline audio`);
+    } catch (err) {
+      fail(
+        `${key} accepts inline audio (used by ${stages.join(', ')})`,
+        err instanceof Error ? err.message : String(err),
+        'The model may not support audio input in this region.',
+      );
+    }
   }
 }
 
@@ -263,6 +312,7 @@ if (audioArg) {
         ],
         responseSchema: TRANSCRIPT_SCHEMA,
         maxOutputTokens: 65_536,
+        thinkingLevel: ThinkingLevel.MINIMAL,
       });
       pass(
         'transcribed with speaker separation',
@@ -286,7 +336,7 @@ if (audioArg) {
         fail(
           'Cantonese written as spoken (口語)',
           `${written} formal forms vs ${spoken} colloquial -- the model is converting to 書面語`,
-          'Strengthen rule 1 in LANGUAGE_RULES in server/src/prompts.ts, or lower the temperature.',
+          'Strengthen rule 1 in LANGUAGE_RULES in server/src/prompts.ts, or try another MODEL_TRANSCRIBE.',
         );
       }
 

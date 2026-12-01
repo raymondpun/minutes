@@ -193,7 +193,9 @@ The script:
 3. Grants it `roles/aiplatform.user` and `roles/storage.objectAdmin` on the bucket
 4. Sets a **bucket lifecycle rule** matching `RETAIN_AUDIO_DAYS`, so deleting old
    recordings is enforced by Cloud Storage rather than by the app remembering to
-5. Passes the configuration to the service with `--set-env-vars`
+5. Passes the configuration to the service with `--set-env-vars`, which replaces
+   **every** env var already on it — see
+   [Environment variables](#environment-variables)
 6. Builds and deploys
 7. Prints your HTTPS URL
 
@@ -204,25 +206,42 @@ These are different settings and conflating them will bite you:
 | | Value | What it controls |
 | --- | --- | --- |
 | **Cloud Run region** | `europe-west1` | Where the container runs and the bucket lives. Must be a real region. |
-| **`GOOGLE_CLOUD_LOCATION`** | `global` | Where Vertex serves the model from. |
+| **`GOOGLE_CLOUD_LOCATION`** | `global` | Where Vertex serves the models from. |
 
-**Why they differ.** `gemini-3.6-flash` is offered on Vertex's **global
-endpoint**, not through EU multi-region endpoints. And `global` is not a valid
-Cloud Run region, so one variable cannot be both — `deploy.sh` keeps them apart.
+**Why they differ.** The default models, `gemini-3.5-flash-lite` and
+`gemini-3.8-flash`, are both on Vertex's **global endpoint**. They are also
+listed on the `us` and `eu` multi-regions, but neither is listed for
+`europe-west1` as a single region (checked 1 December 2026). `global` and `eu`
+are not valid Cloud Run regions, so one variable cannot be both — `deploy.sh`
+keeps them apart.
 
 **The trade-off, stated plainly.** Your service and your recordings stay in
 `europe-west1`. Inference on the global endpoint **may happen outside the EU**.
 If you chose Belgium for data residency rather than latency, that matters.
 
-To keep inference in region instead, at the cost of an older model:
+**To use the EU multi-region instead — untested here.** It costs 10% more per
+token. Check it first, before it touches the service. In Cloud Shell, in the
+`minutes` folder:
+
+```bash
+npm install
+GOOGLE_CLOUD_PROJECT=ray-minutes-app GOOGLE_CLOUD_LOCATION=eu npm run check
+```
+
+If it ends with `Ready.`, switch the service:
 
 ```bash
 gcloud run services update minutes --region europe-west1 \
-  --update-env-vars GOOGLE_CLOUD_LOCATION=europe-west1,MODEL_TRANSCRIBE=gemini-3.5-flash,MODEL_MINUTES=gemini-3.5-flash,MODEL_LIVE=gemini-3.5-flash,MODEL_DIGEST=gemini-3.5-flash
+  --update-env-vars GOOGLE_CLOUD_LOCATION=eu
 ```
 
-`gemini-3.5-flash` has EU deployments. You cannot currently have both the newest
-model and EU-only processing — pick which one you need.
+`deploy.sh` sets the location back to `global` unless you tell it otherwise, so
+from then on deploy with `VERTEX_LOCATION=eu ./deploy.sh ...`.
+
+> **Do not set `GOOGLE_CLOUD_LOCATION=europe-west1` with the default models.**
+> Every stage must use a model served at that location, `MODEL_IDENTIFY`
+> included. If that one is missed, a meeting fails at the speaker names, after
+> the transcription has already been paid for.
 
 ## 2.4 Where the configuration actually lives
 
@@ -266,7 +285,13 @@ curl -s $URL/api/health
   "ok": true,
   "project": "ray-minutes-app",
   "location": "global",
-  "models": { "transcribe": "gemini-3.6-flash", ... },
+  "models": {
+    "live": "gemini-3.5-flash-lite",
+    "digest": "gemini-3.5-flash-lite",
+    "transcribe": "gemini-3.5-flash-lite",
+    "identify": "gemini-3.8-flash",
+    "minutes": "gemini-3.8-flash"
+  },
   "singlePassTranscription": true,
   "retainAudioDays": 30
 }
@@ -274,6 +299,9 @@ curl -s $URL/api/health
 
 `singlePassTranscription: true` means it found your bucket. If that says
 `false`, `GCS_BUCKET` did not reach the service — re-export it and redeploy.
+
+If `models` shows anything else, a `MODEL_*` variable is set on the service — see
+[Upgrading to a model per stage](#upgrading-to-a-model-per-stage).
 
 ## 3.2 Run a two-minute test meeting
 
@@ -307,17 +335,20 @@ npm install
 
 cat > .env <<'EOF'
 GOOGLE_CLOUD_PROJECT=ray-minutes-app
-GOOGLE_CLOUD_LOCATION=europe-west1
+GOOGLE_CLOUD_LOCATION=global
 GCS_BUCKET=ray-minutes-app-recordings
 EOF
 
 npm run check
 ```
 
-It isolates each layer separately — credentials, model reachable in your region,
-structured output honoured, audio input accepted, bucket readable and writable —
-and prints the exact command to fix whichever one failed. Costs a fraction of a
-cent.
+If the service sets any `MODEL_*` variables or a different location, put the same
+values in this `.env`, or the script checks models the service does not use.
+
+It isolates each layer separately — credentials, every distinct configured model
+(and thinking level) reachable at your Vertex location, structured output
+honoured, audio input accepted, bucket readable and writable — and prints the
+likely fix for whichever one failed. Costs a fraction of a cent.
 
 To debug transcription quality specifically, upload a recording via the
 terminal's **⋮ menu → Upload → File** and run:
@@ -384,7 +415,15 @@ export GCS_BUCKET=ray-minutes-app-recordings
 
 # Environment variables
 
-Set on Cloud Run by `deploy.sh` via `--set-env-vars`. **None are secret.**
+**None are secret.** `deploy.sh` sets `GOOGLE_CLOUD_PROJECT`,
+`GOOGLE_CLOUD_LOCATION` and, when you export a bucket, `GCS_BUCKET` and
+`RETAIN_AUDIO_DAYS`. The other app variables use the defaults below unless you
+set them on the service yourself.
+
+> **`deploy.sh` removes anything else.** It does not pass `MODEL_*`, and its
+> `--set-env-vars` replaces all existing env vars. Any you set by hand are gone
+> after the next `./deploy.sh` and have to be set again. Its location comes from
+> `VERTEX_LOCATION`, `global` if unset.
 
 | Variable | Default | What it does |
 | --- | --- | --- |
@@ -393,13 +432,18 @@ Set on Cloud Run by `deploy.sh` via `--set-env-vars`. **None are secret.**
 | `CLOUD_RUN_REGION` | `europe-west1` | Where the container and bucket live. Set as `deploy.sh`'s second argument |
 | `GCS_BUCKET` | *unset* | Single-pass transcription, durable history, audio retention |
 | `RETAIN_AUDIO_DAYS` | `30` | `0` = delete at draft · `N` = N days · `forever` = keep, tiered to colder storage |
-| `MODEL_TRANSCRIBE` | `gemini-3.6-flash` | The authoritative transcript |
-| `MODEL_MINUTES` | `gemini-3.6-flash` | Drafting the minutes |
-| `MODEL_LIVE` | `gemini-3.6-flash` | Live transcript. `gemini-3.5-flash-lite` cuts that pass ~4x |
-| `MODEL_DIGEST` | `gemini-3.6-flash` | The rolling summary |
+| `MODEL_LIVE` | `gemini-3.5-flash-lite` | Live transcript |
+| `MODEL_DIGEST` | `gemini-3.5-flash-lite` | The rolling summary, and roll call detection |
+| `MODEL_TRANSCRIBE` | `gemini-3.5-flash-lite` | The authoritative transcript. `gemini-3.8-flash` adds about $0.43 per two-hour meeting from January 2027 |
+| `MODEL_IDENTIFY` | `gemini-3.8-flash` | Matching voices to names |
+| `MODEL_MINUTES` | `gemini-3.8-flash` | Drafting the minutes |
 | `LIVE_STEADY_CHUNK_SECONDS` | `60` | Live batching after the mic-check window |
 | `DIGEST_INTERVAL_SECONDS` | `300` | How often a summary block is written |
 | `ROLL_CALL_MAX_SECONDS` | `240` | Give up waiting for introductions to end |
+
+Every `MODEL_*` id must be Gemini 3 or later: the app sets thinking levels, not
+token budgets. `MINIMAL` thinking becomes `LOW` on models that reject it. Why
+each stage has the model it has: [Models in the README](README.md#models).
 
 Change one without redeploying:
 
@@ -496,13 +540,74 @@ gcloud run services update-traffic minutes --region europe-west1 \
   --to-revisions minutes-00007-abc=100
 ```
 
+Rolling back also restores that revision's env vars and its default models. A
+revision from before the per-stage models defaults to `gemini-3.6-flash`, which
+shuts down on 28 January 2027 and has been blocked for new and inactive Vertex
+projects since 19 November 2026.
+
+## Upgrading to a model per stage
+
+For a service deployed while `gemini-3.6-flash` was the default. Start with
+step 1 before deploying, and do all of it with no meeting in progress.
+
+**1. See what the service has set, before deploying.** Any `MODEL_*` variable on
+Cloud Run overrides the new defaults.
+
+```bash
+gcloud run services describe minutes --region europe-west1 \
+  --format='value(spec.template.spec.containers[0].env)' | tr ';' '\n' \
+  | grep -E 'MODEL_|GOOGLE_CLOUD_LOCATION'
+```
+
+| What you see | What to do |
+| --- | --- |
+| No `MODEL_*`, location `global` | Deploy. The new defaults apply. |
+| `MODEL_*` set, location `global` | Deploy, then step 2. |
+| Location pinned to a region, or older models you mean to keep | Step 3, **before** deploying. |
+
+`./deploy.sh` clears every `MODEL_*` and sets the location from
+`VERTEX_LOCATION` (`global` if unset). The GitHub Actions deploy keeps whatever
+the service already has.
+
+**2. Remove the old overrides** after deploying, unless `./deploy.sh` already
+did. Leaving `MODEL_*` on `gemini-3.6-flash` keeps using the retiring model.
+
+```bash
+gcloud run services update minutes --region europe-west1 \
+  --remove-env-vars MODEL_LIVE,MODEL_DIGEST,MODEL_TRANSCRIBE,MODEL_IDENTIFY,MODEL_MINUTES
+```
+
+**3. A service that stays pinned must set `MODEL_IDENTIFY` too.** Speaker names
+used to run on `MODEL_TRANSCRIBE` and now have their own variable, which
+defaults to `gemini-3.8-flash`. If that is not served where the service is
+pinned, the meeting fails after the transcription has been paid for. Set it to
+the model `MODEL_TRANSCRIBE` already has:
+
+```bash
+gcloud run services update minutes --region europe-west1 \
+  --update-env-vars MODEL_IDENTIFY=THE_MODEL_IN_MODEL_TRANSCRIBE
+```
+
+All five variables must name a Gemini 3 or later model served at that location.
+If you deploy with `./deploy.sh`, it removes all of them, so pass
+`VERTEX_LOCATION` and set all five again straight afterwards, before recording
+anything. To stop pinning a single region, use the
+[EU multi-region](#23-two-locations-not-one).
+
+**4. Check it.** `curl -s $URL/api/health` ([3.1](#31-confirm-the-config-landed))
+lists the model for each stage. An old `.env` overrides the defaults for
+`npm run check` and `npm run dev` in the same way, so update that as well.
+
 ---
 
 # Watching the cost
 
-Expect **~US$1.45 of Vertex per two-hour meeting**. Cloud Run scales to zero, so
-it costs nothing while idle. Storage is about half a cent per retained meeting
-per month.
+Expect **about US$0.46 of Vertex per two-hour meeting** from 1 January 2027, and
+about $0.40 until 31 December 2026. `MODEL_TRANSCRIBE=gemini-3.8-flash` takes the
+January figure to about $0.88. These are estimates and leave out thinking tokens
+and the Chinese half of bilingual minutes — see [Cost in the README](README.md#cost)
+for the breakdown and prices. Cloud Run scales to zero, so it costs nothing while
+idle. Storage is about half a cent per retained meeting per month.
 
 [console.cloud.google.com/billing](https://console.cloud.google.com/billing) →
 Reports → filter by project.
@@ -523,7 +628,8 @@ scope to this project → alert at 50%, 90%, 100%.
 | "lacks an 'environment' tag" | Advisory org nudge | Ignore |
 | `PERMISSION_DENIED` on any Vertex call | Billing not linked, or API off | `gcloud billing projects describe <id>` must say `billingEnabled: true` |
 | "Could not load the default credentials" | ADC missing | `gcloud auth application-default login` |
-| "Publisher Model … not found" | Model not served at that location | `GOOGLE_CLOUD_LOCATION=global` (default), or pin to a region and use a model served there — see [2.3](#23-two-locations-not-one) |
+| "Publisher Model … not found" | Model not served at that location, or a `MODEL_*` id that is wrong or retired | `GOOGLE_CLOUD_LOCATION=global` (default) and no old `MODEL_*` on the service — see [2.3](#23-two-locations-not-one) and [Upgrading](#upgrading-to-a-model-per-stage) |
+| Meeting fails after the transcript, at the speaker names | `MODEL_IDENTIFY` is not served at that location | Set it to a model that is, or use `GOOGLE_CLOUD_LOCATION=global` — see [Upgrading](#upgrading-to-a-model-per-stage) |
 | `Invalid region "global"` from gcloud | Passing the Vertex location where a Cloud Run region belongs | They are separate — `deploy.sh <project> <cloud-run-region>` |
 | Build fails immediately | Cloud Build or Artifact Registry API off | `gcloud services enable cloudbuild.googleapis.com artifactregistry.googleapis.com` |
 | `git clone` asks for a password and rejects it | GitHub wants a token, not a password | `gh auth login`, or use a PAT |
@@ -534,7 +640,7 @@ scope to this project → alert at 50%, 90%, 100%.
 | Meeting stuck on "Transcribing" | Instance reclaimed while the phone was locked | Reopen the meeting — it restarts and reads the recording back from the bucket |
 | Past meetings vanished | No `GCS_BUCKET`, instance recycled | Set a bucket and redeploy. Nothing recovers what is already gone |
 | Minutes name people "Speaker 2" | Nobody was identified | Check the roll call happened; fill in the attendee list next time |
-| Cantonese comes out as 是/不是/的 | Model drifted to 書面語 | Confirm with `npm run check -- recording.m4a`, then strengthen rule 1 in `server/src/prompts.ts` |
+| Cantonese comes out as 是/不是/的 | Model drifted to 書面語 | Confirm with `npm run check -- recording.m4a`, then strengthen rule 1 in `server/src/prompts.ts` or try another `MODEL_TRANSCRIBE` |
 
 Logs:
 

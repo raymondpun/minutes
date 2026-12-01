@@ -1,3 +1,4 @@
+import { ThinkingLevel } from '@google/genai';
 import { config } from '../config.js';
 import { generateJson } from '../gemini.js';
 import { identifySpeakersPrompt, SPEAKERS_SCHEMA } from '../prompts.js';
@@ -37,7 +38,7 @@ export async function identifySpeakers(
   const sampled = rest.length > 400 ? everyNth(rest, Math.ceil(rest.length / 400)) : rest;
 
   const result = await generateJson<RawSpeakers>({
-    model: config.models.transcribe,
+    model: config.models.identify,
     label: 'identify-speakers',
     parts: [
       {
@@ -48,7 +49,10 @@ export async function identifySpeakers(
       },
     ],
     responseSchema: SPEAKERS_SCHEMA,
-    maxOutputTokens: 8_192,
+    // Matching names to voices is reasoning, so it gets some thinking. That
+    // shares the cap with the JSON, hence the headroom.
+    maxOutputTokens: 16_384,
+    thinkingLevel: ThinkingLevel.LOW,
   });
 
   const byId = new Map(

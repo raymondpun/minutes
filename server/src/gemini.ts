@@ -1,4 +1,4 @@
-import { GoogleGenAI } from '@google/genai';
+import { GoogleGenAI, ThinkingLevel } from '@google/genai';
 import type { Part } from '@google/genai';
 import { config } from './config.js';
 
@@ -39,17 +39,61 @@ interface GenerateOptions {
   temperature?: number;
   maxOutputTokens?: number;
   /**
-   * Cap on thinking tokens, which come out of the same maxOutputTokens budget
-   * on Gemini 3.x. Left uncapped, a long think can starve the visible output
-   * and truncate the JSON mid-object. 0 disables thinking entirely -- right
-   * for transcription, which is perception, not reasoning.
+   * How hard the model thinks before answering. Thinking tokens come out of the
+   * same maxOutputTokens budget, so a long think can starve the visible output
+   * and truncate the JSON mid-object. MINIMAL is the least a model offers --
+   * right for transcription, which is perception, not reasoning. Omitted, the
+   * model uses its own default.
+   *
+   * A level, not a token count: token budgets are deprecated from Gemini 3
+   * onwards, where they cause intermittent 400s, and Gemini 4 always rejects
+   * them.
    */
-  thinkingBudget?: number;
+  thinkingLevel?: ThinkingLevel;
   /** Label used in logs so you can tell which stage was slow or failed. */
   label: string;
 }
 
-const RETRYABLE = /429|500|502|503|504|deadline|unavailable|overloaded|timeout/i;
+/** The only models that accept MINIMAL. */
+const MINIMAL_THINKING_MODELS = new Set([
+  'gemini-3.6-flash',
+  'gemini-3.5-flash',
+  'gemini-3.5-flash-lite',
+  'gemini-3.1-flash-lite',
+  'gemini-3-flash-preview',
+]);
+
+/**
+ * The thinking level to actually send for a model.
+ *
+ * Every model outside the list above returns a validation error for MINIMAL, so
+ * it becomes LOW there. Without this, pointing a MODEL_* variable at a bigger
+ * model would fail every call that stage makes. Unknown models get LOW too,
+ * which holds for Gemini 3 or later only: 2.5 models take token budgets, not
+ * levels.
+ */
+export function resolveThinkingLevel(
+  model: string,
+  level: ThinkingLevel,
+): ThinkingLevel {
+  return level === ThinkingLevel.MINIMAL && !MINIMAL_THINKING_MODELS.has(model)
+    ? ThinkingLevel.LOW
+    : level;
+}
+
+const RETRYABLE_STATUS = new Set([429, 500, 502, 503, 504]);
+const RETRYABLE = /\b(?:429|500|502|503|504)\b|deadline|unavailable|overloaded|timeout/i;
+
+/**
+ * The SDK puts the HTTP status on its errors, and that settles it. The text is
+ * a guess for errors without one: a 400 that mentions "2,500 tokens" reads the
+ * same as a 500.
+ */
+function isRetryable(err: unknown): boolean {
+  const status = (err as { status?: unknown } | null | undefined)?.status;
+  if (typeof status === 'number') return RETRYABLE_STATUS.has(status);
+  return RETRYABLE.test(err instanceof Error ? err.message : String(err));
+}
 
 /**
  * Test seam.
@@ -90,10 +134,16 @@ async function callVertex(opts: GenerateOptions): Promise<string> {
         config: {
           // Minutes are a record, not a creative writing exercise. Any
           // temperature above zero is the model inventing variety we don't want.
+          // Flash-Lite ignores a custom temperature. Whether 3.8 Flash does is
+          // unverified.
           temperature: opts.temperature ?? 0,
           maxOutputTokens: opts.maxOutputTokens ?? 32_768,
-          ...(opts.thinkingBudget !== undefined
-            ? { thinkingConfig: { thinkingBudget: opts.thinkingBudget } }
+          ...(opts.thinkingLevel !== undefined
+            ? {
+                thinkingConfig: {
+                  thinkingLevel: resolveThinkingLevel(opts.model, opts.thinkingLevel),
+                },
+              }
             : {}),
           ...(opts.systemInstruction
             ? { systemInstruction: opts.systemInstruction }
@@ -121,7 +171,7 @@ async function callVertex(opts: GenerateOptions): Promise<string> {
         // guaranteed-unparseable, and it used to surface downstream as a
         // confusing "unparseable JSON" error. Name the real cause. On thinking
         // models the usual culprit is thinking tokens eating the budget, not
-        // the answer itself being too long -- hence thinkingBudget above.
+        // the answer itself being too long -- hence thinkingLevel above.
         throw new Error(
           `${opts.label} hit maxOutputTokens (${opts.maxOutputTokens ?? 32_768}) and was truncated`,
         );
@@ -132,7 +182,7 @@ async function callVertex(opts: GenerateOptions): Promise<string> {
     } catch (err) {
       lastError = err;
       const message = err instanceof Error ? err.message : String(err);
-      const retryable = RETRYABLE.test(message) && attempt < maxAttempts;
+      const retryable = isRetryable(err) && attempt < maxAttempts;
       console.warn(
         `[gemini] ${opts.label} attempt ${attempt}/${maxAttempts} failed: ${message}`,
       );

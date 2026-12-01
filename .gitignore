@@ -7,3 +7,6 @@ data/
 .DS_Store
 *.pcm
 *.wav
+*.m4a
+*.mp3
+preflight-minutes.md

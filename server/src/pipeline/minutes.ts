@@ -1,3 +1,4 @@
+import { ThinkingLevel } from '@google/genai';
 import { config } from '../config.js';
 import { generateJson } from '../gemini.js';
 import { MINUTES_SCHEMA, minutesPrompt } from '../prompts.js';
@@ -23,6 +24,7 @@ export async function draftMinutes(
     parts: [{ text: minutesPrompt({ meta, transcript, speakers }) }],
     responseSchema: MINUTES_SCHEMA,
     maxOutputTokens: 65_536,
+    thinkingLevel: ThinkingLevel.MEDIUM,
   });
 
   return backfill(minutes, meta, speakers);

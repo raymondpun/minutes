@@ -1,3 +1,4 @@
+import { ThinkingLevel } from '@google/genai';
 import { config } from '../config.js';
 import { audioPart, generate } from '../gemini.js';
 import { liveTranscriptPrompt } from '../prompts.js';
@@ -26,11 +27,12 @@ export async function transcribeChunk(
       { text: liveTranscriptPrompt(tail) },
     ],
     // A 60s chunk of speech is a few hundred tokens of words; 4096 is
-    // headroom, not a target. thinkingBudget 0 matters more: thinking shares
-    // this budget, and left uncapped it ate the whole 2048 on roughly half of
-    // all chunks -- each one a minute of meeting silently missing on screen.
+    // headroom, not a target. MINIMAL thinking matters more: thinking shares
+    // this budget, and left uncapped it ate an earlier cap of 2048 on roughly
+    // half of all chunks -- each one a minute of meeting silently missing on
+    // screen.
     maxOutputTokens: 4_096,
-    thinkingBudget: 0,
+    thinkingLevel: ThinkingLevel.MINIMAL,
   });
 
   return text.trim();

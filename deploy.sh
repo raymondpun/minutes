@@ -16,15 +16,15 @@ PROJECT="${1:-${GOOGLE_CLOUD_PROJECT:-}}"
 # Where the container runs, and where the bucket lives. A real region.
 REGION="${2:-${CLOUD_RUN_REGION:-europe-west1}}"
 
-# Where Vertex serves the model from. Deliberately separate from REGION:
-# gemini-3.6-flash is offered on the global endpoint rather than through EU
-# multi-region endpoints, and "global" is not a valid Cloud Run region -- one
-# variable cannot be both.
+# Where Vertex serves the models from. Deliberately separate from REGION: both
+# default models are on the global endpoint, and "global" is not a valid Cloud
+# Run region -- one variable cannot be both.
 #
 # Note the trade-off this encodes: the service and the recordings stay in
-# REGION, but inference on the global endpoint may happen outside it. If
-# in-region processing matters more than having the newest model, set
-# VERTEX_LOCATION to REGION and point MODEL_* at a model served there.
+# REGION, but inference on the global endpoint may happen outside it. Both
+# models are also listed on the "us" and "eu" multi-regions (checked 1 Dec 2026,
+# untested here, 10% more per token): set VERTEX_LOCATION to one of those.
+# Neither is listed for europe-west1 as a single region. See DEPLOY.md 2.3.
 VERTEX_LOCATION="${VERTEX_LOCATION:-global}"
 
 SERVICE="minutes"
@@ -61,6 +61,9 @@ gcloud projects add-iam-policy-binding "$PROJECT" \
   --condition None \
   --quiet >/dev/null
 
+# These go to --set-env-vars below, which replaces every env var already on the
+# service. MODEL_* is not passed, so any set by hand is removed and the defaults
+# in server/src/config.ts apply; set it again after deploying if you need it.
 ENV_VARS="GOOGLE_CLOUD_PROJECT=${PROJECT},GOOGLE_CLOUD_LOCATION=${VERTEX_LOCATION}"
 
 if [[ -n "${GCS_BUCKET:-}" ]]; then
@@ -170,9 +173,12 @@ Open that on your phone and add it to the home screen.
   Android: menu -> Install app / Add to Home screen
 
 Vertex is serving from "$VERTEX_LOCATION"; the service and recordings are in
-"$REGION". If you need inference to stay in region, set
-VERTEX_LOCATION=$REGION and pick a model served there -- gemini-3.6-flash
-is currently global-only.
+"$REGION". The default models are also listed on the us and eu multi-regions
+(untested here, 10% more per token): set VERTEX_LOCATION to one of those, and
+run "npm run check" against it first. See DEPLOY.md 2.3.
+
+This deploy replaced every env var on the service. If you had set MODEL_* by
+hand, set it again now, MODEL_IDENTIFY included.
 
 Note --allow-unauthenticated: this URL is public. It is unguessable, but
 anyone with the link can record a meeting into your project. Put IAP in

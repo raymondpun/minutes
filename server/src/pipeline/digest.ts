@@ -1,3 +1,4 @@
+import { ThinkingLevel } from '@google/genai';
 import { config } from '../config.js';
 import { generateJson } from '../gemini.js';
 import { DIGEST_SCHEMA, digestPrompt } from '../prompts.js';
@@ -25,11 +26,11 @@ export async function buildDigest(args: {
     label: `digest-${Math.round(args.fromSeconds)}s`,
     parts: [{ text: digestPrompt(args) }],
     responseSchema: DIGEST_SCHEMA,
-    maxOutputTokens: 2_048,
-    // Thinking shares the 2048 with the JSON. Summarising five minutes of
-    // transcript into a heading and bullets does not need it, and uncapped it
+    maxOutputTokens: 4_096,
+    // Thinking shares the 4096 with the JSON. Summarising five minutes of
+    // transcript into a heading and bullets does not need it, and too much of it
     // can starve the output -- which here means a hole in the scrollback.
-    thinkingBudget: 0,
+    thinkingLevel: ThinkingLevel.MINIMAL,
   });
 
   return {
