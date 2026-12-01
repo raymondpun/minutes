@@ -6,6 +6,10 @@
 // dynamic imports below. No Vertex calls are made by these tests.
 process.env.GOOGLE_CLOUD_PROJECT ??= 'unit-test';
 
+const { spawnSync } = await import('node:child_process');
+const fs = await import('node:fs');
+const os = await import('node:os');
+const path = await import('node:path');
 const { inflateRawSync } = await import('node:zlib');
 
 const { pcmToWav, pcmDurationSeconds, secondsToByteOffset } = await import(
@@ -14,6 +18,8 @@ const { pcmToWav, pcmDurationSeconds, secondsToByteOffset } = await import(
 const { renderMarkdown } = await import('../dist/pipeline/minutes.js');
 const { liveChunkBytes, config } = await import('../dist/config.js');
 const { renderDocx } = await import('../dist/pipeline/docx.js');
+const { resolveThinkingLevel } = await import('../dist/gemini.js');
+const { ThinkingLevel } = await import('@google/genai');
 
 let failures = 0;
 function check(name, ok, detail = '') {
@@ -336,6 +342,85 @@ console.log('\n6. Renderer survives a sparse model response');
   check('unparseable date passed through', md.includes('not-a-date'));
   check('missing location handled', md.includes('**Location:** Not recorded'));
   check('missing attendees handled', md.includes('**Present:** Not recorded'));
+}
+
+console.log('\n7. Thinking level resolved per model');
+{
+  const { MINIMAL, LOW, MEDIUM, HIGH } = ThinkingLevel;
+  const acceptsMinimal = [
+    'gemini-3.6-flash',
+    'gemini-3.5-flash',
+    'gemini-3.5-flash-lite',
+    'gemini-3.1-flash-lite',
+    'gemini-3-flash-preview',
+  ];
+  const rejectsMinimal = ['gemini-3.8-flash', 'gemini-4-hydrogen', 'some-future-model'];
+
+  for (const model of acceptsMinimal) {
+    const got = resolveThinkingLevel(model, MINIMAL);
+    check(`${model} keeps MINIMAL`, got === MINIMAL, got);
+  }
+  for (const model of rejectsMinimal) {
+    const got = resolveThinkingLevel(model, MINIMAL);
+    check(`${model} gets LOW instead of MINIMAL`, got === LOW, got);
+  }
+  for (const level of [LOW, MEDIUM, HIGH]) {
+    const got = [...acceptsMinimal, ...rejectsMinimal].map((m) => resolveThinkingLevel(m, level));
+    check(`${level} passes through on every model`, got.every((g) => g === level), got.join(','));
+  }
+}
+
+console.log('\n8. Model per stage');
+{
+  // config reads env and .env once, at import, so each case needs a process of
+  // its own. The env is built from nothing and the working directory is empty,
+  // so neither a .env file nor exported MODEL_* variables on this machine can
+  // reach it.
+  const cwd = fs.mkdtempSync(path.join(os.tmpdir(), 'minutes-config-'));
+  const script = `
+    const { config } = await import(${JSON.stringify(new URL('../dist/config.js', import.meta.url).href)});
+    process.stdout.write(JSON.stringify(config.models));
+  `;
+  const modelsWith = (env) => {
+    const run = spawnSync(process.execPath, ['--input-type=module', '-e', script], {
+      cwd,
+      env: { GOOGLE_CLOUD_PROJECT: 'unit-test', ...env },
+      encoding: 'utf8',
+    });
+    if (run.status !== 0) throw new Error(`config child failed: ${run.stderr}`);
+    return JSON.parse(run.stdout);
+  };
+  /** Key order is irrelevant, but a missing or extra stage is not. */
+  const same = (a, b) =>
+    JSON.stringify(Object.entries(a).sort()) === JSON.stringify(Object.entries(b).sort());
+
+  const expected = {
+    live: 'gemini-3.5-flash-lite',
+    digest: 'gemini-3.5-flash-lite',
+    transcribe: 'gemini-3.5-flash-lite',
+    identify: 'gemini-3.8-flash',
+    minutes: 'gemini-3.8-flash',
+  };
+
+  try {
+    const defaults = modelsWith({});
+    for (const [stage, model] of Object.entries(expected)) {
+      check(`${stage} defaults to ${model}`, defaults[stage] === model, defaults[stage]);
+    }
+    check('no other stages', same(defaults, expected), Object.keys(defaults).join(','));
+
+    for (const stage of Object.keys(expected)) {
+      const name = `MODEL_${stage.toUpperCase()}`;
+      const got = modelsWith({ [name]: 'override-model' });
+      check(
+        `${name} changes ${stage} and nothing else`,
+        same(got, { ...expected, [stage]: 'override-model' }),
+        JSON.stringify(got),
+      );
+    }
+  } finally {
+    fs.rmSync(cwd, { recursive: true, force: true });
+  }
 }
 
 /**
