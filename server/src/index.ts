@@ -101,6 +101,10 @@ app.get('/api/health', (_req, res) => {
 app.get(
   '/api/meetings',
   wrap(async (_req, res) => {
+    // A few seconds after a cold start, until the index restore finishes, the
+    // local list is empty or partial. Waiting is invisible; an empty history
+    // is alarming. See the boot block for the promise.
+    await indexRestored;
     res.json(await store.listMeetings());
   }),
 );
@@ -319,15 +323,74 @@ app.post(
   }),
 );
 
+/**
+ * Re-run the whole pipeline from the recording. The regenerate endpoint above
+ * redrafts from the existing transcript; this one starts over from the audio,
+ * for when the transcript itself is the problem — a failed run, or a model or
+ * prompt change during development.
+ *
+ * It deliberately discards the transcript, the speaker mapping and any
+ * human-corrected names: that is what re-processing means. The client warns
+ * before calling it on a finished meeting.
+ */
+app.post(
+  '/api/meetings/:id/retranscribe',
+  wrap(async (req, res) => {
+    const id = req.params.id!;
+    if (gcs.enabled()) {
+      await gcs.restoreMeeting(id, store.meetingDir(id)).catch(() => {});
+    }
+    const meta = await store.readMeta(id);
+    requireStatus(meta, 'retranscribe', ['complete', 'failed', 'awaiting_speakers']);
+    // Without audio there is nothing to process. Check both homes: the local
+    // recording on this instance, and the archived copy in the bucket.
+    const hasAudio =
+      (await store.pcmSize(id)) > 0 || (gcs.enabled() && (await gcs.audioExists(id)));
+    if (!hasAudio) {
+      return res.status(409).json({
+        error: 'The recording is no longer available, so this meeting cannot be re-processed.',
+      });
+    }
+    const updated = await store.patchMeta(id, {
+      status: 'transcribing',
+      progress: 'Re-processing the recording',
+      error: undefined,
+    });
+    // Archive the new status before the long job, for the same reason stop
+    // does: if the instance dies mid-pipeline, the bucket's meta.json says
+    // "transcribing" and the next open resumes it instead of losing it.
+    await archive(id);
+    startJob(id, runTranscription);
+    res.json(updated);
+  }),
+);
+
+/**
+ * Downloads read documents from local disk, but on Cloud Run the disk is empty
+ * after every instance restart. The meeting page restores documents when it is
+ * opened; a download link tapped after a restart (or shared directly) must do
+ * the same or it 404s on a meeting that is sitting safely in the bucket.
+ */
+async function restoreDocs(id: string): Promise<void> {
+  if (!gcs.enabled()) return;
+  await gcs
+    .restoreMeeting(id, store.meetingDir(id))
+    .catch((err) => console.warn(`[archive] restore failed for ${id}:`, err));
+}
+
 app.get(
   '/api/meetings/:id/minutes.md',
   wrap(async (req, res) => {
     const id = req.params.id!;
+    await restoreDocs(id);
     const result = await store.readMinutes(id);
     if (!result) return res.status(404).json({ error: 'No minutes yet' });
     res.setHeader('Content-Type', 'text/markdown; charset=utf-8');
     res.setHeader('Content-Disposition', `attachment; filename="minutes-${id}.md"`);
-    res.send(result.markdown);
+    // BOM: the HTTP charset header dies with the download. Editors that open
+    // the saved file guess the encoding, and a guess of Big5 or GBK turns the
+    // Chinese into mojibake. The BOM survives inside the file and settles it.
+    res.send('\ufeff' + result.markdown);
   }),
 );
 
@@ -340,6 +403,7 @@ app.get(
   '/api/meetings/:id/minutes.docx',
   wrap(async (req, res) => {
     const id = req.params.id!;
+    await restoreDocs(id);
     const result = await store.readMinutes(id);
     if (!result) return res.status(404).json({ error: 'No minutes yet' });
 
@@ -349,11 +413,20 @@ app.get(
       .replace(/^-|-$/g, '')
       .slice(0, 80);
 
+    // HTTP headers are latin-1; a Chinese title in a bare filename="" throws
+    // ERR_INVALID_CHAR and the download dies as a 500. RFC 5987 splits it:
+    // an ASCII fallback in filename=, the real name percent-encoded in
+    // filename*= -- browsers prefer the latter and show the Chinese properly.
+    const ascii =
+      slug.replace(/[^\x20-\x7e]+/g, '-').replace(/-+/g, '-').replace(/^-|-$/g, '') || id;
     res.setHeader(
       'Content-Type',
       'application/vnd.openxmlformats-officedocument.wordprocessingml.document',
     );
-    res.setHeader('Content-Disposition', `attachment; filename="minutes-${slug}.docx"`);
+    res.setHeader(
+      'Content-Disposition',
+      `attachment; filename="minutes-${ascii}.docx"; filename*=UTF-8''${encodeURIComponent(`minutes-${slug}.docx`)}`,
+    );
     res.send(buffer);
   }),
 );
@@ -362,13 +435,17 @@ app.get(
   '/api/meetings/:id/transcript.txt',
   wrap(async (req, res) => {
     const id = req.params.id!;
+    await restoreDocs(id);
     const transcript = await store.readTranscript(id);
     const text = transcript
       .map((s) => `[${formatTimestamp(s.start)}] ${s.speaker}: ${s.text}`)
       .join('\n');
     res.setHeader('Content-Type', 'text/plain; charset=utf-8');
     res.setHeader('Content-Disposition', `attachment; filename="transcript-${id}.txt"`);
-    res.send(text);
+    // BOM for the same reason as minutes.md below: once saved, the file's
+    // encoding is whatever the opening app guesses, and phone viewers guess
+    // legacy code pages at bare Chinese text. The BOM settles it.
+    res.send('\ufeff' + text);
   }),
 );
 
@@ -858,7 +935,13 @@ fs.mkdirSync(path.join(config.dataDir, 'meetings'), { recursive: true });
 // past meetings are restored from Cloud Storage before anything else. Then pick
 // up any pipeline a previous instance was killed in the middle of, rather than
 // leaving a meeting stuck reporting progress nothing is making.
-void (async () => {
+//
+// The restore is a named promise because GET /api/meetings awaits it: the
+// server starts taking requests immediately, and for the few seconds the index
+// is still streaming out of the bucket, serving the list would show it empty --
+// which reads as "all my meetings are gone" to anyone opening the app right
+// after a deploy.
+const indexRestored: Promise<void> = (async () => {
   try {
     if (gcs.enabled()) {
       const started = Date.now();
@@ -869,6 +952,15 @@ void (async () => {
         );
       }
     }
+  } catch (err) {
+    console.warn('[boot] archive restore failed:', err);
+  }
+})();
+
+// The stall scan stays off the request path: resuming a transcription can run
+// for minutes, and the meeting list should not wait on that.
+void indexRestored.then(async () => {
+  try {
     // One at a time. Each stalled meeting can allocate a large buffer and a
     // model call, and starting all of them at once on a cold instance is how a
     // memory-capped container dies at boot -- which creates more stalled
@@ -877,9 +969,9 @@ void (async () => {
       resumeIfStalled(meeting);
     }
   } catch (err) {
-    console.warn('[boot] archive restore / stall scan failed:', err);
+    console.warn('[boot] stall scan failed:', err);
   }
-})();
+});
 
 server.listen(config.port, () => {
   console.log(`minutes server on :${config.port}`);
