@@ -68,7 +68,9 @@ const MINIMAL_THINKING_MODELS = new Set([
  *
  * Every model outside the list above returns a validation error for MINIMAL, so
  * it becomes LOW there. Without this, pointing a MODEL_* variable at a bigger
- * model would fail every call that stage makes. Unknown models get LOW too.
+ * model would fail every call that stage makes. Unknown models get LOW too,
+ * which holds for Gemini 3 or later only: 2.5 models take token budgets, not
+ * levels.
  */
 export function resolveThinkingLevel(
   model: string,
@@ -79,7 +81,19 @@ export function resolveThinkingLevel(
     : level;
 }
 
+const RETRYABLE_STATUS = new Set([429, 500, 502, 503, 504]);
 const RETRYABLE = /\b(?:429|500|502|503|504)\b|deadline|unavailable|overloaded|timeout/i;
+
+/**
+ * The SDK puts the HTTP status on its errors, and that settles it. The text is
+ * a guess for errors without one: a 400 that mentions "2,500 tokens" reads the
+ * same as a 500.
+ */
+function isRetryable(err: unknown): boolean {
+  const status = (err as { status?: unknown } | null | undefined)?.status;
+  if (typeof status === 'number') return RETRYABLE_STATUS.has(status);
+  return RETRYABLE.test(err instanceof Error ? err.message : String(err));
+}
 
 /**
  * Test seam.
@@ -120,8 +134,8 @@ async function callVertex(opts: GenerateOptions): Promise<string> {
         config: {
           // Minutes are a record, not a creative writing exercise. Any
           // temperature above zero is the model inventing variety we don't want.
-          // The default models ignore a custom temperature; this still applies
-          // to any other model a MODEL_* variable points at.
+          // Flash-Lite ignores a custom temperature. Whether 3.8 Flash does is
+          // unverified.
           temperature: opts.temperature ?? 0,
           maxOutputTokens: opts.maxOutputTokens ?? 32_768,
           ...(opts.thinkingLevel !== undefined
@@ -168,7 +182,7 @@ async function callVertex(opts: GenerateOptions): Promise<string> {
     } catch (err) {
       lastError = err;
       const message = err instanceof Error ? err.message : String(err);
-      const retryable = RETRYABLE.test(message) && attempt < maxAttempts;
+      const retryable = isRetryable(err) && attempt < maxAttempts;
       console.warn(
         `[gemini] ${opts.label} attempt ${attempt}/${maxAttempts} failed: ${message}`,
       );
