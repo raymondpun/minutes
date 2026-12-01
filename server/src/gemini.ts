@@ -1,4 +1,4 @@
-import { GoogleGenAI } from '@google/genai';
+import { GoogleGenAI, ThinkingLevel } from '@google/genai';
 import type { Part } from '@google/genai';
 import { config } from './config.js';
 
@@ -39,14 +39,44 @@ interface GenerateOptions {
   temperature?: number;
   maxOutputTokens?: number;
   /**
-   * Cap on thinking tokens, which come out of the same maxOutputTokens budget
-   * on Gemini 3.x. Left uncapped, a long think can starve the visible output
-   * and truncate the JSON mid-object. 0 disables thinking entirely -- right
-   * for transcription, which is perception, not reasoning.
+   * How hard the model thinks before answering. Thinking tokens come out of the
+   * same maxOutputTokens budget, so a long think can starve the visible output
+   * and truncate the JSON mid-object. MINIMAL is the least a model offers --
+   * right for transcription, which is perception, not reasoning. Omitted, the
+   * model uses its own default.
+   *
+   * A level, not a token count: token budgets are deprecated from Gemini 3
+   * onwards, where they cause intermittent 400s, and Gemini 4 always rejects
+   * them.
    */
-  thinkingBudget?: number;
+  thinkingLevel?: ThinkingLevel;
   /** Label used in logs so you can tell which stage was slow or failed. */
   label: string;
+}
+
+/** The only models that accept MINIMAL. */
+const MINIMAL_THINKING_MODELS = new Set([
+  'gemini-3.6-flash',
+  'gemini-3.5-flash',
+  'gemini-3.5-flash-lite',
+  'gemini-3.1-flash-lite',
+  'gemini-3-flash-preview',
+]);
+
+/**
+ * The thinking level to actually send for a model.
+ *
+ * Every model outside the list above returns a validation error for MINIMAL, so
+ * it becomes LOW there. Without this, pointing a MODEL_* variable at a bigger
+ * model would fail every call that stage makes. Unknown models get LOW too.
+ */
+export function resolveThinkingLevel(
+  model: string,
+  level: ThinkingLevel,
+): ThinkingLevel {
+  return level === ThinkingLevel.MINIMAL && !MINIMAL_THINKING_MODELS.has(model)
+    ? ThinkingLevel.LOW
+    : level;
 }
 
 const RETRYABLE = /429|500|502|503|504|deadline|unavailable|overloaded|timeout/i;
@@ -90,10 +120,16 @@ async function callVertex(opts: GenerateOptions): Promise<string> {
         config: {
           // Minutes are a record, not a creative writing exercise. Any
           // temperature above zero is the model inventing variety we don't want.
+          // The default models ignore a custom temperature; this still applies
+          // to any other model a MODEL_* variable points at.
           temperature: opts.temperature ?? 0,
           maxOutputTokens: opts.maxOutputTokens ?? 32_768,
-          ...(opts.thinkingBudget !== undefined
-            ? { thinkingConfig: { thinkingBudget: opts.thinkingBudget } }
+          ...(opts.thinkingLevel !== undefined
+            ? {
+                thinkingConfig: {
+                  thinkingLevel: resolveThinkingLevel(opts.model, opts.thinkingLevel),
+                },
+              }
             : {}),
           ...(opts.systemInstruction
             ? { systemInstruction: opts.systemInstruction }
@@ -121,7 +157,7 @@ async function callVertex(opts: GenerateOptions): Promise<string> {
         // guaranteed-unparseable, and it used to surface downstream as a
         // confusing "unparseable JSON" error. Name the real cause. On thinking
         // models the usual culprit is thinking tokens eating the budget, not
-        // the answer itself being too long -- hence thinkingBudget above.
+        // the answer itself being too long -- hence thinkingLevel above.
         throw new Error(
           `${opts.label} hit maxOutputTokens (${opts.maxOutputTokens ?? 32_768}) and was truncated`,
         );

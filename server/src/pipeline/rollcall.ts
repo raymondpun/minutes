@@ -1,3 +1,4 @@
+import { ThinkingLevel } from '@google/genai';
 import { config } from '../config.js';
 import { generateJson } from '../gemini.js';
 import { ROLL_CALL_SCHEMA, rollCallPrompt } from '../prompts.js';
@@ -28,10 +29,10 @@ export async function checkRollCall(
     label: 'roll-call-check',
     parts: [{ text: rollCallPrompt(text, expectedAttendees) }],
     responseSchema: ROLL_CALL_SCHEMA,
-    maxOutputTokens: 1_024,
-    // 1024 tokens is the tightest budget in the app; uncapped thinking would
-    // blow it and the roll call would never be detected as finished.
-    thinkingBudget: 0,
+    maxOutputTokens: 2_048,
+    // 2048 tokens is the tightest budget in the app; a long think would blow it
+    // and the roll call would never be detected as finished.
+    thinkingLevel: ThinkingLevel.MINIMAL,
   });
 
   return {

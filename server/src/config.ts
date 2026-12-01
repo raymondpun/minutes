@@ -59,20 +59,22 @@ export const config = {
   /**
    * Where Vertex serves the model from -- not where this container runs.
    *
-   * gemini-3.6-flash is offered on the global endpoint rather than through EU
-   * multi-region endpoints, so this defaults to "global" while the service and
-   * the recordings stay in whichever region you deployed to. The consequence is
-   * worth being explicit about: inference may happen outside that region. If
-   * that matters more than having the newest model, set this to your region and
-   * point the MODEL_* variables at one served there.
+   * Both default models are served on the global endpoint, so this defaults to
+   * "global" while the service and the recordings stay in whichever region you
+   * deployed to. The consequence is worth being explicit about: inference may
+   * happen outside that region. That was accepted deliberately. If it stops
+   * being acceptable, both models are also listed on the "us" and "eu"
+   * multi-region endpoints -- untested here, so run the preflight check first.
    */
   location: process.env.GOOGLE_CLOUD_LOCATION ?? 'global',
 
   models: {
-    live: process.env.MODEL_LIVE ?? 'gemini-3.6-flash',
-    digest: process.env.MODEL_DIGEST ?? 'gemini-3.6-flash',
-    transcribe: process.env.MODEL_TRANSCRIBE ?? 'gemini-3.6-flash',
-    minutes: process.env.MODEL_MINUTES ?? 'gemini-3.6-flash',
+    live: process.env.MODEL_LIVE ?? 'gemini-3.5-flash-lite',
+    /** Also used by the roll-call check. */
+    digest: process.env.MODEL_DIGEST ?? 'gemini-3.5-flash-lite',
+    transcribe: process.env.MODEL_TRANSCRIBE ?? 'gemini-3.5-flash-lite',
+    identify: process.env.MODEL_IDENTIFY ?? 'gemini-3.8-flash',
+    minutes: process.env.MODEL_MINUTES ?? 'gemini-3.8-flash',
   },
 
   gcsBucket: process.env.GCS_BUCKET || undefined,
