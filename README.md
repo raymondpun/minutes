@@ -153,10 +153,11 @@ npm run dev               # server :8080, web :5173
 npm run check
 ```
 
-Four tiny calls — a fraction of a cent — verifying credentials, that the model
-is served in your region, that structured output is honoured, that inline audio
-is accepted, and that the bucket is readable and writable. Every failure prints
-the exact command that fixes it.
+A few tiny calls — a fraction of a cent — verifying credentials, that every
+distinct configured model (and thinking level) is served at your Vertex location
+with structured output honoured, that the models which hear audio accept it
+inline, and that the bucket is readable and writable. Every failure prints the
+likely fix.
 
 The more valuable mode takes a real recording:
 
@@ -376,29 +377,40 @@ fewer, more coherent blocks.
 
 ## Cost
 
-For a **2-hour meeting** on `gemini-3.6-flash`
-([$1.50 / $7.50 per 1M tokens](https://evolink.ai/blog/gemini-3-6-flash-release-date)),
-audio being ~32 tokens/second:
+For a **2-hour meeting** on the default models, audio being ~32 tokens/second.
+These are estimates at the prices that apply **from 1 January 2027**:
 
-| Stage | Notes | Approx |
+| Stage | Model | Notes | Approx |
+| --- | --- | --- | --- |
+| Live pass | `gemini-3.5-flash-lite` | 126 chunks after the ramp | $0.16 |
+| Full transcript | `gemini-3.5-flash-lite` | 230k audio tokens in, long transcript out | $0.14 |
+| Rolling summary | `gemini-3.5-flash-lite` | ~24 blocks, text only | $0.03 |
+| Roll call detection | `gemini-3.5-flash-lite` | a few short text calls | under $0.01 |
+| Speaker names | `gemini-3.8-flash` | text only | $0.03 |
+| Minutes | `gemini-3.8-flash` | transcript in, document out | $0.09 |
+| | | | **~$0.46** |
+
+Until 31 December 2026 the total is about $0.40. Halve it for a one-hour
+meeting. Without the chunk ramp the live pass alone would be about $0.20.
+
+The figures leave out thinking tokens, which are billed as output, and the
+Chinese half of bilingual minutes. Expect the real bill to be somewhat higher.
+
+Prices per 1M tokens on the global endpoint, from
+[Google's pricing page](https://cloud.google.com/model-garden/pricing), checked
+1 December 2026. Audio input costs the same as text input:
+
+| Model | Input | Output |
 | --- | --- | --- |
-| Live pass | 126 chunks after the ramp | $0.66 |
-| Full transcript | 230k audio tokens in, long transcript out | $0.57 |
-| Rolling summary | ~24 blocks, text only | $0.10 |
-| Roll call detection | a few short text calls | $0.01 |
-| Speaker ID | text only | $0.03 |
-| Minutes | transcript in, document out | $0.09 |
-| | | **~$1.45** |
+| `gemini-3.5-flash-lite` | $0.30 | $2.50 |
+| `gemini-3.8-flash` through 31 December 2026 | $0.75 | $3.75 |
+| `gemini-3.8-flash` from 1 January 2027 | $1.50 | $7.50 |
 
-Halve it for a one-hour meeting. Without the chunk ramp the live pass alone
-would be $0.85.
+Any endpoint other than global costs 10% more per token.
 
-The remaining lever is `MODEL_LIVE=gemini-3.5-flash-lite`
-([$0.30 / $2.50](https://www.metacto.com/blogs/the-true-cost-of-google-gemini-a-guide-to-api-pricing-and-integration)),
-which takes the live pass to about $0.16 and the total to **~$0.85**. The
-authoritative transcript still runs on `MODEL_TRANSCRIBE`, so the only thing at
-risk is how readable the on-screen scrollback is. Worth testing on a real
-meeting rather than assuming.
+The setting that changes the total most is `MODEL_TRANSCRIBE=gemini-3.8-flash`,
+which adds about $0.43 from January and takes the total to **~$0.88**. See
+[Models](#models).
 
 Context caching would be the obvious fix for the repeated prompt —
 [cache reads are 10% of base input](https://cloud.google.com/blog/products/ai-machine-learning/vertex-ai-context-caching)
@@ -424,18 +436,43 @@ are pulled down the first time you actually open it.
 
 ## Models
 
-Checked August 2026: **Gemini 3.5 Pro is not released** — still delayed. 3.1 Pro
-is preview only. `gemini-3.6-flash` is GA on Vertex, natively multimodal, does
-transcription with diarization, and is what this uses.
+Checked 1 December 2026 on Google's Vertex / Agent Platform pages. Each pipeline
+stage has its own model:
 
-Model IDs are in `.env` and referenced from one config object. Swap them the day
-something better ships:
+| Variable | Default | Stage |
+| --- | --- | --- |
+| `MODEL_LIVE` | `gemini-3.5-flash-lite` | Live transcript on screen |
+| `MODEL_DIGEST` | `gemini-3.5-flash-lite` | Rolling summary, and roll call detection |
+| `MODEL_TRANSCRIBE` | `gemini-3.5-flash-lite` | The verbatim transcript with speakers |
+| `MODEL_IDENTIFY` | `gemini-3.8-flash` | Matching voices to names |
+| `MODEL_MINUTES` | `gemini-3.8-flash` | Drafting the minutes |
+
+**Why they differ.** The live transcript and the summary blocks never enter the
+record, so they run on the cheaper model. The names and the minutes are the
+record, and both are text-only calls that cost little on the larger model.
+
+**The transcript is on Flash-Lite pending a comparison on a real recording.**
+Nothing here has been run against real Vertex yet with these models, and no
+published Cantonese comparison of the two was found, so neither is claimed to be
+better at it. To upgrade the transcript:
 
 ```bash
-MODEL_LIVE=gemini-3.6-flash
-MODEL_TRANSCRIBE=gemini-3.6-flash
-MODEL_MINUTES=gemini-3.6-flash
+MODEL_TRANSCRIBE=gemini-3.8-flash
 ```
+
+Run `npm run check -- recording.m4a` with each setting and compare the results.
+
+**`gemini-3.6-flash`, the previous default, is being retired.** New and inactive
+Vertex projects have been blocked from it since 19 November 2026, and it shuts
+down on 28 January 2027. An old `.env`, or a `MODEL_*` variable set on Cloud Run,
+overrides the new defaults and keeps it in use. Update the `.env`, and follow
+[the upgrade steps in DEPLOY.md](DEPLOY.md#upgrading-to-a-model-per-stage) for a
+deployed service.
+
+Model IDs come from the environment and are referenced from one config object.
+They must be Gemini 3 or later, because the app sets thinking by level rather
+than by token budget. Where a stage asks for `MINIMAL` thinking and the model
+rejects it, the app sends `LOW` instead.
 
 ## Layout
 
