@@ -79,7 +79,7 @@ export function resolveThinkingLevel(
     : level;
 }
 
-const RETRYABLE = /429|500|502|503|504|deadline|unavailable|overloaded|timeout/i;
+const RETRYABLE = /\b(?:429|500|502|503|504)\b|deadline|unavailable|overloaded|timeout/i;
 
 /**
  * Test seam.
