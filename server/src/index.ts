@@ -1,5 +1,6 @@
 import express from 'express';
-import type { Request, Response } from 'express';
+import type { NextFunction, Request, Response } from 'express';
+import crypto from 'node:crypto';
 import fs from 'node:fs';
 import http from 'node:http';
 import path from 'node:path';
@@ -16,7 +17,7 @@ import { buildTranscript } from './pipeline/transcribe.js';
 import { applySpeakerNames, identifySpeakers } from './pipeline/identify.js';
 import { draftMinutes, renderMarkdown } from './pipeline/minutes.js';
 import { renderDocx } from './pipeline/docx.js';
-import { pcmDurationSeconds, pcmToWav, secondsToByteOffset, wavHeader } from './wav.js';
+import { pcmDurationSeconds, pcmToWav, secondsToByteOffset } from './wav.js';
 import { worstCaseToFinish } from './estimate.js';
 import { toUsd } from './pricing.js';
 import {
@@ -28,6 +29,7 @@ import {
   SpendLimitError,
 } from './spend.js';
 import type {
+  FailedReason,
   FailedStage,
   MeetingMeta,
   MeetingStatus,
@@ -38,7 +40,17 @@ import type {
 } from './types.js';
 
 const app = express();
-app.use(express.json({ limit: '2mb' }));
+
+/**
+ * Creating a meeting takes a small form; nothing else here takes more than a
+ * speaker list. The smaller limit is where an unauthenticated caller could put
+ * the most text into every prompt the meeting will ever send.
+ */
+const smallJson = express.json({ limit: '64kb' });
+const json = express.json({ limit: '2mb' });
+app.use((req, res, next) =>
+  req.method === 'POST' && req.path === '/api/meetings' ? smallJson(req, res, next) : json(req, res, next),
+);
 
 if (config.corsOrigins.length) {
   app.use((req, res, next) => {
@@ -59,9 +71,9 @@ const wrap =
     fn(req, res).catch((err: unknown) => {
       const message = err instanceof Error ? err.message : String(err);
       const status =
-        err instanceof WrongStatus || err instanceof Busy
+        err instanceof WrongStatus || err instanceof Busy || err instanceof TooManyRuns
           ? 409
-          : err instanceof store.BadMeetingId
+          : err instanceof store.BadMeetingId || err instanceof BadInput
             ? 400
             : (err as NodeJS.ErrnoException)?.code === 'ENOENT'
               ? 404
@@ -93,9 +105,57 @@ class WrongStatus extends Error {
 
 class Busy extends Error {
   readonly status = 409;
-  constructor() {
-    super('This meeting is already being processed. Wait for that to finish.');
+  constructor(
+    message = 'This meeting is already being processed. Wait for that to finish.',
+  ) {
+    super(message);
   }
+}
+
+class TooManyRuns extends Error {
+  readonly status = 409;
+  constructor() {
+    super(
+      `${config.run.maxConcurrent} meetings are already being processed on this server. ` +
+        'Wait for one of them to finish, then start this one again.',
+    );
+  }
+}
+
+/** A request that asks for something this server will not take. */
+class BadInput extends Error {
+  readonly status = 400;
+}
+
+/**
+ * Everything typed into the meeting form goes into every prompt the meeting
+ * sends, so its size is a cost. Too long is refused rather than cut short: a
+ * silently shortened agenda is a wrong agenda.
+ */
+const LIMITS = {
+  field: 200,
+  item: 300,
+  agenda: 50,
+  people: 60,
+} as const;
+
+function field(value: unknown, name: string): string | undefined {
+  if (value === undefined || value === null) return undefined;
+  const text = String(value).trim();
+  if (text.length > LIMITS.field) {
+    throw new BadInput(`${name} is longer than ${LIMITS.field} characters.`);
+  }
+  return text;
+}
+
+function items(value: unknown, name: string, max: number): string[] {
+  const list = toStringArray(value);
+  if (list.length > max) throw new BadInput(`${name} has more than ${max} entries.`);
+  const long = list.find((item) => item.length > LIMITS.item);
+  if (long !== undefined) {
+    throw new BadInput(`An entry in ${name} is longer than ${LIMITS.item} characters.`);
+  }
+  return list;
 }
 
 function requireStatus(
@@ -152,15 +212,15 @@ app.post(
   wrap(async (req, res) => {
     const b = req.body ?? {};
     const meta = await store.createMeeting({
-      title: String(b.title ?? 'Meeting').trim() || 'Meeting',
-      body: String(b.body ?? '').trim(),
-      location: String(b.location ?? '').trim(),
-      date: String(b.date ?? new Date().toISOString().slice(0, 10)),
-      chair: b.chair ? String(b.chair).trim() : undefined,
-      secretary: b.secretary ? String(b.secretary).trim() : undefined,
-      expectedAttendees: toStringArray(b.expectedAttendees),
-      apologies: toStringArray(b.apologies),
-      agenda: toStringArray(b.agenda),
+      title: field(b.title, 'The title') || 'Meeting',
+      body: field(b.body, 'The body') ?? '',
+      location: field(b.location, 'The location') ?? '',
+      date: field(b.date, 'The date') || new Date().toISOString().slice(0, 10),
+      chair: field(b.chair, 'The chair') || undefined,
+      secretary: field(b.secretary, 'The secretary') || undefined,
+      expectedAttendees: items(b.expectedAttendees, 'Expected attendees', LIMITS.people),
+      apologies: items(b.apologies, 'Apologies', LIMITS.people),
+      agenda: items(b.agenda, 'The agenda', LIMITS.agenda),
       pauses: [],
     });
     res.status(201).json(meta);
@@ -296,7 +356,7 @@ app.post(
       requireStatus(current, 'stop', ['roll_call', 'recording', 'paused']);
       await store.closePcm(id);
       const updated = await store.patchMeta(id, {
-        ...USER_RUN,
+        ...userRun(),
         status: 'transcribing',
         endedAt: localTime(),
         durationSeconds: await store.recordedSeconds(id),
@@ -309,7 +369,9 @@ app.post(
       await archive(id);
       res.json(updated);
       return () => runTranscription(id);
-    });
+      // Ending a recording is never refused for being busy: the transcription
+      // waits for a free slot instead.
+    }, { queue: true });
   }),
 );
 
@@ -326,6 +388,7 @@ app.put(
     await startRun(id, async () => {
       // A cold instance has only the meeting index, so fetch the roster first.
       await restoreDocs(id);
+      await notRunningElsewhere(id);
       // Not while a run is writing them, and not before there is anything to name:
       // either would start a draft nobody asked for.
       requireStatus(await store.readMeta(id), 'confirm speakers for', [
@@ -341,6 +404,10 @@ app.put(
         );
         if (!patch) return s;
         const name = typeof patch.name === 'string' ? patch.name.trim() : '';
+        // Names go into every line of the transcript the minutes are drafted from.
+        if (name.length > LIMITS.field || (typeof patch.role === 'string' && patch.role.trim().length > LIMITS.field)) {
+          throw new BadInput(`A speaker's name or role is longer than ${LIMITS.field} characters.`);
+        }
         return {
           ...s,
           name: name.length ? name : null,
@@ -362,7 +429,7 @@ app.put(
       }
 
       await store.writeSpeakers(id, merged);
-      await store.patchMeta(id, { ...USER_RUN, status: 'drafting', progress: 'Drafting minutes' });
+      await store.patchMeta(id, { ...userRun(), status: 'drafting', progress: 'Drafting minutes' });
       // After the status: the names and "drafting" reach the bucket together, so
       // a resume elsewhere drafts with these names.
       await archive(id);
@@ -378,7 +445,8 @@ app.post(
     const id = req.params.id!;
     await startRun(id, async () => {
       requireStatus(await store.readMeta(id), 'redraft', ['complete', 'failed', 'awaiting_speakers']);
-      await store.patchMeta(id, { ...USER_RUN, status: 'drafting', progress: 'Redrafting minutes' });
+      await notRunningElsewhere(id);
+      await store.patchMeta(id, { ...userRun(), status: 'drafting', progress: 'Redrafting minutes' });
       await archive(id);
       res.json({ ok: true });
       return () => runDrafting(id);
@@ -404,6 +472,10 @@ app.post(
       await restoreDocs(id);
       const meta = await store.readMeta(id);
       requireStatus(meta, 'retranscribe', ['complete', 'failed', 'awaiting_speakers']);
+      await notRunningElsewhere(id);
+      // Whatever this instance still has open for writing is finished with: the
+      // run transcribes the bytes on disk now, and reserved for exactly those.
+      await store.closePcm(id);
       // Without audio there is nothing to process. Check both homes: the local
       // recording on this instance, and the archived copy in the bucket.
       if (!(await hasAudio(id))) {
@@ -411,7 +483,7 @@ app.post(
         return undefined;
       }
       const updated = await store.patchMeta(id, {
-        ...USER_RUN,
+        ...userRun(),
         status: 'transcribing',
         progress: 'Re-processing the recording',
       });
@@ -439,13 +511,15 @@ app.post(
       await restoreStrict(id);
       const meta = await store.readMeta(id);
       requireStatus(meta, 'retry', ['failed']);
+      await notRunningElsewhere(id);
+      await store.closePcm(id);
       const plan = await retryPlan(meta);
       if (!plan.possible) {
         res.status(409).json({ error: NO_RECORDING });
         return undefined;
       }
       const updated = await store.patchMeta(id, {
-        ...USER_RUN,
+        ...userRun(),
         status: plan.from,
         progress: {
           transcribing: 'Transcribing the recording again',
@@ -633,8 +707,108 @@ function claim(id: string): boolean {
   return true;
 }
 
-/** Fields every run a person starts sets: a fresh start, with its one automatic resume back. */
-const USER_RUN = { error: undefined, failedStage: undefined, autoResumes: 0 } as const;
+/**
+ * Who is running a run, written into meta.json with each heartbeat. One per
+ * process -- kept on the global object so that a second copy of this module in
+ * the same process (the tests boot the server more than once) agrees.
+ */
+const OWNER_KEY = Symbol.for('minutes.runOwner');
+const RUN_OWNER: string = ((globalThis as Record<symbol, string>)[OWNER_KEY] ??= `${
+  process.env.K_REVISION ?? 'local'
+}/${crypto.randomBytes(4).toString('hex')}`);
+
+/**
+ * Fields every run a person starts sets: a fresh start, with its one automatic
+ * resume back, under a new run id, leased to this process.
+ */
+function userRun() {
+  return {
+    error: undefined,
+    failedStage: undefined,
+    failedReason: undefined,
+    autoResumes: 0,
+    runId: crypto.randomUUID(),
+    heartbeatAt: new Date().toISOString(),
+    runOwner: RUN_OWNER,
+  } satisfies Partial<MeetingMeta>;
+}
+
+/** Whether a run's heartbeat says it is still going somewhere else. */
+function leaseHeld(meta: Pick<MeetingMeta, 'heartbeatAt' | 'runOwner'>): boolean {
+  if (!meta.heartbeatAt || meta.runOwner === RUN_OWNER) return false;
+  const age = Date.now() - Date.parse(meta.heartbeatAt);
+  const stale = config.run.staleSeconds * 1000;
+  // A time far in the future is a broken clock, not a live run.
+  return Number.isFinite(age) && age < stale && age > -stale;
+}
+
+/**
+ * Refuse a run a person asked for while the archived copy shows another
+ * instance working on the meeting. This instance's own copy cannot show it:
+ * documents already on disk are never fetched again.
+ */
+async function notRunningElsewhere(id: string): Promise<void> {
+  if (!gcs.enabled()) return;
+  let theirs: MeetingMeta | null;
+  try {
+    const stored = await gcs.readVersioned(`meetings/${id}/meta.json`);
+    theirs = stored ? (JSON.parse(stored.text) as MeetingMeta) : null;
+  } catch (err) {
+    console.warn(`[pipeline] could not check whether ${id} is running elsewhere:`, err);
+    throw new Busy('Could not check whether this meeting is already being processed. Wait a moment.');
+  }
+  if (theirs && STAGE_OF_STATUS[theirs.status] && leaseHeld(theirs)) {
+    throw new Busy(
+      'This meeting is being processed by another copy of the server (a new version may be ' +
+        'starting). Wait a few minutes.',
+    );
+  }
+}
+
+/* Runs at once in this process. Resumes queue for a slot; people get a 409. */
+let activeRuns = 0;
+const slotQueue: Array<() => void> = [];
+
+function tryTakeSlot(): boolean {
+  if (activeRuns >= config.run.maxConcurrent) return false;
+  activeRuns++;
+  return true;
+}
+
+function takeSlot(): Promise<void> {
+  if (tryTakeSlot()) return Promise.resolve();
+  return new Promise((resolve) => slotQueue.push(resolve));
+}
+
+function releaseSlot(): void {
+  const next = slotQueue.shift();
+  // Handed straight on, so a waiter cannot be overtaken by a new request.
+  if (next) next();
+  else activeRuns--;
+}
+
+/**
+ * Keep the run's lease: a heartbeat in meta.json, archived, every minute or
+ * so for as long as `work` is going -- including through one model call that
+ * takes many minutes, which is when a deploy is most likely to land.
+ */
+async function underLease<T>(id: string, work: () => Promise<T>): Promise<T> {
+  const beat = async () => {
+    try {
+      await store.patchMeta(id, { heartbeatAt: new Date().toISOString(), runOwner: RUN_OWNER });
+      await archiveMetaOnly(id);
+    } catch (err) {
+      console.warn(`[pipeline] heartbeat for ${id} failed:`, err);
+    }
+  };
+  const timer = setInterval(() => void beat(), config.run.heartbeatSeconds * 1000);
+  timer.unref();
+  try {
+    return await work();
+  } finally {
+    clearInterval(timer);
+  }
+}
 
 const NO_RECORDING =
   'The recording is no longer available, so this meeting cannot be re-processed.';
@@ -646,20 +820,40 @@ const NO_RECORDING =
  * and answers the request, then returns the job -- or undefined if it answered
  * without starting one. A second request while either is in progress is a 409,
  * where it used to start a second pipeline writing over the first.
+ *
+ * Over the process-wide cap of concurrent runs it is a 409 too, before anything
+ * changes -- unless `queue` is set (ending a recording), when the job waits.
  */
 async function startRun(
   id: string,
   prepare: () => Promise<(() => Promise<void>) | undefined>,
+  { queue = false }: { queue?: boolean } = {},
 ): Promise<void> {
   if (!claim(id)) throw new Busy();
+  const slot = !queue && tryTakeSlot();
+  if (!queue && !slot) {
+    running.delete(id);
+    throw new TooManyRuns();
+  }
   let job: (() => Promise<void>) | undefined;
   try {
     job = await prepare();
   } finally {
-    if (!job) running.delete(id);
+    if (!job) {
+      running.delete(id);
+      if (slot) releaseSlot();
+    }
   }
   if (!job) return;
-  void job()
+  const run = job;
+  void underLease(id, async () => {
+    if (!slot) await takeSlot();
+    try {
+      await run();
+    } finally {
+      releaseSlot();
+    }
+  })
     .catch((err) => console.error(`[pipeline] run for ${id} failed:`, err))
     .finally(() => running.delete(id));
 }
@@ -679,7 +873,7 @@ async function ensureAudioArchived(id: string): Promise<boolean> {
     if (await gcs.audioExists(id)) return true;
     const size = await store.pcmSize(id);
     if (size === 0) return false;
-    await gcs.uploadAudioFromFile(id, store.pcmPath(id), wavHeader(size));
+    await gcs.uploadAudioFromFile(id, store.pcmPath(id), size);
     return true;
   } catch (err) {
     console.warn(`[archive] could not retain audio for ${id}:`, err);
@@ -711,18 +905,35 @@ function archive(id: string): Promise<void> {
   return next;
 }
 
-async function archiveNow(id: string): Promise<void> {
+async function archiveNow(id: string, metaOnly = false): Promise<void> {
   let lastError: unknown;
   for (const wait of [0, 1_500, 3_000]) {
     if (wait) await new Promise((r) => setTimeout(r, wait));
     try {
-      await gcs.archiveMeeting(id, store.meetingDir(id));
+      const kept = metaOnly
+        ? await gcs.archiveMeta(id, store.meetingDir(id))
+        : await gcs.archiveMeeting(id, store.meetingDir(id));
+      // Another instance counted a resume of this run; so must this copy.
+      if (kept !== undefined) {
+        await store.patchMeta(id, { autoResumes: kept });
+      }
       return;
     } catch (err) {
       lastError = err;
     }
   }
   console.warn(`[archive] could not archive ${id}:`, lastError);
+}
+
+/** The heartbeat: meta.json alone, in the same queue as full archives. */
+function archiveMetaOnly(id: string): Promise<void> {
+  if (!gcs.enabled()) return Promise.resolve();
+  const next = (archiveQueues.get(id) ?? Promise.resolve()).then(() => archiveNow(id, true));
+  archiveQueues.set(id, next);
+  void next.finally(() => {
+    if (archiveQueues.get(id) === next) archiveQueues.delete(id);
+  });
+  return next;
 }
 
 /**
@@ -737,7 +948,7 @@ async function restoreStrict(id: string): Promise<void> {
   } catch (err) {
     console.error(`[archive] restore failed for ${id}:`, err);
     throw new Error(
-      'The saved work for this meeting could not be loaded from storage, so nothing was run. Try again shortly.',
+      'The saved work for this meeting could not be loaded from storage, so nothing was run.',
     );
   }
 }
@@ -766,6 +977,7 @@ async function retryPlan(meta: MeetingMeta): Promise<{
   from: FailedStage;
   possible: boolean;
   transcript: Awaited<ReturnType<typeof store.readTranscript>>;
+  speakers: SpeakerIdentification[];
 }> {
   const [transcript, speakers] = await Promise.all([
     store.readTranscript(meta.id),
@@ -778,7 +990,7 @@ async function retryPlan(meta: MeetingMeta): Promise<{
   if (from === 'drafting' && speakers.length === 0) from = 'identifying';
   if (transcript.length === 0) from = 'transcribing';
   const possible = from !== 'transcribing' || (await hasAudio(meta.id));
-  return { from, possible, transcript };
+  return { from, possible, transcript, speakers };
 }
 
 /**
@@ -794,89 +1006,135 @@ async function retryOffer(meta: MeetingMeta): Promise<RetryOffer | null> {
   const worst =
     seconds === null && plan.from === 'transcribing'
       ? Number.POSITIVE_INFINITY
-      : worstCaseToFinish(plan.from, seconds ?? 0, plan.transcript, ledger().now());
+      : worstCaseToFinish(
+          plan.from,
+          meta,
+          seconds ?? 0,
+          { transcript: plan.transcript, speakers: plan.speakers },
+          ledger().now(),
+        );
   const left = await remainingNano(meta.id).catch(() => null);
   const cap = left ?? Math.round(config.spend.meetingUsd * 1e9);
   return { from: plan.from, maxUsd: toUsd(Math.min(worst, cap)) };
 }
 
+// Says nothing about what to do next: a failed meeting shows a Try again
+// button, a redraft that was interrupted leaves earlier minutes that have none.
 const INTERRUPTED_TWICE =
   'Processing was interrupted more than once, so it was stopped rather than restarted ' +
-  'automatically again. Try again to continue from the work already saved.';
+  'automatically again. The work saved so far is kept.';
 
 /**
  * Restart a run that a dead instance left half done -- at most once per run a
- * person started. Resolves when that run ends, so the boot scan can take
- * meetings one at a time.
+ * person started, and only once its lease has run out. Resolves when that run
+ * ends, so the boot scan can take meetings one at a time; waits for a free run
+ * slot first.
  */
 async function resumeIfStalled(seen: MeetingMeta): Promise<void> {
   if (!STAGE_OF_STATUS[seen.status] || !claim(seen.id)) return;
   const id = seen.id;
+  let slot = false;
   try {
-    // Read again under the claim: the copy passed in can predate a run that
-    // has finished since.
+    await takeSlot();
+    slot = true;
+    // Read again under the claim and the slot: the copy passed in can predate a
+    // run that has finished since.
     const meta = await store.readMeta(id);
     const stage = STAGE_OF_STATUS[meta.status];
     if (!stage) return;
 
-    // Written as "not under one" so that a malformed count stops too.
-    if (!((meta.autoResumes ?? 0) < 1)) {
+    const decision = await resumeDecision(meta);
+    if (decision === 'leave') return;
+    if (decision === 'give-up') {
       console.warn(`[pipeline] ${id} was interrupted again while ${stage}; not resuming`);
-      await recordFailure(id, stage, new Error(INTERRUPTED_TWICE));
+      await recordFailure(id, stage, new Error(INTERRUPTED_TWICE), 'interrupted');
       return;
     }
-    if (!(await countResume(meta))) return;
 
     console.warn(`[pipeline] resuming interrupted ${stage} for ${id}`);
-    if (stage === 'drafting') await runDrafting(id);
-    else await runTranscription(id, { reuseTranscript: stage === 'identifying' });
+    await underLease(id, () =>
+      stage === 'drafting'
+        ? runDrafting(id)
+        : runTranscription(id, { reuseTranscript: stage === 'identifying' }),
+    );
   } catch (err) {
     console.error(`[pipeline] could not resume ${id}:`, err);
   } finally {
+    if (slot) releaseSlot();
     running.delete(id);
   }
 }
 
 /**
- * Count the resume where the next instance will see it, before any model call.
+ * Whether to resume, give up, or leave a stalled-looking meeting alone, and if
+ * resuming, count it where the next instance will see it before any model call.
  *
- * With a bucket the count goes into the archived meta.json, guarded by its
- * generation: two revisions overlapping during a deploy each see "transcribing"
- * and would otherwise each resume it. If the archived copy has moved on -- the
- * run finished or failed elsewhere, or was already resumed -- that copy is taken
- * instead. False means do not run; the status is left for the next look.
+ * With a bucket the archived meta.json decides, because this instance's copy of
+ * a meeting it did not run is never refreshed:
+ *  - moved on (finished or failed elsewhere): take that copy, leave it;
+ *  - heartbeat recent, from another process: it is running there, leave it;
+ *  - already resumed once for this run (either copy): give up;
+ *  - otherwise count the resume with a write guarded by the generation just
+ *    read, so two instances cannot both win it, and take a fresh lease.
+ * Any failure on the way leaves it for the next look.
  */
-async function countResume(meta: MeetingMeta): Promise<boolean> {
+async function resumeDecision(meta: MeetingMeta): Promise<'resume' | 'give-up' | 'leave'> {
   const id = meta.id;
-  const next: MeetingMeta = { ...meta, autoResumes: (meta.autoResumes ?? 0) + 1 };
+  // Written as "not under one" so that a malformed count stops too.
+  const usedUp = (n: number | undefined) => !((n ?? 0) < 1);
   try {
-    if (gcs.enabled()) {
-      const name = `meetings/${id}/meta.json`;
-      const stored = await gcs.readVersioned(name);
-      if (stored) {
-        const theirs = JSON.parse(stored.text) as MeetingMeta;
-        if (!STAGE_OF_STATUS[theirs.status] || !((theirs.autoResumes ?? 0) < 1)) {
-          console.warn(
-            `[pipeline] not resuming ${id}: the archived copy is "${theirs.status}" ` +
-              `after ${theirs.autoResumes ?? 0} resume(s); using that`,
-          );
-          await store.patchMeta(id, {
-            progress: undefined,
-            error: undefined,
-            failedStage: undefined,
-            ...theirs,
-            id,
-          });
-          return false;
-        }
-      }
-      await gcs.writeVersioned(name, JSON.stringify(next, null, 2), stored?.version ?? null);
+    if (!gcs.enabled()) {
+      if (usedUp(meta.autoResumes)) return 'give-up';
+      await store.patchMeta(id, {
+        autoResumes: (meta.autoResumes ?? 0) + 1,
+        heartbeatAt: new Date().toISOString(),
+        runOwner: RUN_OWNER,
+      });
+      return 'resume';
     }
-    await store.patchMeta(id, { autoResumes: next.autoResumes });
-    return true;
+
+    const name = `meetings/${id}/meta.json`;
+    const stored = await gcs.readVersioned(name);
+    const theirs = stored ? (JSON.parse(stored.text) as MeetingMeta) : null;
+    if (theirs && !STAGE_OF_STATUS[theirs.status]) {
+      console.warn(
+        `[pipeline] not resuming ${id}: the archived copy is "${theirs.status}"; using that`,
+      );
+      await store.patchMeta(id, {
+        progress: undefined,
+        error: undefined,
+        failedStage: undefined,
+        failedReason: undefined,
+        ...theirs,
+        id,
+      });
+      return 'leave';
+    }
+    if (theirs && leaseHeld(theirs)) {
+      console.warn(`[pipeline] not resuming ${id}: ${theirs.runOwner} is still running it`);
+      return 'leave';
+    }
+    const used = Math.max(meta.autoResumes ?? 0, theirs?.autoResumes ?? 0);
+    if (usedUp(used)) {
+      if (used !== (meta.autoResumes ?? 0)) await store.patchMeta(id, { autoResumes: used });
+      return 'give-up';
+    }
+    const next: MeetingMeta = {
+      ...meta,
+      autoResumes: used + 1,
+      heartbeatAt: new Date().toISOString(),
+      runOwner: RUN_OWNER,
+    };
+    await gcs.writeVersioned(name, JSON.stringify(next, null, 2), stored?.version ?? null);
+    await store.patchMeta(id, {
+      autoResumes: next.autoResumes,
+      heartbeatAt: next.heartbeatAt,
+      runOwner: RUN_OWNER,
+    });
+    return 'resume';
   } catch (err) {
     console.error(`[pipeline] not resuming ${id}: the attempt could not be recorded first:`, err);
-    return false;
+    return 'leave';
   }
 }
 
@@ -888,12 +1146,17 @@ async function countResume(meta: MeetingMeta): Promise<boolean> {
  * complete, with the reason in `error`: they are still the best minutes there
  * are, and "failed" would hide them.
  */
-async function recordFailure(id: string, stage: FailedStage, err: unknown): Promise<void> {
+async function recordFailure(
+  id: string,
+  stage: FailedStage,
+  err: unknown,
+  reason: FailedReason = err instanceof SpendLimitError ? 'spend_limit' : 'error',
+): Promise<void> {
   console.error(`[pipeline] ${stage} failed for ${id}:`, err);
   try {
     if (stage === 'drafting') await restoreDocs(id);
     const keep = stage === 'drafting' && (await store.readMinutes(id)) !== null;
-    await store.fail(id, err, stage, keep ? 'complete' : 'failed');
+    await store.fail(id, err, stage, keep ? 'complete' : 'failed', reason);
   } catch (recordErr) {
     console.error(`[pipeline] could not record the failure for ${id}:`, recordErr);
     return;
@@ -905,7 +1168,9 @@ async function runTranscription(
   id: string,
   opts: { reuseTranscript?: boolean } = {},
 ): Promise<void> {
-  let stage: FailedStage = 'transcribing';
+  // A run reusing the transcript starts at identifying: if it fails before it
+  // gets there (restoring the saved work), retrying must not pay to transcribe.
+  let stage: FailedStage = opts.reuseTranscript ? 'identifying' : 'transcribing';
   try {
     if (opts.reuseTranscript) await restoreStrict(id);
     // Otherwise only so that this run's usage log is added to the archived one
@@ -918,6 +1183,7 @@ async function runTranscription(
       stage = 'identifying';
       await store.setStatus(id, 'identifying', 'Identifying who said what');
     } else {
+      stage = 'transcribing';
       if (meta.status !== 'transcribing') {
         await store.setStatus(id, 'transcribing', 'Preparing recording');
       }
@@ -1024,18 +1290,25 @@ async function runDrafting(id: string): Promise<void> {
 /* ----------------------------------------------------------- websocket --- */
 
 const server = http.createServer(app);
-const wss = new WebSocketServer({ server, path: '/ws' });
+/**
+ * The web app sends one second of audio per frame, 32 kB. The library's default
+ * ceiling is 100 MiB, which one connection could make this process buffer.
+ */
+const MAX_FRAME_BYTES = 1024 * 1024;
+
+const wss = new WebSocketServer({ server, path: '/ws', maxPayload: MAX_FRAME_BYTES });
 
 // Chunk sizing lives in config.ts so it can be tested without booting a server.
 
 wss.on('connection', (ws: WebSocket, req) => {
   const url = new URL(req.url ?? '/', 'http://localhost');
-  const meetingId = url.searchParams.get('meeting');
+  const requested = url.searchParams.get('meeting');
 
-  if (!meetingId) {
+  if (!requested || !store.isMeetingId(requested)) {
     ws.close(1008, 'meeting id required');
     return;
   }
+  const meetingId: string = requested;
 
   const send = (event: ServerEvent) => {
     if (ws.readyState === ws.OPEN) ws.send(JSON.stringify(event));
@@ -1074,7 +1347,14 @@ wss.on('connection', (ws: WebSocket, req) => {
    * clearly finished, so nobody has to press anything mid-roll-call.
    */
   const maybeEndRollCall = async (nowSeconds: number) => {
-    if (rollCallDone || rollCallChecking || rollCallText.length === 0) return;
+    if (rollCallDone || rollCallChecking) return;
+    // Hard stop. If the check keeps saying "not yet" -- a rambling chair, a
+    // transcript too poor to read -- the meeting still has to start, and the
+    // identification step works from the whole recording regardless. Checked
+    // on every frame of audio, so it fires on time even when no live text is
+    // coming back (a spending limit, or the live model failing).
+    const overrun = nowSeconds >= config.rollCall.maxSeconds;
+    if (!overrun && rollCallText.length === 0) return;
 
     const meta = await store.readMeta(meetingId).catch(() => null);
     // A transient read failure is not evidence the roll call ended, and neither
@@ -1086,11 +1366,6 @@ wss.on('connection', (ws: WebSocket, req) => {
       rollCallDone = true;
       return;
     }
-
-    // Hard stop. If the check keeps saying "not yet" -- a rambling chair, a
-    // transcript too poor to read -- the meeting still has to start, and the
-    // identification step works from the whole recording regardless.
-    const overrun = nowSeconds >= config.rollCall.maxSeconds;
 
     rollCallChecking = true;
     try {
@@ -1173,14 +1448,48 @@ wss.on('connection', (ws: WebSocket, req) => {
     }
   };
 
+  /**
+   * Frames that arrive before the meeting is confirmed to exist. Held, not
+   * dropped: the web app sends its backlog the moment a reconnect opens,
+   * without waiting for "ready", and that backlog is audio nobody can record
+   * again. Written in order once the meeting is known; thrown away, with the
+   * connection, if it is not -- so no audio.pcm is ever created for an id that
+   * was never a meeting.
+   */
+  let confirmed = false;
+  let early: Buffer[] = [];
+  let earlyBytes = 0;
+  /** A minute of reconnect backlog is ~2 MB; the check takes milliseconds. */
+  const MAX_EARLY_BYTES = 32 * 1024 * 1024;
+
   store
     .readMeta(meetingId)
-    .then(() => send({ type: 'ready', meetingId }))
-    .catch(() => ws.close(1008, 'unknown meeting'));
+    .then(() => {
+      confirmed = true;
+      const backlog = early;
+      early = [];
+      earlyBytes = 0;
+      for (const frame of backlog) handleFrame(frame);
+      send({ type: 'ready', meetingId });
+    })
+    .catch(() => {
+      early = [];
+      ws.close(1008, 'unknown meeting');
+    });
 
   ws.on('message', (data: Buffer, isBinary: boolean) => {
     if (!isBinary) return; // Control frames reserved for future use.
+    if (confirmed) return handleFrame(data);
+    earlyBytes += data.length;
+    if (earlyBytes > MAX_EARLY_BYTES) {
+      ws.close(1013, 'meeting not confirmed');
+      return;
+    }
+    early.push(data);
+  });
 
+  /** Called in arrival order; appendPcm queues the write before any await. */
+  function handleFrame(data: Buffer): void {
     void (async () => {
       try {
         await store.appendPcm(meetingId, data);
@@ -1189,6 +1498,10 @@ wss.on('connection', (ws: WebSocket, req) => {
 
         const seconds = await store.recordedSeconds(meetingId);
         send({ type: 'chunk_ack', index: chunkIndex, seconds });
+
+        if (!rollCallDone && seconds >= config.rollCall.maxSeconds) {
+          void maybeEndRollCall(seconds);
+        }
 
         if (pendingBytes < liveChunkBytes(seconds)) return;
 
@@ -1223,7 +1536,7 @@ wss.on('connection', (ws: WebSocket, req) => {
         send({ type: 'error', message: 'Failed to save audio' });
       }
     })();
-  });
+  }
 
   ws.on('close', () => {
     // Nothing to salvage from the audio: every frame was written to disk the
@@ -1238,6 +1551,18 @@ wss.on('connection', (ws: WebSocket, req) => {
       .then((seconds) => maybeDigest(seconds, true))
       .catch(() => {});
   });
+});
+
+/** A body too large, or not JSON, answered as JSON like every other API error. */
+app.use((err: unknown, _req: Request, res: Response, next: NextFunction) => {
+  const type = (err as { type?: unknown } | null)?.type;
+  if (type === 'entity.too.large') {
+    return res.status(413).json({ error: 'The request is too large.' });
+  }
+  if (type === 'entity.parse.failed') {
+    return res.status(400).json({ error: 'The request is not valid JSON.' });
+  }
+  next(err);
 });
 
 /* ------------------------------------------------------------- statics --- */

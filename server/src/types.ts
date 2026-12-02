@@ -61,6 +61,17 @@ export interface MeetingMeta {
    * for on every cold start. Reset by any run a person starts.
    */
   autoResumes?: number;
+  /**
+   * Which run a person started that the fields above belong to. A new id with
+   * each run, so an archive from an older run can be told apart and a count from
+   * this run is never lowered.
+   */
+  runId?: string;
+  /** Written every minute or so while a run is going, with the process running it. */
+  heartbeatAt?: string;
+  runOwner?: string;
+  /** Why the last run stopped, when `error` is set. */
+  failedReason?: FailedReason;
   durationSeconds?: number;
   createdAt: string;
 }
@@ -71,7 +82,13 @@ export type FailedStage = 'transcribing' | 'identifying' | 'drafting';
 export type SpendStage = 'live' | 'rollcall' | 'digest' | 'transcribe' | 'identify' | 'minutes';
 
 /** Which limit stopped a call. `live` is the half of a meeting's limit live text may use. */
-export type SpendScope = 'live' | 'meeting' | 'month';
+export type SpendScope = 'live' | 'meeting' | 'day' | 'month';
+
+/**
+ * `interrupted`: the run was cut off more than once and was not restarted
+ * again. `spend_limit`: a spending limit refused a call. `error`: anything else.
+ */
+export type FailedReason = 'interrupted' | 'spend_limit' | 'error';
 
 /** Estimated AI cost of one meeting, in USD at Google's list prices. */
 export interface MeetingUsage {
@@ -95,6 +112,8 @@ export interface MonthUsage {
   month: string;
   usd: number;
   limitUsd: number;
+  /** Today, UTC. */
+  day: { date: string; usd: number; limitUsd: number };
 }
 
 /** One line of the verbatim transcript. Cantonese stays in 口語. */

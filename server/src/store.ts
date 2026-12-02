@@ -6,6 +6,7 @@ import { config } from './config.js';
 import { pcmDurationSeconds } from './wav.js';
 import type {
   DigestBlock,
+  FailedReason,
   FailedStage,
   MeetingMeta,
   MeetingStatus,
@@ -25,6 +26,14 @@ export class BadMeetingId extends Error {
     super(`Not a valid meeting id: ${id}`);
   }
 }
+
+/**
+ * The shape createMeeting gives an id: the UTC date and eight characters. Only
+ * these are meetings; 'preflight' and the like can never be.
+ */
+const MEETING_ID = /^\d{4}-\d{2}-\d{2}-[a-z0-9]{8}$/;
+
+export const isMeetingId = (id: string): boolean => MEETING_ID.test(id);
 
 function dir(id: string): string {
   // Ids are server-generated hex, but never build a path from client input
@@ -137,9 +146,10 @@ export async function fail(
   error: unknown,
   failedStage?: FailedStage,
   status: 'failed' | 'complete' = 'failed',
+  failedReason: FailedReason = 'error',
 ): Promise<void> {
   const message = error instanceof Error ? error.message : String(error);
-  await patchMeta(id, { status, error: message, progress: undefined, failedStage });
+  await patchMeta(id, { status, error: message, progress: undefined, failedStage, failedReason });
 }
 
 export async function listMeetings(): Promise<MeetingMeta[]> {

@@ -74,7 +74,8 @@ pass(
 );
 pass(
   'spending limits',
-  `$${config.spend.meetingUsd.toFixed(2)} a meeting, $${config.spend.monthUsd.toFixed(2)} a month (estimated, USD)`,
+  `$${config.spend.meetingUsd.toFixed(2)} a meeting, $${config.spend.dayUsd.toFixed(2)} a day, ` +
+    `$${config.spend.monthUsd.toFixed(2)} a month (estimated, USD)`,
 );
 pass(
   'transcription mode',

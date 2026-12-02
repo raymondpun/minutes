@@ -342,6 +342,17 @@ export default function Recording({
   );
 }
 
+const LIMIT_TEXT: Record<SpendScope, string> = {
+  month: 'The monthly AI spending limit has been reached.',
+  day:
+    'Today’s AI spending limit has been reached. It resets at midnight UTC, and the ' +
+    'transcript and minutes may have to wait until then.',
+  meeting: 'This meeting’s AI spending limit has been reached.',
+  live:
+    'Live text has used its share of this meeting’s AI spending limit. The rest is kept ' +
+    'for the transcript and minutes.',
+};
+
 /**
  * A spending limit only stops the live text. The chair's first worry is the
  * recording, so the notice says up front that it is still running.
@@ -352,11 +363,7 @@ function Notices({ spendLimit }: { spendLimit: SpendLimitNotice | null }) {
       {spendLimit && (
         <div className="banner warn">
           <strong>Live text has paused. Recording continues.</strong>{' '}
-          {spendLimit.scope === 'month'
-            ? 'The monthly AI spending limit has been reached.'
-            : spendLimit.scope === 'meeting'
-              ? 'This meeting’s AI spending limit has been reached.'
-              : 'Live text has used its share of this meeting’s AI spending limit. The rest is kept for the transcript and minutes.'}
+          {LIMIT_TEXT[spendLimit.scope]}
         </div>
       )}
     </div>

@@ -3,6 +3,8 @@ import { api } from '../lib/api';
 import AiCost from '../components/AiCost';
 import type {
   Evidence,
+  FailedReason,
+  FailedStage,
   MeetingUsage,
   MinuteItem,
   Minutes,
@@ -17,8 +19,10 @@ interface Props {
   markdown: string;
   transcript: TranscriptSegment[];
   usage: MeetingUsage;
-  /** Set when a redraft failed: the minutes shown are the earlier ones. */
+  /** Set when a later run failed and these minutes were kept. */
   redraftError?: string;
+  failedStage?: FailedStage;
+  failedReason?: FailedReason;
   onRetranscribe: () => void;
   onNew: () => void;
 }
@@ -31,6 +35,8 @@ export default function MinutesView({
   transcript,
   usage,
   redraftError,
+  failedStage,
+  failedReason,
   onRetranscribe,
   onNew,
 }: Props) {
@@ -68,8 +74,10 @@ export default function MinutesView({
 
       {redraftError && (
         <div className="banner error">
-          <strong>Redrafting did not finish, so these are the earlier minutes.</strong>{' '}
-          {redraftError}
+          <strong>{keptMinutesHeadline(failedStage, failedReason)}</strong> {redraftError}
+          {audioAvailable && failedStage === 'drafting' && (
+            <> To make new minutes, use “Re-process from the recording” below.</>
+          )}
         </div>
       )}
 
@@ -478,4 +486,21 @@ function formatDate(iso: string): string {
     month: 'long',
     year: 'numeric',
   });
+}
+
+/**
+ * What happened, for minutes kept after a later run stopped. Only a redraft
+ * that failed leaves a meeting complete with an error; anything else is older
+ * data, and is said plainly rather than guessed at.
+ */
+function keptMinutesHeadline(stage?: FailedStage, reason?: FailedReason): string {
+  if (stage !== 'drafting') return 'Something went wrong after these minutes were drafted.';
+  switch (reason) {
+    case 'interrupted':
+      return 'Redrafting was interrupted, so these are the earlier minutes.';
+    case 'spend_limit':
+      return 'Redrafting stopped at the AI spending limit, so these are the earlier minutes.';
+    default:
+      return 'Redrafting failed, so these are the earlier minutes.';
+  }
 }

@@ -44,6 +44,7 @@ export class SpendLimitError extends Error {
     const what = {
       live: 'Live text has reached its share (half) of the AI spending limit for this meeting',
       meeting: 'The AI spending limit for this meeting has been reached',
+      day: 'The AI spending limit for today (UTC) has been reached',
       month: 'The AI spending limit for this month has been reached',
     }[scope];
     super(
@@ -64,7 +65,7 @@ export class SpendLimitError extends Error {
 export class LedgerUnavailable extends Error {
   constructor(cause: unknown) {
     super(
-      'The record of AI spending could not be read or saved, so no AI call was made. Try again later.',
+      'The record of AI spending could not be read or saved, so no AI call was made.',
       { cause },
     );
     this.name = 'LedgerUnavailable';
@@ -150,6 +151,11 @@ interface LedgerDoc {
   version: 1;
   month: string;
   meetings: Array<{ id: string; stages: StageRow[] }>;
+  /**
+   * Settled cost by UTC day of the reservation, for the daily limit. Absent from
+   * documents written before there was one.
+   */
+  days: Array<{ date: string; nano: number }>;
   reservations: ReservationRow[];
 }
 
@@ -157,8 +163,11 @@ const emptyDoc = (month: string): LedgerDoc => ({
   version: 1,
   month,
   meetings: [],
+  days: [],
   reservations: [],
 });
+
+export const dayOf = (at: number): string => new Date(at).toISOString().slice(0, 10);
 
 const isAmount = (n: unknown): n is number => Number.isSafeInteger(n) && (n as number) >= 0;
 
@@ -177,10 +186,17 @@ function parseDoc(text: string, month: string): LedgerDoc {
     ) &&
     Array.isArray(raw.reservations) &&
     raw.reservations.every(
-      (r) => typeof r?.id === 'string' && typeof r.meeting === 'string' && isAmount(r.nano),
-    );
+      (r) =>
+        typeof r?.id === 'string' &&
+        typeof r.meeting === 'string' &&
+        isAmount(r.nano) &&
+        typeof r.at === 'string',
+    ) &&
+    (raw.days === undefined ||
+      (Array.isArray(raw.days) &&
+        raw.days.every((d) => typeof d?.date === 'string' && isAmount(d.nano))));
   if (!sound) throw new Error(`The spending record for ${month} is not in the expected format`);
-  return raw;
+  return { ...raw, days: raw.days ?? [] };
 }
 
 function charge(
@@ -196,6 +212,19 @@ function charge(
   stage.nano += nano;
   stage.calls += 1;
   stage.assumed ||= assumed;
+
+  const date = row.at.slice(0, 10);
+  let day = doc.days.find((d) => d.date === date);
+  if (!day) doc.days.push((day = { date, nano: 0 }));
+  day.nano += nano;
+}
+
+/** One UTC day, settled and reserved. */
+function committedOn(doc: LedgerDoc, date: string): number {
+  return (
+    sum(doc.days.filter((d) => d.date === date).map((d) => d.nano)) +
+    sum(doc.reservations.filter((r) => r.at.slice(0, 10) === date).map((r) => r.nano))
+  );
 }
 
 const sum = (amounts: number[]): number => amounts.reduce((a, b) => a + b, 0);
@@ -288,7 +317,7 @@ interface Entry {
 interface LedgerOptions {
   storage: LedgerStorage;
   /** Read on every decision rather than once. */
-  limits: () => { meetingUsd: number; monthUsd: number };
+  limits: () => { meetingUsd: number; monthUsd: number; dayUsd: number };
   now?: () => number;
   sleep?: (ms: number) => Promise<void>;
 }
@@ -315,6 +344,7 @@ export class Ledger {
   readonly now: () => number;
 
   private readonly cache = new Map<string, Entry>();
+  private readonly reads = new Map<string, Promise<Entry>>();
   private readonly lastWrite = new Map<string, number>();
   private queue: Op[] = [];
   /** The batch being written now. */
@@ -435,11 +465,18 @@ export class Ledger {
     };
   }
 
-  /** This month's total, not counting calls still being made. */
-  async month(): Promise<{ month: string; nano: number }> {
-    const month = monthOf(this.now());
+  /** This month's and today's totals, not counting calls still being made. */
+  async month(): Promise<{ month: string; nano: number; date: string; dayNano: number }> {
+    const at = this.now();
+    const month = monthOf(at);
+    const date = dayOf(at);
     const doc = await this.view(month);
-    return { month, nano: committed(doc, () => true) - this.held(doc, () => true) };
+    return {
+      month,
+      nano: committed(doc, () => true) - this.held(doc, () => true),
+      date,
+      dayNano: committedOn(doc, date) - this.heldOn(doc, date),
+    };
   }
 
   /** The most the limits still allow this meeting, with everything in progress counted. */
@@ -448,8 +485,13 @@ export class Ledger {
     const docs = await Promise.all(monthsFor(meetingId, current).map((m) => this.view(m)));
     const limits = this.limitsNano();
     const meeting = sum(docs.map((d) => committed(d, (id) => id === meetingId)));
-    const month = committed(docs.find((d) => d.month === current)!, () => true);
-    return Math.max(0, Math.min(limits.meeting - meeting, limits.month - month));
+    const doc = docs.find((d) => d.month === current)!;
+    const month = committed(doc, () => true);
+    const day = committedOn(doc, dayOf(this.now()));
+    return Math.max(
+      0,
+      Math.min(limits.meeting - meeting, limits.month - month, limits.day - day),
+    );
   }
 
   /* ------------------------------------------------------------ worker --- */
@@ -509,7 +551,11 @@ export class Ledger {
           );
           this.lastWrite.set(month, performance.now());
           if (version === undefined) this.cache.delete(month);
-          else this.cache.set(month, { doc: attempt.doc, version, readAt: this.now() });
+          else {
+            const written = { doc: attempt.doc, version, readAt: this.now() };
+            // Ours is the newest unless a read has since seen a later generation.
+            this.remember(month, written, this.cache.get(month));
+          }
         }
 
         for (const { op, error } of attempt.refused) op.reject(error);
@@ -624,7 +670,20 @@ export class Ledger {
     };
 
     const month = over('month', 'SPEND_LIMIT_MONTH_USD', limits.month, [doc], () => true);
-    if (month || !op.perMeetingLimit) return month;
+    if (month) return month;
+
+    const date = op.row.at.slice(0, 10);
+    const today = committedOn(doc, date);
+    if (limits.day <= 0 || today + needed > limits.day) {
+      const held = this.heldOn(doc, date);
+      return new SpendLimitError('day', 'SPEND_LIMIT_DAY_USD', {
+        spent: today - held,
+        held,
+        needed,
+        limit: limits.day,
+      });
+    }
+    if (!op.perMeetingLimit) return null;
 
     const all = [doc, ...earlier];
     const mine = (meeting: string) => meeting === op.row.meeting;
@@ -652,10 +711,24 @@ export class Ledger {
     );
   }
 
-  private limitsNano(): { meeting: number; month: number } {
-    const { meetingUsd, monthUsd } = this.limits();
+  private heldOn(doc: LedgerDoc, date: string): number {
+    return sum(
+      doc.reservations
+        .filter((r) => this.inFlight.has(r.id) && r.at.slice(0, 10) === date)
+        .map((r) => r.nano),
+    );
+  }
+
+  private limitsNano(): { meeting: number; month: number; day: number } {
+    const { meetingUsd, monthUsd, dayUsd } = this.limits();
     const nano = (usd: number) => Math.floor(usd * NANO_PER_USD + 1e-6);
-    return { meeting: nano(meetingUsd), month: nano(monthUsd) };
+    return {
+      meeting: nano(meetingUsd),
+      month: nano(monthUsd),
+      // A ledger built without a daily limit (one made by hand, in a test) has
+      // none. The server's always passes one.
+      day: typeof dayUsd === 'number' ? nano(dayUsd) : Number.POSITIVE_INFINITY,
+    };
   }
 
   /* ----------------------------------------------------------- reading --- */
@@ -683,18 +756,46 @@ export class Ledger {
     return doc;
   }
 
+  /**
+   * One read per month at a time, shared by everyone who asks while it is out:
+   * a status poll every few seconds must not become a read per poll per month.
+   */
   private async load(month: string, maxAgeMs: number): Promise<Entry> {
     const hit = this.cache.get(month);
     if (hit && this.now() - hit.readAt <= maxAgeMs) return hit;
+    let pending = this.reads.get(month);
+    if (!pending) {
+      pending = this.readMonth(month).finally(() => this.reads.delete(month));
+      this.reads.set(month, pending);
+    }
+    return pending;
+  }
+
+  private async readMonth(month: string): Promise<Entry> {
+    const before = this.cache.get(month);
     const raw = await this.bounded(this.storage.read(month));
     const entry: Entry = {
       doc: raw ? parseDoc(raw.text, month) : emptyDoc(month),
       version: raw?.version ?? null,
       readAt: this.now(),
     };
-    // A write that finished meanwhile is newer than what was just read.
-    const since = this.cache.get(month);
-    if (since && since !== hit) return since;
+    return this.remember(month, entry, before);
+  }
+
+  /**
+   * Keep whichever copy is newer. Generations are numbers that only go up; for
+   * a store whose versions are not (a file hash), a copy written while this one
+   * was being read wins.
+   */
+  private remember(month: string, entry: Entry, before: Entry | undefined): Entry {
+    const current = this.cache.get(month);
+    if (current) {
+      const a = generationOf(current.version);
+      const b = generationOf(entry.version);
+      const currentIsNewer =
+        a !== null && b !== null ? a > b : current !== before;
+      if (currentIsNewer) return current;
+    }
     this.cache.set(month, entry);
     return entry;
   }
@@ -714,6 +815,11 @@ export class Ledger {
       timers.clearTimeout(timer);
     }
   }
+}
+
+function generationOf(version: string | null): bigint | null {
+  if (version === null) return 0n;
+  return /^\d+$/.test(version) ? BigInt(version) : null;
 }
 
 /** Settlements and releases, each of which does nothing if already applied. */

@@ -66,6 +66,11 @@ export function parseSpendLimit(raw: string | undefined, fallback: number, name 
   return Number(text);
 }
 
+function positiveNumber(raw: string | undefined, fallback: number): number {
+  const n = Number(raw);
+  return raw !== undefined && raw.trim() !== '' && Number.isFinite(n) && n > 0 ? n : fallback;
+}
+
 export const config = {
   port: Number(process.env.PORT ?? 8080),
 
@@ -181,6 +186,25 @@ export const config = {
       'SPEND_LIMIT_MEETING_USD',
     ),
     monthUsd: parseSpendLimit(process.env.SPEND_LIMIT_MONTH_USD, 13, 'SPEND_LIMIT_MONTH_USD'),
+    /** Per UTC day, so one bad day cannot use up the month. */
+    dayUsd: parseSpendLimit(process.env.SPEND_LIMIT_DAY_USD, 5, 'SPEND_LIMIT_DAY_USD'),
+  },
+
+  /**
+   * Post-meeting runs. A run that is going writes a heartbeat into meta.json
+   * and archives it; another instance treats the run as abandoned only once the
+   * heartbeat is older than `staleSeconds`. A deploy starts a new revision while
+   * the old one may still be mid-run, and status alone cannot tell "running
+   * over there" from "died over there".
+   */
+  run: {
+    heartbeatSeconds: positiveNumber(process.env.RUN_HEARTBEAT_SECONDS, 60),
+    staleSeconds: positiveNumber(process.env.RUN_STALE_SECONDS, 300),
+    /**
+     * Transcriptions and drafts at once in this process. Each holds a large
+     * buffer and a long model call; a third waits or is turned away.
+     */
+    maxConcurrent: 2,
   },
 
   rollCall: {

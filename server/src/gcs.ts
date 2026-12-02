@@ -6,6 +6,7 @@ import { Readable } from 'node:stream';
 import { Storage } from '@google-cloud/storage';
 import { config, WAV_HEADER_BYTES, bytesPerSecond } from './config.js';
 import { LedgerConflict, type LedgerStorage } from './ledger.js';
+import { wavHeader } from './wav.js';
 
 let storage: Storage | undefined;
 
@@ -63,8 +64,9 @@ export async function uploadAudio(
 export async function uploadAudioFromFile(
   meetingId: string,
   pcmPath: string,
-  header: Buffer,
+  totalBytes: number,
 ): Promise<string> {
+  const header = wavHeader(totalBytes);
   if (!config.gcsBucket) throw new Error('GCS_BUCKET is not configured');
   const objectName = `meetings/${meetingId}/audio.wav`;
 
@@ -75,7 +77,13 @@ export async function uploadAudioFromFile(
 
   async function* body() {
     yield header;
-    for await (const chunk of fs.createReadStream(pcmPath)) yield chunk as Buffer;
+    if (totalBytes <= 0) return;
+    // Exactly the bytes the header describes, and the cost was reserved for.
+    // A recording still being appended to would otherwise send more audio than
+    // either says.
+    for await (const chunk of fs.createReadStream(pcmPath, { start: 0, end: totalBytes - 1 })) {
+      yield chunk as Buffer;
+    }
   }
 
   await pipeline(Readable.from(body()), target);
@@ -170,7 +178,7 @@ const ARCHIVED = [
  * of the time. Without this, every past meeting would disappear between
  * meetings. This is what makes scale-to-zero safe rather than lossy.
  */
-export async function archiveMeeting(meetingId: string, dir: string): Promise<void> {
+export async function archiveMeeting(meetingId: string, dir: string): Promise<number | undefined> {
   if (!config.gcsBucket) return;
   const bucket = client().bucket(config.gcsBucket);
 
@@ -191,13 +199,53 @@ export async function archiveMeeting(meetingId: string, dir: string): Promise<vo
         .save(contents, { resumable: false });
     }),
   );
-  let meta: Buffer;
+  return archiveMeta(meetingId, dir);
+}
+
+/**
+ * Write meta.json to the bucket without lowering the count of automatic
+ * resumes for the same run. An instance still finishing a run it started
+ * would otherwise archive its own count of 0 over the 1 another instance wrote
+ * when it resumed the run -- and the next cold start would resume it again.
+ *
+ * Guarded by generation and retried on a conflict. Resolves to the count kept
+ * from the bucket when it was higher than the local one, so the caller can
+ * bring the local copy up to it.
+ */
+export async function archiveMeta(meetingId: string, dir: string): Promise<number | undefined> {
+  if (!config.gcsBucket) return undefined;
+  let local: string;
   try {
-    meta = await fsp.readFile(path.join(dir, 'meta.json'));
+    local = await fsp.readFile(path.join(dir, 'meta.json'), 'utf8');
   } catch {
-    return;
+    return undefined;
   }
-  await bucket.file(`meetings/${meetingId}/meta.json`).save(meta, { resumable: false });
+  const name = `meetings/${meetingId}/meta.json`;
+  for (let attempt = 0; attempt < 4; attempt++) {
+    const stored = await readVersioned(name);
+    let text = local;
+    let kept: number | undefined;
+    if (stored) {
+      try {
+        const theirs = JSON.parse(stored.text) as { runId?: string; autoResumes?: number };
+        const mine = JSON.parse(local) as { runId?: string; autoResumes?: number };
+        const theirCount = Number(theirs.autoResumes ?? 0);
+        if (theirs.runId === mine.runId && theirCount > Number(mine.autoResumes ?? 0)) {
+          kept = theirCount;
+          text = JSON.stringify({ ...mine, autoResumes: theirCount }, null, 2);
+        }
+      } catch {
+        /* an unreadable copy in the bucket is replaced */
+      }
+    }
+    try {
+      await writeVersioned(name, text, stored?.version ?? null);
+      return kept;
+    } catch (err) {
+      if (!(err instanceof LedgerConflict)) throw err;
+    }
+  }
+  throw new Error(`meta.json for ${meetingId} kept changing while it was being archived`);
 }
 
 async function download(

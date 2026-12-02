@@ -34,6 +34,13 @@ export interface MeetingMeta {
   failedStage?: FailedStage;
   /** How many times an interrupted run was restarted without anyone asking. */
   autoResumes?: number;
+  /** The run these fields belong to; new with each run a person starts. */
+  runId?: string;
+  /** Written every minute or so while a run is going, with the process running it. */
+  heartbeatAt?: string;
+  runOwner?: string;
+  /** Why the last run stopped, when `error` is set. */
+  failedReason?: FailedReason;
   durationSeconds?: number;
   createdAt: string;
 }
@@ -44,7 +51,10 @@ export type FailedStage = 'transcribing' | 'identifying' | 'drafting';
 export type SpendStage = 'live' | 'rollcall' | 'digest' | 'transcribe' | 'identify' | 'minutes';
 
 /** Which limit stopped a call. `live` is the half of a meeting's limit live text may use. */
-export type SpendScope = 'live' | 'meeting' | 'month';
+export type SpendScope = 'live' | 'meeting' | 'day' | 'month';
+
+/** Why the last run stopped, when `error` is set. */
+export type FailedReason = 'interrupted' | 'spend_limit' | 'error';
 
 /** Estimated AI cost of one meeting, in USD at Google's list prices. */
 export interface MeetingUsage {
@@ -73,6 +83,8 @@ export interface MonthUsage {
   month: string;
   usd: number;
   limitUsd: number;
+  /** Today, UTC. */
+  day: { date: string; usd: number; limitUsd: number };
 }
 
 export interface TranscriptSegment {

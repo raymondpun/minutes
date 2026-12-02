@@ -1,49 +1,85 @@
 import { config } from './config.js';
 import { MAX_ATTEMPTS } from './gemini.js';
-import { IDENTIFY_MAX_OUTPUT_TOKENS } from './pipeline/identify.js';
+import { applySpeakerNames, IDENTIFY_MAX_OUTPUT_TOKENS } from './pipeline/identify.js';
 import { MINUTES_MAX_OUTPUT_TOKENS } from './pipeline/minutes.js';
 import { TRANSCRIBE_MAX_OUTPUT_TOKENS, transcriptionCalls } from './pipeline/transcribe.js';
+import {
+  diarizedTranscriptPrompt,
+  identifySpeakersPrompt,
+  MINUTES_SCHEMA,
+  minutesPrompt,
+  SPEAKERS_SCHEMA,
+  TRANSCRIPT_SCHEMA,
+} from './prompts.js';
 import { AUDIO_TOKENS_PER_SECOND, worstCaseNano } from './spend.js';
-import type { FailedStage, TranscriptSegment } from './types.js';
+import type {
+  FailedStage,
+  MeetingMeta,
+  SpeakerIdentification,
+  TranscriptSegment,
+} from './types.js';
 
-/**
- * Instructions, schema and meeting details around the transcript in each
- * prompt. The longest, the minutes prompt, is under 20,000 characters.
- */
-const PROMPT_OVERHEAD_CHARS = 30_000;
+/** Fast speech, as UTF-8 JSON, for a transcript not yet made. */
+const TRANSCRIPT_BYTES_PER_SECOND = 60;
 
-/** Fast speech, timestamps and labels included, for a transcript not yet made. */
-const TRANSCRIPT_CHARS_PER_SECOND = 30;
+/** Room for a name the model has not chosen yet, per transcript line. */
+const NAME_BYTES = 64;
+
+/** Labels of speakers carried into later segments. */
+const KNOWN_SPEAKERS_BYTES = 2_000;
+
+const bytes = (text: string) => Buffer.byteLength(text);
+const schemaBytes = (schema: unknown) => bytes(JSON.stringify(schema));
 
 /**
  * The most finishing a meeting from `from` can cost at list price, in
  * nano-dollars: every call that remains, each retried to the last attempt.
  *
- * Callers cap it at what the limits still allow, since the limits stop it there
- * whatever this says -- which is what makes "at most" true even where these
- * figures are estimates (the length of a transcript not yet made).
+ * The prompts are built here exactly as the stages build them and measured the
+ * way a reservation measures them, so where the saved work is known this is
+ * what the reservations will be. A transcript not yet made, and names not yet
+ * chosen, are estimates; callers cap the result at what the limits still allow,
+ * which they enforce whatever this says.
  */
 export function worstCaseToFinish(
   from: FailedStage,
+  meta: MeetingMeta,
   audioSeconds: number,
-  transcript: TranscriptSegment[] | null,
+  saved: { transcript: TranscriptSegment[] | null; speakers: SpeakerIdentification[] },
   at: number,
 ): number {
   const { models } = config;
-  const transcriptChars = transcript?.length
-    ? transcript.reduce((n, s) => n + s.text.length + s.speaker.length + 16, 0)
-    : audioSeconds * TRANSCRIPT_CHARS_PER_SECOND;
-  const text = PROMPT_OVERHEAD_CHARS + transcriptChars;
+  const transcriptKnown = Boolean(saved.transcript?.length) && from !== 'transcribing';
+  const transcript = transcriptKnown ? saved.transcript! : [];
+  const unknownTranscriptBytes = transcriptKnown ? 0 : audioSeconds * TRANSCRIPT_BYTES_PER_SECOND;
+  // Names come from identification, which runs again unless drafting is all
+  // that is left.
+  const namesKnown = from === 'drafting';
+  const speakers = namesKnown ? saved.speakers : [];
+  const unknownNameBytes = namesKnown
+    ? 0
+    : (transcript.length + unknownTranscriptBytes / 20) * NAME_BYTES;
 
   let nano = 0;
   if (from === 'transcribing') {
     const calls = transcriptionCalls(audioSeconds);
     // Segments overlap, so together they are a little longer than the meeting.
     const seconds = audioSeconds + calls * config.segmentOverlapSeconds;
+    const prompt =
+      bytes(
+        diarizedTranscriptPrompt({
+          offsetSeconds: 0,
+          knownSpeakers: [],
+          expectedAttendees: meta.expectedAttendees ?? [],
+          isFirstSegment: true,
+        }),
+      ) +
+      schemaBytes(TRANSCRIPT_SCHEMA) +
+      KNOWN_SPEAKERS_BYTES;
     nano += worstCaseNano(
       models.transcribe,
       {
-        text: PROMPT_OVERHEAD_CHARS * calls,
+        text: prompt * calls,
         audio: seconds * AUDIO_TOKENS_PER_SECOND,
         output: TRANSCRIBE_MAX_OUTPUT_TOKENS * calls,
       },
@@ -51,8 +87,34 @@ export function worstCaseToFinish(
     );
   }
   if (from !== 'drafting') {
-    nano += worstCaseNano(models.identify, { text, audio: 0, output: IDENTIFY_MAX_OUTPUT_TOKENS }, at);
+    // The whole transcript: the stage sends a sample of it, never more.
+    const prompt =
+      bytes(
+        identifySpeakersPrompt({
+          transcript,
+          expectedAttendees: meta.expectedAttendees ?? [],
+          rollCallEndedAt: meta.rollCallEndedAt,
+        }),
+      ) +
+      schemaBytes(SPEAKERS_SCHEMA) +
+      unknownTranscriptBytes;
+    nano += worstCaseNano(
+      models.identify,
+      { text: prompt, audio: 0, output: IDENTIFY_MAX_OUTPUT_TOKENS },
+      at,
+    );
   }
-  nano += worstCaseNano(models.minutes, { text, audio: 0, output: MINUTES_MAX_OUTPUT_TOKENS }, at);
+  const minutes =
+    bytes(
+      minutesPrompt({
+        meta: { ...meta, apologies: meta.apologies ?? [], agenda: meta.agenda ?? [] },
+        transcript: applySpeakerNames(transcript, speakers),
+        speakers,
+      }),
+    ) +
+    schemaBytes(MINUTES_SCHEMA) +
+    unknownTranscriptBytes +
+    unknownNameBytes;
+  nano += worstCaseNano(models.minutes, { text: minutes, audio: 0, output: MINUTES_MAX_OUTPUT_TOKENS }, at);
   return nano * MAX_ATTEMPTS;
 }

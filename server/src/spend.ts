@@ -36,7 +36,11 @@ export const AUDIO_TOKENS_PER_SECOND = 32;
 const MIN_AUDIO_BYTES_PER_SECOND = 1_000;
 
 /** The per-meeting limit applies only to meetings. */
-const isMeeting = (id: string) => id !== PREFLIGHT_ID && id !== UNATTRIBUTED;
+/**
+ * The per-meeting limit applies to meetings, recognised by the id format the
+ * server gives them -- not by being anything other than the two names above.
+ */
+const isMeeting = (id: string) => store.isMeetingId(id);
 
 /* --------------------------------------------------------------- ledger --- */
 
@@ -51,7 +55,11 @@ export function __setLedgerForTests(ledger: Ledger | undefined): void {
   override = ledger;
 }
 
-const limits = () => ({ meetingUsd: config.spend.meetingUsd, monthUsd: config.spend.monthUsd });
+const limits = () => ({
+  meetingUsd: config.spend.meetingUsd,
+  monthUsd: config.spend.monthUsd,
+  dayUsd: config.spend.dayUsd,
+});
 
 /** Chosen per call, so the bucket can be switched on and off at run time. */
 export function ledger(): Ledger {
@@ -147,9 +155,12 @@ export interface CallHold {
 export async function reserveCall(call: SpendCall): Promise<CallHold> {
   const meetingId = call.meetingId ?? UNATTRIBUTED;
   const text =
-    call.parts.reduce((n, p) => n + (p.text?.length ?? 0), 0) +
-    (call.systemInstruction?.length ?? 0) +
-    (call.responseSchema ? JSON.stringify(call.responseSchema).length : 0);
+    // Bytes, not string length: a token is never shorter than one byte of
+    // UTF-8, but a Chinese character is one UTF-16 unit and three bytes, and a
+    // rare one can be more than one token.
+    call.parts.reduce((n, p) => n + (p.text ? Buffer.byteLength(p.text) : 0), 0) +
+    (call.systemInstruction ? Buffer.byteLength(call.systemInstruction) : 0) +
+    (call.responseSchema ? Buffer.byteLength(JSON.stringify(call.responseSchema)) : 0);
   const audio = audioTokens(call);
   const stage = stageOf(call.label);
   const l = ledger();
@@ -308,8 +319,13 @@ export async function meetingUsage(meetingId: string): Promise<MeetingUsage> {
 }
 
 export async function monthUsage(): Promise<MonthUsage> {
-  const { month, nano } = await within(ledger().month(), 3_000);
-  return { month, usd: toUsd(nano), limitUsd: config.spend.monthUsd };
+  const { month, nano, date, dayNano } = await within(ledger().month(), 3_000);
+  return {
+    month,
+    usd: toUsd(nano),
+    limitUsd: config.spend.monthUsd,
+    day: { date, usd: toUsd(dayNano), limitUsd: config.spend.dayUsd },
+  };
 }
 
 /** The most the limits still let this meeting spend, in nano-dollars. */

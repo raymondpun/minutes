@@ -596,14 +596,7 @@ function Home({
         )}
       </div>
 
-      {monthUsage && (
-        <p className="footer-note month-spend">
-          {monthUsage.limitUsd > 0
-            ? `This month: ${usd(monthUsage.usd)} of ${usd(monthUsage.limitUsd)} (estimated)` +
-              (monthUsage.usd >= monthUsage.limitUsd ? ' — limit reached' : '')
-            : 'AI is switched off this month: the spending limit is $0.'}
-        </p>
-      )}
+      {monthUsage && <p className="footer-note month-spend">{spendLine(monthUsage)}</p>}
 
       <p className="footer-note">
         Audio is processed by Gemini on Vertex AI in your own Google Cloud
@@ -682,7 +675,12 @@ function ReviewBody({
         </p>
         {retry && (
           <div className="stack">
-            <button className="btn-primary" onClick={onRetry} disabled={busy}>
+            <button
+              className="btn-primary"
+              onClick={onRetry}
+              // Nothing left to spend: it would only stop again at the first call.
+              disabled={busy || retry.maxUsd <= 0}
+            >
               {busy ? 'Starting…' : 'Try again'}
             </button>
             <p className="retry-note">
@@ -734,6 +732,8 @@ function ReviewBody({
         transcript={transcript}
         usage={snapshot.usage}
         redraftError={meta.error}
+        failedStage={meta.failedStage}
+        failedReason={meta.failedReason}
         onRetranscribe={onRetranscribe}
         onNew={onNew}
       />
@@ -777,7 +777,19 @@ function retryCostText(maxUsd: number): string {
 }
 
 /** How much a spending-limit notice says: the monthly limit outranks the rest. */
-const SCOPE_RANK: Record<SpendScope, number> = { live: 0, meeting: 1, month: 2 };
+const SCOPE_RANK: Record<SpendScope, number> = { live: 0, meeting: 1, day: 2, month: 3 };
+
+/** "This month: $1.20 of $13.00 · Today: $0.40 of $5.00 (estimated)". */
+function spendLine(usage: MonthUsage): string {
+  const part = (label: string, spent: number, limit: number) =>
+    limit > 0
+      ? `${label}: ${usd(spent)} of ${usd(limit)}${spent >= limit ? ' (limit reached)' : ''}`
+      : `${label}: AI switched off (limit $0)`;
+  const month = part('This month', usage.usd, usage.limitUsd);
+  // An older server sends no day.
+  const day = usage.day ? ` · ${part('Today', usage.day.usd, usage.day.limitUsd)}` : '';
+  return `${month}${day} (estimated)`;
+}
 
 function statusLabel(status: MeetingMeta['status']): string {
   switch (status) {
