@@ -1,4 +1,5 @@
 import { ThinkingLevel } from '@google/genai';
+import { alignSegments, readSpeechActivity, type AlignWindow, type SpeechSpan } from '../align.js';
 import { bytesPerSecond, config } from '../config.js';
 import { audioPart, generateJson } from '../gemini.js';
 import { audioSeconds as storedAudioSeconds, uploadAudioFromFile } from '../gcs.js';
@@ -27,6 +28,11 @@ interface RawSegments {
  *                Works with zero cloud setup; speaker labels drift a little more
  *                across seams, which the identification step then largely fixes
  *                because it works from names, not labels.
+ *
+ * Whenever the recording is on the local disk, the model's timestamps are then
+ * fitted to the speech in it (align.ts): they drift, and every quote's audio
+ * clip is cut by them. The archived-only route has no local audio to fit to
+ * and keeps the model's times.
  */
 export async function buildTranscript(
   meetingId: string,
@@ -107,7 +113,10 @@ export async function buildTranscript(
       // think for minutes and starve the transcript of output tokens.
       thinkingLevel: ThinkingLevel.MINIMAL,
     });
-    return normalise(result.segments ?? [], 0);
+    return alignToAudio(meetingId, normalise(result.segments ?? [], 0), await speechIn(meetingId), {
+      start: 0,
+      end: totalSeconds,
+    });
   }
 
   if (wholeWavBytes <= config.maxInlineAudioBytes) {
@@ -135,7 +144,10 @@ export async function buildTranscript(
       // think for minutes and starve the transcript of output tokens.
       thinkingLevel: ThinkingLevel.MINIMAL,
     });
-    return normalise(result.segments ?? [], 0);
+    return alignToAudio(meetingId, normalise(result.segments ?? [], 0), await speechIn(meetingId), {
+      start: 0,
+      end: totalSeconds,
+    });
   }
 
   // Segmented fallback.
@@ -147,6 +159,9 @@ export async function buildTranscript(
   const knownSpeakers = new Set<string>();
   /** Where one segment's audio ends and the next begins. */
   const seams: number[] = [];
+  // Read once for the whole file, not per segment: the threshold then comes
+  // from the whole meeting's level, and the overlaps are not read twice.
+  const speech = await speechIn(meetingId);
 
   for (let i = 0; i < segmentCount; i++) {
     const startSec = i * stride;
@@ -191,7 +206,19 @@ export async function buildTranscript(
     // beyond the clip it was given -- which happens -- would otherwise put a
     // quote minutes away from where it was actually said, and the citation
     // would look perfectly plausible while pointing at the wrong moment.
-    const shifted = normalise(result.segments ?? [], startSec, endSec - startSec);
+    //
+    // Aligned here, per segment, while these times are still one model call's
+    // own: each call drifts on its own scale from its own known offset, so the
+    // fit has to see exactly one call's output against exactly that call's
+    // audio. After the ownership filter below, the ends of the output would no
+    // longer match the ends of the audio window; after the merge, two calls'
+    // drifts would be fitted as one.
+    const shifted = alignToAudio(
+      meetingId,
+      normalise(result.segments ?? [], startSec, endSec - startSec),
+      speech,
+      { start: startSec, end: endSec },
+    );
     for (const s of shifted) knownSpeakers.add(s.speaker);
 
     // Each segment owns a half-open slice of the timeline, splitting every
@@ -214,6 +241,36 @@ export async function buildTranscript(
   // the human checking them.
   all.sort((a, b) => a.start - b.start);
   return dedupe(all, seams);
+}
+
+/**
+ * Speech in the local recording, or null when it cannot be read. Timing is a
+ * refinement: a transcript with the model's own times is still a transcript,
+ * so nothing here may fail the stage that pays for it.
+ */
+async function speechIn(meetingId: string): Promise<SpeechSpan[] | null> {
+  try {
+    return await readSpeechActivity(store.pcmPath(meetingId));
+  } catch (err) {
+    console.warn(`[align] could not read speech activity for ${meetingId}:`, err);
+    return null;
+  }
+}
+
+/** `alignSegments`, or the segments untouched if there is no audio to fit or the fit fails. */
+function alignToAudio(
+  meetingId: string,
+  segments: TranscriptSegment[],
+  speech: SpeechSpan[] | null,
+  window: AlignWindow,
+): TranscriptSegment[] {
+  if (!speech) return segments;
+  try {
+    return alignSegments(segments, speech, window);
+  } catch (err) {
+    console.warn(`[align] kept the model's timings for ${meetingId}:`, err);
+    return segments;
+  }
 }
 
 /**
