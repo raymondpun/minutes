@@ -8,6 +8,9 @@ import Preflight from './screens/Preflight';
 import Recording, { type Phase, type SpendLimitNotice } from './screens/Recording';
 import Speakers from './screens/Speakers';
 import MinutesView from './screens/MinutesView';
+import Upload from './screens/Upload';
+import ConfirmUpload from './screens/ConfirmUpload';
+import Processing from './screens/Processing';
 import AiCost from './components/AiCost';
 import { retryFromText, runBlocked, runCostText, usd } from './lib/spend';
 import type {
@@ -18,9 +21,10 @@ import type {
   MonthUsage,
   SpeakerIdentification,
   SpendScope,
+  UploadOffer,
 } from './types';
 
-type View = 'home' | 'setup' | 'preflight' | 'recording' | 'review';
+type View = 'home' | 'setup' | 'preflight' | 'recording' | 'upload' | 'review';
 
 export default function App() {
   const [view, setView] = useState<View>('home');
@@ -44,6 +48,12 @@ export default function App() {
   const [stopping, setStopping] = useState(false);
   const [spendLimit, setSpendLimit] = useState<SpendLimitNotice | null>(null);
   const [monthUsage, setMonthUsage] = useState<MonthUsage | null>(null);
+
+  // Uploaded recordings.
+  /** The file chosen on the setup screen; gone after a reload. */
+  const [uploadFile, setUploadFile] = useState<File | null>(null);
+  /** What processing the upload on screen can cost; its meta says which meeting. */
+  const [uploadOffer, setUploadOffer] = useState<UploadOffer | null>(null);
 
   const recorderRef = useRef<RecorderHandle | null>(null);
   const uplinkRef = useRef<Uplink | null>(null);
@@ -81,12 +91,19 @@ export default function App() {
 
   /* -------------------------------------------------------- recording --- */
 
-  const createMeeting = async (input: CreateMeetingInput) => {
+  const createMeeting = async (input: CreateMeetingInput, file?: File) => {
     setBusy(true);
     setError(null);
     try {
       const created = await api.createMeeting(input);
       setMeta(created);
+      if (file) {
+        setSnapshot(null);
+        setUploadOffer(null);
+        setUploadFile(file);
+        setView('upload');
+        return;
+      }
       setView('preflight');
     } catch (err) {
       setError(message(err));
@@ -360,9 +377,12 @@ export default function App() {
       if (
         !cancelled &&
         status &&
-        !['complete', 'failed', 'awaiting_speakers'].includes(status)
+        // 'uploaded' waits for the person to agree; nothing moves until then.
+        !['complete', 'failed', 'awaiting_speakers', 'uploaded'].includes(status)
       ) {
-        window.setTimeout(tick, 3000);
+        // An uploaded recording's live text arrives by this poll, so it runs faster.
+        const replay = status === 'converting' || status === 'replaying';
+        window.setTimeout(tick, replay ? 2000 : 3000);
       }
     };
     void tick();
@@ -370,6 +390,55 @@ export default function App() {
       cancelled = true;
     };
   }, [view, meta?.id, snapshot?.meta.status, loadSnapshot]);
+
+  // The confirm screen needs the offer. Straight after an upload it came with
+  // the finish; after a reload, or a refused start, it is fetched again.
+  const offerMeetingId = uploadOffer?.meta.id;
+  useEffect(() => {
+    if (view !== 'review' || snapshot?.meta.status !== 'uploaded') return;
+    const id = snapshot.meta.id;
+    if (offerMeetingId === id) return;
+    let cancelled = false;
+    void api.uploadOffer(id).then(
+      (offer) => {
+        if (!cancelled) setUploadOffer(offer);
+      },
+      (err: unknown) => {
+        if (!cancelled) setError(message(err));
+      },
+    );
+    return () => {
+      cancelled = true;
+    };
+  }, [view, snapshot?.meta.id, snapshot?.meta.status, offerMeetingId]);
+
+  /** Every byte is in and the server has checked the file: on to the confirm screen. */
+  const uploaded = async (offer: UploadOffer) => {
+    setUploadFile(null);
+    setUploadOffer(offer);
+    setMeta(offer.meta);
+    setError(null);
+    await loadSnapshot(offer.meta.id);
+    setView('review');
+  };
+
+  const processUpload = async () => {
+    if (!meta) return;
+    setBusy(true);
+    setError(null);
+    try {
+      await api.processUpload(meta.id);
+      // The snapshot now says "converting", which restarts the polling loop.
+      await loadSnapshot(meta.id);
+    } catch (err) {
+      setError(message(err));
+      // A refusal for spending may have changed the offer: fetch it again.
+      setUploadOffer(null);
+      await loadSnapshot(meta.id, true);
+    } finally {
+      setBusy(false);
+    }
+  };
 
   const confirmSpeakers = async (speakers: SpeakerIdentification[]) => {
     if (!meta) return;
@@ -387,8 +456,11 @@ export default function App() {
 
   const openMeeting = async (id: string) => {
     setError(null);
+    setUploadFile(null);
     const next = await loadSnapshot(id);
-    if (next) setView('review');
+    if (!next) return;
+    // An upload that has not finished goes back to the upload, to carry on.
+    setView(next.meta.source === 'upload' && next.meta.status === 'setup' ? 'upload' : 'review');
   };
 
   const retranscribe = async () => {
@@ -399,7 +471,7 @@ export default function App() {
     // A failure that left a transcript behind has something to lose as well.
     const savedWork =
       meta.status !== 'failed' ||
-      (snapshot?.retry?.from ?? 'transcribing') !== 'transcribing';
+      !['transcribing', 'converting'].includes(snapshot?.retry?.from ?? 'transcribing');
     if (
       savedWork &&
       !window.confirm(
@@ -459,6 +531,8 @@ export default function App() {
   const reset = () => {
     setMeta(null);
     setSnapshot(null);
+    setUploadFile(null);
+    setUploadOffer(null);
     setLiveLines([]);
     setDigest([]);
     setElapsed(0);
@@ -485,7 +559,23 @@ export default function App() {
       )}
 
       {view === 'setup' && (
-        <Setup onStart={createMeeting} onCancel={reset} busy={busy} />
+        <Setup onStart={createMeeting} onCancel={reset} busy={busy} error={error} />
+      )}
+
+      {view === 'upload' && meta && (
+        <>
+          <button className="back-link" onClick={reset}>
+            ← All meetings
+          </button>
+          <Upload
+            // A different meeting starts afresh, not part-way through another's upload.
+            key={meta.id}
+            meta={meta}
+            initialFile={uploadFile}
+            onUploaded={uploaded}
+            onLeave={reset}
+          />
+        </>
       )}
 
       {view === 'preflight' && meta && (
@@ -527,8 +617,10 @@ export default function App() {
       {view === 'review' && (
         <Review
           snapshot={snapshot}
+          uploadOffer={uploadOffer}
           busy={busy}
           error={error}
+          onProcessUpload={processUpload}
           onConfirmSpeakers={confirmSpeakers}
           onRetry={retry}
           onRedraft={redraft}
@@ -555,9 +647,7 @@ function Home({
   onNew: () => void;
   onOpen: (id: string) => void;
 }) {
-  const needsAttention = meetings.filter(
-    (m) => m.status === 'awaiting_speakers',
-  ).length;
+  const needsAttention = meetings.filter(needsYou).length;
 
   return (
     <>
@@ -566,7 +656,8 @@ function Home({
         <h1>Minutes</h1>
       </div>
       <p className="sub">
-        Records the meeting and drafts the formal minutes from it.
+        Records the meeting, or takes a recording you already have, and drafts the
+        formal minutes from it.
       </p>
 
       {error && <div className="banner error">{error}</div>}
@@ -599,13 +690,12 @@ function Home({
                   <strong>{m.title}</strong>
                   <div className="meta">
                     {formatShortDate(m.date)}
-                    {m.durationSeconds
-                      ? ` · ${Math.round(m.durationSeconds / 60)} min`
-                      : ''}
+                    {listSeconds(m) ? ` · ${Math.round(listSeconds(m) / 60)} min` : ''}
+                    {m.source === 'upload' && <span className="source-tag">Uploaded</span>}
                   </div>
                 </span>
-                <span className={`badge ${statusTone(m.status)}`}>
-                  {statusLabel(m.status)}
+                <span className={`badge ${needsYou(m) ? 'medium' : statusTone(m.status)}`}>
+                  {listLabel(m)}
                 </span>
               </button>
             ))}
@@ -625,8 +715,10 @@ function Home({
 
 interface ReviewProps {
   snapshot: MeetingSnapshot | null;
+  uploadOffer: UploadOffer | null;
   busy: boolean;
   error: string | null;
+  onProcessUpload: () => void;
   onConfirmSpeakers: (speakers: SpeakerIdentification[]) => void;
   onRetry: () => void;
   onRedraft: () => void;
@@ -658,7 +750,9 @@ function Review(props: ReviewProps) {
 
 function ReviewBody({
   snapshot,
+  uploadOffer,
   busy,
+  onProcessUpload,
   onConfirmSpeakers,
   onRetry,
   onRedraft,
@@ -676,6 +770,23 @@ function ReviewBody({
 
   const { meta, speakers, transcript, minutes, markdown } = snapshot;
 
+  if (meta.status === 'uploaded') {
+    return (
+      <ConfirmUpload
+        // A fresh tick box for each meeting.
+        key={meta.id}
+        meta={meta}
+        offer={uploadOffer?.meta.id === meta.id ? uploadOffer : null}
+        busy={busy}
+        onProcess={onProcessUpload}
+      />
+    );
+  }
+
+  if (meta.status === 'converting' || meta.status === 'replaying') {
+    return <Processing key={meta.id} snapshot={snapshot} />;
+  }
+
   if (meta.status === 'failed') {
     const { retry } = snapshot;
     return (
@@ -686,11 +797,13 @@ function ReviewBody({
         </div>
         <div className="banner error">{meta.error ?? 'Unknown error'}</div>
         <p className="sub">
-          {retry && retry.from !== 'transcribing'
-            ? 'The work done so far is saved, so this can carry on from where it stopped.'
-            : retry || snapshot.audioAvailable
-              ? 'The recording is still on the server, so nothing is lost — this can be retried.'
-              : 'The recording is no longer available.'}
+          {retry?.from === 'converting'
+            ? 'The uploaded file is still on the server, so this can be tried again.'
+            : retry && retry.from !== 'transcribing'
+              ? 'The work done so far is saved, so this can carry on from where it stopped.'
+              : retry || snapshot.audioAvailable
+                ? 'The recording is still on the server, so nothing is lost — this can be retried.'
+                : 'The recording is no longer available.'}
         </p>
         {retry && (
           <div className="stack">
@@ -814,6 +927,12 @@ function statusLabel(status: MeetingMeta['status']): string {
       return 'Recording';
     case 'paused':
       return 'Paused';
+    case 'uploaded':
+      return 'Ready to process';
+    case 'converting':
+      return 'Converting';
+    case 'replaying':
+      return 'Reading through';
     case 'transcribing':
       return 'Transcribing';
     case 'identifying':
@@ -827,6 +946,26 @@ function statusLabel(status: MeetingMeta['status']): string {
     case 'failed':
       return 'Failed';
   }
+}
+
+/** An upload that stopped part-way is not "Not started": it has a file to finish. */
+function listLabel(m: MeetingMeta): string {
+  if (m.source === 'upload' && m.status === 'setup') return 'Upload not finished';
+  return statusLabel(m.status);
+}
+
+/** Meetings that are waiting on a person, not on the server. */
+function needsYou(m: MeetingMeta): boolean {
+  return (
+    m.status === 'awaiting_speakers' ||
+    m.status === 'uploaded' ||
+    (m.source === 'upload' && m.status === 'setup')
+  );
+}
+
+/** An uploaded meeting knows its length from the file before the audio is converted. */
+function listSeconds(m: MeetingMeta): number {
+  return m.durationSeconds || m.upload?.durationSeconds || 0;
 }
 
 function statusTone(status: MeetingMeta['status']): string {
