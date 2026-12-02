@@ -12,6 +12,7 @@
  */
 import './no-network.mjs';
 
+import { execFileSync } from 'node:child_process';
 import fs from 'node:fs';
 import net from 'node:net';
 import os from 'node:os';
@@ -24,6 +25,7 @@ process.env.GOOGLE_CLOUD_LOCATION = 'global';
 // An empty and an unreadable limit: both must give the defaults.
 process.env.SPEND_LIMIT_MEETING_USD = '';
 process.env.SPEND_LIMIT_MONTH_USD = 'ten dollars';
+process.env.SPEND_LIMIT_DAY_USD = '  ';
 for (const stage of ['LIVE', 'DIGEST', 'TRANSCRIBE', 'IDENTIFY', 'MINUTES']) {
   delete process.env[`MODEL_${stage}`];
 }
@@ -53,6 +55,8 @@ const { Ledger, LedgerConflict, LedgerUnavailable, SpendLimitError } = await imp
 );
 const { costNano, priceFor } = await import('../dist/pricing.js');
 const { Bucket: GcsBucket, File: GcsFile } = await import('@google-cloud/storage');
+const gcs = await import('../dist/gcs.js');
+const store = await import('../dist/store.js');
 const { WebSocket } = await import('ws');
 
 const envLimits = { ...config.spend };
@@ -66,8 +70,10 @@ Object.assign(config.models, {
   identify: 'gemini-3.8-flash',
   minutes: 'gemini-3.8-flash',
 });
-const DEFAULT_LIMITS = { meetingUsd: 3.9, monthUsd: 13 };
+const DEFAULT_LIMITS = { meetingUsd: 3.9, monthUsd: 13, dayUsd: 5 };
 const resetLimits = () => Object.assign(config.spend, DEFAULT_LIMITS);
+const DEFAULT_RUN = { ...config.run };
+const DEFAULT_ROLL_CALL = { ...config.rollCall };
 
 let failures = 0;
 let passes = 0;
@@ -152,11 +158,11 @@ const ok200 = (text, usageMetadata, finishReason = 'STOP') => ({
   candidates: [{ finishReason }],
   ...(usageMetadata ? { usageMetadata } : {}),
 });
-/** Characters a request sends: what the reservation counts as tokens. */
-const requestChars = (req) =>
-  req.contents.flatMap((c) => c.parts).reduce((n, p) => n + (p.text?.length ?? 0), 0) +
-  (req.config.systemInstruction?.length ?? 0) +
-  (req.config.responseSchema ? JSON.stringify(req.config.responseSchema).length : 0);
+/** UTF-8 bytes a request sends: the most tokens it can be, and what the reservation counts. */
+const requestBytes = (req) =>
+  req.contents.flatMap((c) => c.parts).reduce((n, p) => n + (p.text ? Buffer.byteLength(p.text) : 0), 0) +
+  (req.config.systemInstruction ? Buffer.byteLength(req.config.systemInstruction) : 0) +
+  (req.config.responseSchema ? Buffer.byteLength(JSON.stringify(req.config.responseSchema)) : 0);
 
 /* --------------------------------------------------------------- ledger --- */
 
@@ -397,6 +403,7 @@ try {
       envLimits.monthUsd === 13,
       String(envLimits.monthUsd),
     );
+    check('blank SPEND_LIMIT_DAY_USD gives 5', envLimits.dayUsd === 5, String(envLimits.dayUsd));
     const cases = [
       [undefined, 7],
       ['', 7],
@@ -590,6 +597,111 @@ try {
     );
   }
 
+  section('2b. The daily limit');
+  {
+    resetLimits();
+    useLedger(memStorage());
+    config.spend.dayUsd = 0.005;
+    sdk = okText;
+    await textCall('2026-12-02-daya0001'); // 550,000 settled today
+    const n = requests.length;
+    // 300,000 + 4,250,000 more would make 5,100,000.
+    const big = { chars: 1_000, maxOut: 1_700 };
+    const over = await settled(textCall('2026-12-02-dayb0001', big));
+    check(
+      "a call that would pass today's limit is refused, in any meeting",
+      over.error instanceof SpendLimitError && over.error.scope === 'day' && requests.length === n,
+      over.error?.message ?? 'allowed',
+    );
+    check(
+      'the refusal names the daily limit and its variable',
+      /today \(UTC\)/.test(over.error?.message) &&
+        /SPEND_LIMIT_DAY_USD/.test(over.error?.message) &&
+        over.error?.envVar === 'SPEND_LIMIT_DAY_USD',
+      over.error?.message,
+    );
+    const preflight = await settled(textCall(spend.PREFLIGHT_ID, big));
+    check('the preflight check is held to it too', preflight.error?.scope === 'day', preflight.error?.message ?? 'allowed');
+    config.spend.monthUsd = 0.001;
+    const both = await settled(textCall('2026-12-02-dayb0001', big));
+    check('past both the month and the day, the month is named', both.error?.scope === 'month', both.error?.scope ?? 'allowed');
+    resetLimits();
+    config.spend.dayUsd = 0;
+    const zero = await settled(textCall('2026-12-02-dayc0001', { chars: 0, maxOut: 1 }));
+    check(
+      'a daily limit of 0 refuses every call',
+      zero.error?.scope === 'day' && /SPEND_LIMIT_DAY_USD is 0/.test(zero.error?.message),
+      zero.error?.message ?? 'allowed',
+    );
+    // Against an empty ledger, so nothing already spent is what refuses it.
+    const freeToday = await settled(
+      newLedger(memStorage()).reserve({ meetingId: spend.PREFLIGHT_ID, stage: 'other', nano: 0, perMeetingLimit: false, deadlineMs: 1_000 }),
+    );
+    check('a daily limit of 0 refuses even a call that would cost nothing', freeToday.error?.scope === 'day', freeToday.error?.message ?? 'allowed');
+    resetLimits();
+
+    // A call reserved before midnight belongs to the day it was reserved on.
+    const M = memStorage();
+    const LM = useLedger(M);
+    try {
+      clock = Date.UTC(2026, 11, 1, 23, 59, 59);
+      const hang = deferred();
+      sdk = () => hang.promise;
+      const n2 = requests.length;
+      const late = settled(textCall('2026-12-01-night001'));
+      await until(() => requests.length === n2 + 1);
+      clock = Date.UTC(2026, 11, 2, 0, 0, 30);
+      config.spend.dayUsd = WORST / 1e9; // room for exactly one call today
+      sdk = okText;
+      const morning = await settled(textCall('2026-12-02-morn0001'));
+      hang.resolve(okText());
+      await late;
+      await LM.flush();
+      const days = docOf(M, '2026-12').days;
+      const on = (date) => days.find((d) => d.date === date)?.nano;
+      check(
+        'a call in flight over midnight does not use up the new day',
+        !morning.error,
+        morning.error?.message ?? 'allowed',
+      );
+      check(
+        'and is charged to the day it was reserved on',
+        on('2026-12-01') === SETTLED && on('2026-12-02') === SETTLED,
+        JSON.stringify(days),
+      );
+      const totals = await LM.month();
+      check(
+        "the ledger reports today's total",
+        totals.date === '2026-12-02' && totals.dayNano === SETTLED && totals.nano === 2 * SETTLED,
+        JSON.stringify(totals),
+      );
+    } finally {
+      clock = null;
+      resetLimits();
+    }
+
+    // Written before there was a daily limit.
+    const old = memStorage();
+    old.docs.set(MONTH, {
+      version: '1',
+      text: JSON.stringify({
+        version: 1,
+        month: MONTH,
+        meetings: [{ id: '2026-12-02-olddoc01', stages: [{ stage: 'minutes', nano: 1_000, calls: 1, assumed: false }] }],
+        reservations: [],
+      }),
+    });
+    const LO = useLedger(old);
+    sdk = okText;
+    const fine = await settled(textCall('2026-12-02-olddoc01'));
+    await LO.flush();
+    check(
+      'a ledger document without days still reads, and gains them',
+      !fine.error && (await LO.month()).nano === 1_000 + SETTLED && Array.isArray(docOf(old, MONTH).days),
+      fine.error?.message ?? JSON.stringify(docOf(old, MONTH).days),
+    );
+  }
+
   /* --------------------------------------------------------- settlement --- */
 
   section('3. Settlement: what each outcome costs');
@@ -767,6 +879,23 @@ try {
       `${jSpend.nano} nano`,
     );
 
+    // A token is never shorter than a byte of UTF-8; a Chinese character is three.
+    const zh = id();
+    sdk = () => ok200('ok', undefined); // charged at the reservation
+    await generate({
+      model: MODEL,
+      label: 'identify-speakers',
+      meetingId: zh,
+      parts: [{ text: '會議'.repeat(500) }],
+      maxOutputTokens: 1_000,
+    });
+    const zhSpend = await charged(L, zh);
+    check(
+      'a Chinese prompt is reserved at 3 bytes a character',
+      zhSpend.nano === 3_000 * 300 + 1_000 * 2_500,
+      `${zhSpend.nano} nano for 1,000 characters`,
+    );
+
     // The 3.8 Flash price rise, by the ledger's clock.
     const rise = Date.UTC(2027, 0, 1);
     const flashCost = async (at, label) => {
@@ -849,6 +978,8 @@ try {
       month.nano === 5_000_000_000 && meeting.nano === 5_000_000_000 && meeting.assumed === true,
       `month ${month.nano}, meeting ${meeting.nano}`,
     );
+    // The dead reservation was made today, so it fills the daily limit too.
+    config.spend.dayUsd = 13;
     config.spend.monthUsd = 5.002;
     const n = requests.length;
     sdk = okText;
@@ -908,6 +1039,95 @@ try {
       clock = null;
       resetLimits();
     }
+
+    // Reservations that were never confirmed to the caller are taken back.
+    const slowWrites = memStorage({ opTimeoutMs: 5_000, writeDelayMs: 60 });
+    const abandonedBy = newLedger(slowWrites);
+    const abandoned = await settled(
+      abandonedBy.reserve({ meetingId: '2026-12-02-aband001', stage: 'minutes', nano: 1_000, perMeetingLimit: true, deadlineMs: 20 }),
+    );
+    await sleep(100);
+    await abandonedBy.flush();
+    check(
+      'a reservation saved after its caller gave up is released',
+      abandoned.error instanceof LedgerUnavailable && docOf(slowWrites, MONTH)?.reservations.length === 0,
+      `${abandoned.error?.name ?? 'granted'}, ${docOf(slowWrites, MONTH)?.reservations.length} left`,
+    );
+    const landed = memStorage();
+    const writeLanded = landed.write;
+    let failOnce = true;
+    landed.write = async (...args) => {
+      const version = await writeLanded(...args);
+      if (failOnce) {
+        failOnce = false;
+        throw new Error('connection reset after the write');
+      }
+      return version;
+    };
+    const unsure = newLedger(landed);
+    const lost = await settled(
+      unsure.reserve({ meetingId: '2026-12-02-landed01', stage: 'minutes', nano: 1_000, perMeetingLimit: true, deadlineMs: 1_000 }),
+    );
+    const flushed = await unsure.flush();
+    check(
+      'a reservation whose save failed, but landed, is released',
+      lost.error instanceof LedgerUnavailable && flushed && docOf(landed, MONTH).reservations.length === 0,
+      `${lost.error?.name ?? 'granted'}, ${docOf(landed, MONTH).reservations.length} left`,
+    );
+
+    // One read per month at a time.
+    const counted = memStorage();
+    const gate = deferred();
+    let reads = 0;
+    const readCounted = counted.read;
+    counted.read = async (month) => {
+      if (month === MONTH) reads++;
+      await gate.promise;
+      return readCounted(month);
+    };
+    const shared = newLedger(counted);
+    const loads = Promise.all([
+      shared.month(),
+      shared.month(),
+      shared.meeting('2026-12-02-reads001'),
+      shared.remaining('2026-12-02-reads001'),
+    ]);
+    await sleep(5);
+    gate.resolve();
+    await loads;
+    check('concurrent loads of one month make one storage read', reads === 1, `${reads} reads`);
+
+    // A slow read must not put an older copy over a newer one written meanwhile.
+    const raced = memStorage();
+    const LR2 = useLedger(raced);
+    sdk = okText;
+    await textCall('2026-12-02-gener001');
+    await LR2.flush();
+    const slowGate = deferred();
+    const readRaced = raced.read;
+    raced.read = async (month) => {
+      const snapshot = await readRaced(month);
+      if (month === MONTH) await slowGate.promise;
+      return snapshot;
+    };
+    try {
+      clock = Date.now() + 11_000; // the cached copy is too old to show
+      const slow = LR2.month();
+      await sleep(5);
+      await textCall('2026-12-02-gener002'); // written while the read is out
+      await LR2.flush();
+      slowGate.resolve();
+      const seen = await slow;
+      check(
+        'a read that started before a write does not replace what was written',
+        seen.nano === 2 * SETTLED,
+        `${seen.nano} nano, expected ${2 * SETTLED}`,
+      );
+    } finally {
+      clock = null;
+      raced.read = readRaced;
+    }
+    resetLimits();
 
     // Fail closed.
     const cases = {
@@ -1093,13 +1313,19 @@ try {
     check('and no retry offer when it has not failed', got?.retry === null, JSON.stringify(got?.retry));
 
     const month = await api(base, 'GET', '/api/usage');
+    const totals = await L.month();
     check(
-      'GET /api/usage is { month, usd, limitUsd }',
+      'GET /api/usage is { month, usd, limitUsd, day: { date, usd, limitUsd } }',
       month.status === 200 &&
         month.body.month === MONTH &&
         month.body.limitUsd === 13 &&
-        Math.abs(month.body.usd - (await L.month()).nano / 1e9) < 1e-12 &&
-        Object.keys(month.body).sort().join() === 'limitUsd,month,usd',
+        Math.abs(month.body.usd - totals.nano / 1e9) < 1e-12 &&
+        Object.keys(month.body).sort().join() === 'day,limitUsd,month,usd' &&
+        month.body.day?.date === new Date().toISOString().slice(0, 10) &&
+        month.body.day.limitUsd === 5 &&
+        Math.abs(month.body.day.usd - totals.dayNano / 1e9) < 1e-12 &&
+        month.body.day.usd > 0 &&
+        Object.keys(month.body.day).sort().join() === 'date,limitUsd,usd',
       JSON.stringify(month.body),
     );
 
@@ -1160,6 +1386,12 @@ try {
     );
     const spent = (await charged(L, D)).nano / 1e9;
     check('what it cost is within the offer', spent <= offer.maxUsd, `$${spent} of at most $${offer.maxUsd}`);
+    const afterRetry = await settled(store.appendPcm(D, ONE_SECOND));
+    check(
+      'retry closes the recording: no audio can be added to what it transcribes',
+      afterRetry.error !== undefined && fs.statSync(path.join(meetingDir(D), 'audio.pcm')).size === 32_000,
+      afterRetry.error?.name ?? 'written',
+    );
 
     const I = '2026-12-02-retryi01';
     seedMeeting(
@@ -1244,6 +1476,7 @@ try {
         kept.meta.status === 'complete' &&
         /the model refused/.test(kept.meta.error) &&
         kept.meta.failedStage === 'drafting' &&
+        kept.meta.failedReason === 'error' &&
         kept.markdown === '# OLD MINUTES',
       `${kept.meta.status}: ${kept.meta.error}`,
     );
@@ -1253,8 +1486,8 @@ try {
     await until(() => metaOf(N).status !== 'drafting');
     check(
       'without earlier minutes it is failed, at the drafting stage',
-      metaOf(N).status === 'failed' && metaOf(N).failedStage === 'drafting',
-      `${metaOf(N).status} / ${metaOf(N).failedStage}`,
+      metaOf(N).status === 'failed' && metaOf(N).failedStage === 'drafting' && metaOf(N).failedReason === 'error',
+      `${metaOf(N).status} / ${metaOf(N).failedStage} / ${metaOf(N).failedReason}`,
     );
 
     // A limit reached mid-pipeline is the reason the meeting shows.
@@ -1271,8 +1504,9 @@ try {
       metaOf(Q).status === 'failed' &&
         /SPEND_LIMIT_MEETING_USD/.test(metaOf(Q).error) &&
         metaOf(Q).failedStage === 'drafting' &&
+        metaOf(Q).failedReason === 'spend_limit' &&
         requests.length === nQ,
-      metaOf(Q).error,
+      `${metaOf(Q).failedReason}: ${metaOf(Q).error}`,
     );
 
     // The ceiling holds against the worst a retry can do: three attempts that
@@ -1281,17 +1515,26 @@ try {
     const worstSdk = (req, i) => {
       if (i < 3) throw new Error('deadline exceeded');
       const r = pipelineSdk()(req);
-      return { ...r, usageMetadata: usage(requestChars(req), req.config.maxOutputTokens) };
+      return { ...r, usageMetadata: usage(requestBytes(req), req.config.maxOutputTokens) };
     };
-    const bound = async (id, meta) => {
-      seedMeeting(id, { status: 'failed', failedStage: 'drafting', ...meta }, { 'transcript.json': TRANSCRIPT, 'speakers.json': SPEAKERS, 'audio.pcm': ONE_SECOND });
-      const maxUsd = (await api(base, 'GET', `/api/meetings/${id}`)).body.retry.maxUsd;
-      const first = requests.length;
-      sdk = (req) => worstSdk(req, requests.length - 1 - first);
-      await api(base, 'POST', `/api/meetings/${id}/retry`);
-      await until(() => metaOf(id).status !== 'drafting');
-      const used = (await charged(L, id)).nano / 1e9;
-      return { maxUsd, used, attempts: requests.length - first, status: metaOf(id).status };
+    // About $1 each, so on a ledger of their own and out of reach of the daily
+    // and monthly limits, which would otherwise cap both the offer and the run.
+    const bound = async (id, meta, files = {}) => {
+      Object.assign(config.spend, { dayUsd: 100, monthUsd: 100 });
+      const own = useLedger(memStorage());
+      try {
+        seedMeeting(id, { status: 'failed', failedStage: 'drafting', ...meta }, { 'transcript.json': TRANSCRIPT, 'speakers.json': SPEAKERS, 'audio.pcm': ONE_SECOND, ...files });
+        const maxUsd = (await api(base, 'GET', `/api/meetings/${id}`)).body.retry.maxUsd;
+        const first = requests.length;
+        sdk = (req) => worstSdk(req, requests.length - 1 - first);
+        await api(base, 'POST', `/api/meetings/${id}/retry`);
+        await until(() => metaOf(id).status !== 'drafting');
+        const used = (await charged(own, id)).nano / 1e9;
+        return { maxUsd, used, attempts: requests.length - first, status: metaOf(id).status };
+      } finally {
+        resetLimits();
+        spend.__setLedgerForTests(L);
+      }
     };
     const typical = await bound('2026-12-02-bound001', {});
     check(
@@ -1299,15 +1542,50 @@ try {
       typical.attempts === MAX_ATTEMPTS && typical.used <= typical.maxUsd && typical.status === 'complete',
       `$${typical.used.toFixed(4)} of at most $${typical.maxUsd.toFixed(4)} in ${typical.attempts} attempts`,
     );
-    // Everything a person typed into the meeting goes into the prompt too, but
-    // worstCaseToFinish allows a fixed 30,000 characters for all of it.
+    // Everything a person typed into the meeting goes into the prompt too.
     const agenda = Array.from({ length: 20 }, (_, i) => `Item ${i + 1}: ${'report and discussion '.repeat(70)}`);
     const longAgenda = await bound('2026-12-02-bound003', { agenda });
-    knownBug(
+    check(
       'maxUsd is an upper bound for a meeting with a long agenda',
       longAgenda.used <= longAgenda.maxUsd,
       `$${longAgenda.used.toFixed(4)} of at most $${longAgenda.maxUsd.toFixed(4)}, agenda ${agenda.join('').length} chars`,
     );
+    const people = Array.from({ length: 60 }, (_, i) => `${'Attendee with a long name '.repeat(8)}${i}`.slice(0, 200));
+    const crowd = await bound('2026-12-02-bound004', { expectedAttendees: people, apologies: people });
+    check(
+      'and with the longest attendee and apology lists the form allows',
+      crowd.used <= crowd.maxUsd && crowd.status === 'complete',
+      `$${crowd.used.toFixed(4)} of at most $${crowd.maxUsd.toFixed(4)}`,
+    );
+    // Chinese is three bytes a character, and names go into every line.
+    const zhLine = '我哋今日討論財務報告，預算遲咗交，要搵人跟進。';
+    const zhTranscript = Array.from({ length: 80 }, (_, i) => ({
+      start: i * 5,
+      end: i * 5 + 4,
+      speaker: `Speaker ${(i % 3) + 1}`,
+      text: zhLine.repeat(5),
+    }));
+    const zhSpeakers = [1, 2, 3].map((k) => ({
+      speakerId: `Speaker ${k}`,
+      name: `${'區'.repeat(199)}${k}`,
+      role: '董事'.repeat(100),
+      confidence: 'high',
+      evidence: null,
+      evidenceTime: null,
+      segmentCount: 27,
+    }));
+    const zhAgenda = Array.from({ length: 50 }, (_, i) => `${i + 1}. ${'財務報告及討論'.repeat(43)}`.slice(0, 300));
+    const chinese = await bound(
+      '2026-12-02-bound005',
+      { title: '董事會'.repeat(66), agenda: zhAgenda, expectedAttendees: zhSpeakers.map((sp) => sp.name) },
+      { 'transcript.json': zhTranscript, 'speakers.json': zhSpeakers },
+    );
+    check(
+      'and with Chinese text and 200-character speaker names, drafting all that is left',
+      chinese.used <= chinese.maxUsd && chinese.status === 'complete',
+      `$${chinese.used.toFixed(4)} of at most $${chinese.maxUsd.toFixed(4)}`,
+    );
+
     config.spend.meetingUsd = 0.4;
     const tight = '2026-12-02-bound002';
     seedMeeting(tight, { status: 'failed', failedStage: 'drafting' }, { 'transcript.json': TRANSCRIPT, 'speakers.json': SPEAKERS });
@@ -1317,6 +1595,28 @@ try {
       'and never more than the meeting limit leaves',
       tightOffer && tightOffer.maxUsd <= 0.4 && tightOffer.maxUsd < typical.maxUsd,
       JSON.stringify(tightOffer),
+    );
+    config.spend.dayUsd = (await L.month()).dayNano / 1e9 + 0.25; // $0.25 left today
+    const dayOffer = (await api(base, 'GET', `/api/meetings/${tight}`)).body.retry;
+    resetLimits();
+    check(
+      'or than today leaves',
+      dayOffer && dayOffer.maxUsd <= 0.25 + 1e-9 && dayOffer.maxUsd > 0.2,
+      JSON.stringify(dayOffer),
+    );
+
+    // A transcript on disk that cannot be read is not the same as none.
+    const U = '2026-12-02-corrupt1';
+    seedMeeting(U, { status: 'failed', failedStage: 'identifying' }, { 'transcript.json': '{"segments": [', 'audio.pcm': ONE_SECOND });
+    sdk = pipelineSdk();
+    const nU = requests.length;
+    const retryU = await api(base, 'POST', `/api/meetings/${U}/retry`);
+    await until(() => !['transcribing', 'identifying', 'drafting'].includes(metaOf(U).status));
+    const paidU = requests.slice(nU).map(stageOfRequest);
+    check(
+      'retry does not pay for a new transcript when the saved one cannot be read',
+      !paidU.includes('transcribe'),
+      `${retryU.status} from ${retryU.body?.status}: ${paidU.join(', ') || 'no calls'}`,
     );
   }
 
@@ -1368,13 +1668,14 @@ try {
       requests.length === nq &&
         metaOf(Q).status === 'failed' &&
         metaOf(Q).failedStage === 'drafting' &&
+        metaOf(Q).failedReason === 'interrupted' &&
         /interrupted more than once/.test(metaOf(Q).error),
-      `${requests.length - nq} call(s), ${metaOf(Q).status}: ${metaOf(Q).error}`,
+      `${requests.length - nq} call(s), ${metaOf(Q).status}/${metaOf(Q).failedReason}: ${metaOf(Q).error}`,
     );
     const retried = await api(base, 'POST', `/api/meetings/${Q}/retry`);
     check(
       'a run the person starts resets the count',
-      retried.status === 200 && retried.body.autoResumes === 0,
+      retried.status === 200 && retried.body.autoResumes === 0 && retried.body.failedReason === undefined,
       `${retried.status} autoResumes=${retried.body?.autoResumes}`,
     );
     await until(() => metaOf(Q).status === 'complete');
@@ -1383,17 +1684,158 @@ try {
       ['retranscribe', 'failed', { 'audio.pcm': ONE_SECOND }],
       ['speakers', 'awaiting_speakers', {}],
     ]) {
-      const id = `2026-12-02-reset-${route.slice(0, 4)}`;
+      const id = `2026-12-02-reset${route.slice(0, 3)}`;
       seedMeeting(id, { status, autoResumes: 1 }, { 'transcript.json': TRANSCRIPT, 'speakers.json': SPEAKERS, ...files });
       const r = await api(base, route === 'speakers' ? 'PUT' : 'POST', `/api/meetings/${id}/${route}`, route === 'speakers' ? { speakers: [{ speakerId: 'Speaker 2', name: 'Cheryl Lau' }] } : undefined);
       await until(() => !['drafting', 'transcribing', 'identifying'].includes(metaOf(id).status));
       check(`${route} resets it too`, r.status === 200 && metaOf(id).autoResumes === 0, `${r.status} autoResumes=${metaOf(id).autoResumes}`);
+      if (route === 'retranscribe') {
+        const added = await settled(store.appendPcm(id, ONE_SECOND));
+        check('retranscribe closes the recording', added.error !== undefined, added.error?.name ?? 'written');
+      }
     }
-    const stop = '2026-12-02-reset-stop';
+    const stop = '2026-12-02-resetstp';
     seedMeeting(stop, { status: 'recording', autoResumes: 1 }, { 'audio.pcm': ONE_SECOND });
     const rs = await api(base, 'POST', `/api/meetings/${stop}/stop`);
     await until(() => !['drafting', 'transcribing', 'identifying'].includes(metaOf(stop).status));
     check('stop resets it too', rs.status === 200 && metaOf(stop).autoResumes === 0, `${rs.status} autoResumes=${metaOf(stop).autoResumes}`);
+
+    // A saved transcript that cannot be read is not "none saved".
+    const X = '2026-12-02-unread01';
+    seedMeeting(X, { status: 'identifying' }, { 'audio.pcm': ONE_SECOND });
+    fs.mkdirSync(path.join(meetingDir(X), 'transcript.json')); // EISDIR on read
+    sdk = pipelineSdk();
+    const nx = requests.length;
+    await api(base, 'GET', `/api/meetings/${X}`);
+    await until(() => metaOf(X).status !== 'identifying');
+    check(
+      'resuming at identifying with an unreadable transcript fails there, without transcribing',
+      requests.length === nx && metaOf(X).status === 'failed' && metaOf(X).failedStage === 'identifying',
+      `${requests.slice(nx).map(stageOfRequest).join() || 'no calls'}, ${metaOf(X).status}/${metaOf(X).failedStage}`,
+    );
+  }
+
+  section('9a. Meeting fields are capped, and so is the work at once');
+  {
+    const create = (body) => api(base, 'POST', '/api/meetings', body);
+    const long = 'x'.repeat(201);
+    const fields = ['title', 'body', 'location', 'date', 'chair', 'secretary'];
+    const fieldResults = [];
+    for (const f of fields) {
+      const over = await create({ title: 'ok', [f]: long });
+      const at = await create({ title: 'ok', [f]: 'x'.repeat(200) });
+      fieldResults.push(`${f}:${over.status}/${at.status}`);
+      if (over.status !== 400 || typeof over.body?.error !== 'string' || at.status !== 201) {
+        fieldResults.push('!');
+      }
+    }
+    check(
+      'each text field over 200 characters is a 400 with a JSON error; 200 is accepted',
+      !fieldResults.includes('!'),
+      fieldResults.join(' '),
+    );
+    const list = (n, len = 10) => Array.from({ length: n }, (_, i) => `${i}`.padEnd(len, 'y'));
+    const listCases = [
+      ['agenda', 51, 50],
+      ['expectedAttendees', 61, 60],
+      ['apologies', 61, 60],
+    ];
+    const listResults = [];
+    for (const [f, over, max] of listCases) {
+      const tooMany = await create({ title: 'ok', [f]: list(over) });
+      const atMax = await create({ title: 'ok', [f]: list(max) });
+      const tooLong = await create({ title: 'ok', [f]: list(1, 301) });
+      const atLong = await create({ title: 'ok', [f]: list(1, 300) });
+      listResults.push(`${f}:${tooMany.status}/${atMax.status}/${tooLong.status}/${atLong.status}`);
+      if (tooMany.status !== 400 || atMax.status !== 201 || tooLong.status !== 400 || atLong.status !== 201) listResults.push('!');
+    }
+    check(
+      'lists are capped by entries (50 agenda items, 60 people) and entries at 300 characters',
+      !listResults.includes('!'),
+      listResults.join(' '),
+    );
+    const huge = await create({ title: 'ok', notes: 'z'.repeat(70 * 1024) });
+    check(
+      'a body over 64 kB is a 413 with a JSON error',
+      huge.status === 413 && typeof huge.body?.error === 'string',
+      `${huge.status} ${JSON.stringify(huge.body)}`,
+    );
+    const garbled = await fetch(`${base}/api/meetings`, {
+      method: 'POST',
+      headers: { 'Content-Type': 'application/json' },
+      body: '{"title": ',
+    });
+    const garbledBody = await garbled.json().catch(() => null);
+    check('a body that is not JSON is a 400 with a JSON error', garbled.status === 400 && typeof garbledBody?.error === 'string', `${garbled.status}`);
+
+    const named = '2026-12-02-names001';
+    seedMeeting(named, { status: 'awaiting_speakers' }, { 'transcript.json': TRANSCRIPT, 'speakers.json': SPEAKERS });
+    const nn = requests.length;
+    const tooLongName = await api(base, 'PUT', `/api/meetings/${named}/speakers`, {
+      speakers: [{ speakerId: 'Speaker 2', name: 'n'.repeat(201) }],
+    });
+    const tooLongRole = await api(base, 'PUT', `/api/meetings/${named}/speakers`, {
+      speakers: [{ speakerId: 'Speaker 2', name: 'Cheryl Lau', role: 'r'.repeat(201) }],
+    });
+    check(
+      'a 201-character speaker name or role is refused, and nothing changes',
+      tooLongName.status === 400 &&
+        tooLongRole.status === 400 &&
+        metaOf(named).status === 'awaiting_speakers' &&
+        JSON.parse(fs.readFileSync(path.join(meetingDir(named), 'speakers.json'), 'utf8'))[1].name === 'Cheryl Lau' &&
+        requests.length === nn,
+      `${tooLongName.status}/${tooLongRole.status}, ${metaOf(named).status}`,
+    );
+
+    // Two runs at once in this process.
+    const hang = deferred();
+    sdk = () => hang.promise;
+    const busy = ['2026-12-02-busy0001', '2026-12-02-busy0002', '2026-12-02-busy0003'];
+    for (const id of busy) seedMeeting(id, { status: 'complete' }, { 'transcript.json': TRANSCRIPT, 'speakers.json': SPEAKERS });
+    const nb = requests.length;
+    const first = await api(base, 'POST', `/api/meetings/${busy[0]}/minutes/regenerate`);
+    const second = await api(base, 'POST', `/api/meetings/${busy[1]}/minutes/regenerate`);
+    await until(() => requests.length === nb + 2);
+    const third = await api(base, 'POST', `/api/meetings/${busy[2]}/minutes/regenerate`);
+    check(
+      'a third run a person starts is a 409 while two are going, and nothing changes',
+      first.status === 200 &&
+        second.status === 200 &&
+        third.status === 409 &&
+        /already being processed on this server/.test(third.body?.error) &&
+        metaOf(busy[2]).status === 'complete',
+      `${first.status}, ${second.status}, ${third.status}: ${third.body?.error}`,
+    );
+    const ending = '2026-12-02-busystop';
+    seedMeeting(ending, { status: 'recording' }, { 'audio.pcm': ONE_SECOND });
+    const stopped = await api(base, 'POST', `/api/meetings/${ending}/stop`);
+    const stalledQ = '2026-12-02-busyres1';
+    seedMeeting(stalledQ, { status: 'drafting' }, { 'transcript.json': TRANSCRIPT, 'speakers.json': SPEAKERS });
+    await api(base, 'GET', `/api/meetings/${stalledQ}`);
+    await sleep(100);
+    check(
+      'ending a recording is never refused for being busy',
+      stopped.status === 200 && stopped.body?.status === 'transcribing',
+      `${stopped.status} ${stopped.body?.status ?? stopped.body?.error}`,
+    );
+    check(
+      'but its transcription, and a resume, wait for a free slot',
+      requests.length === nb + 2 && metaOf(stalledQ).status === 'drafting' && !metaOf(stalledQ).autoResumes,
+      `${requests.length - nb} model call(s)`,
+    );
+    const answers = pipelineSdk();
+    hang.resolve(answers(requests[nb]));
+    sdk = answers;
+    await until(() => metaOf(ending).status === 'complete' && metaOf(stalledQ).status === 'complete');
+    const after = requests.slice(nb + 2).map(stageOfRequest);
+    check(
+      'once the two finish, the queued transcription and the resume run',
+      metaOf(ending).status === 'complete' &&
+        metaOf(stalledQ).status === 'complete' &&
+        metaOf(stalledQ).autoResumes === 1 &&
+        after.filter((st) => st === 'transcribe').length === 1,
+      `${metaOf(ending).status}, ${metaOf(stalledQ).status}: ${after.join()}`,
+    );
   }
 
   section('9. Recording does not depend on the ledger; limits are reported once');
@@ -1403,24 +1845,37 @@ try {
      * A second at a time, each acknowledged before the next, as a client sends
      * them. Sent in one burst, the server folds them all into one live chunk.
      */
-    const sendSeconds = async ({ ws, events }, seconds) => {
+    const sendSeconds = async ({ ws, events }, seconds, waitMs = 2_000) => {
       const start = acks(events);
       for (let i = 1; i <= seconds; i++) {
         ws.send(ONE_SECOND);
-        const end = Date.now() + 2_000;
+        const end = Date.now() + waitMs;
         while (acks(events) < start + i && Date.now() < end) await sleep(1);
       }
     };
-    const connect = async (id) => {
+    /** Opened, with its events and how it closed, without waiting for "ready". */
+    const open = async (id) => {
       const ws = new WebSocket(`ws://127.0.0.1:${config.port}/ws?meeting=${id}`);
       const events = [];
+      const closed = Promise.race([
+        new Promise((resolve) => ws.on('close', (code, reason) => resolve({ code, reason: reason.toString() }))),
+        sleep(3_000).then(() => {
+          ws.terminate();
+          return { code: 'still open after 3s', reason: '' };
+        }),
+      ]);
       ws.on('message', (d) => events.push(JSON.parse(d.toString())));
-      await new Promise((resolve, reject) => {
+      ws.on('error', () => {});
+      await new Promise((resolve) => {
         ws.on('open', resolve);
-        ws.on('error', reject);
+        ws.on('close', resolve);
       });
-      await until(() => events.some((e) => e.type === 'ready'));
-      return { ws, events };
+      return { ws, events, closed };
+    };
+    const connect = async (id) => {
+      const conn = await open(id);
+      await until(() => conn.events.some((e) => e.type === 'ready'));
+      return conn;
     };
     const pcmBytes = (id) => {
       try {
@@ -1429,6 +1884,108 @@ try {
         return 0;
       }
     };
+
+    // Only ids in the server's own format are meetings.
+    seedMeeting('preflight', { status: 'setup' });
+    const refusedIds = [];
+    for (const id of ['preflight', 'abc', '..%2F..%2Fetc', '2026-12-02-ABCDEFGH', '']) {
+      const c = await open(id);
+      if (c.ws.readyState === c.ws.OPEN) c.ws.send(ONE_SECOND);
+      const how = await c.closed;
+      refusedIds.push(`${id || '(none)'}:${how.code}/${how.reason}`);
+    }
+    check(
+      "bad ids and 'preflight' are closed with 1008 before anything is written",
+      refusedIds.every((r) => r.endsWith(':1008/meeting id required')) && !fs.existsSync(path.join(meetingDir('preflight'), 'audio.pcm')),
+      refusedIds.join(' '),
+    );
+    fs.rmSync(meetingDir('preflight'), { recursive: true, force: true });
+
+    // Frames that arrive before the meeting is confirmed. Its meta.json is a
+    // pipe here, so the server's read of it waits until the test writes it.
+    const fifoMeeting = (id) => {
+      fs.mkdirSync(meetingDir(id), { recursive: true });
+      const fifo = path.join(meetingDir(id), 'meta.json');
+      execFileSync('mkfifo', [fifo]);
+      return (text) => {
+        fs.writeFileSync(fifo, text);
+        const real = `${fifo}.real`;
+        fs.writeFileSync(real, text);
+        fs.renameSync(real, fifo);
+      };
+    };
+    const E = '2026-12-02-early001';
+    const release = fifoMeeting(E);
+    const early = await open(E);
+    const frames = Array.from({ length: 5 }, (_, i) => Buffer.alloc(32_000, i + 1));
+    for (const f of frames) early.ws.send(f);
+    await sleep(100);
+    const heldBack = !early.events.some((e) => e.type === 'ready') && !fs.existsSync(path.join(meetingDir(E), 'audio.pcm'));
+    release(JSON.stringify({ id: E, status: 'recording', title: 'early', createdAt: new Date().toISOString(), expectedAttendees: [], apologies: [], agenda: [], pauses: [] }));
+    await until(() => acks(early.events) === 5);
+    const written = fs.existsSync(path.join(meetingDir(E), 'audio.pcm')) ? fs.readFileSync(path.join(meetingDir(E), 'audio.pcm')) : Buffer.alloc(0);
+    check(
+      'frames sent before "ready" are held, then all written in order',
+      heldBack && written.equals(Buffer.concat(frames)),
+      `held ${heldBack}, ${written.length} bytes written`,
+    );
+    early.ws.close();
+
+    const U2 = '2026-12-02-nobody01';
+    const refuse = fifoMeeting(U2);
+    const unknown = await open(U2);
+    for (const f of frames) unknown.ws.send(f);
+    await sleep(100);
+    refuse('this is not a meeting');
+    const unknownClose = await unknown.closed;
+    check(
+      'frames for an unknown meeting are dropped with the connection: no audio.pcm',
+      unknownClose.code === 1008 && !fs.existsSync(path.join(meetingDir(U2), 'audio.pcm')),
+      `${unknownClose.code}/${unknownClose.reason}`,
+    );
+
+    const B9 = (await api(base, 'POST', '/api/meetings', { title: 'ws' })).body.id;
+    const big = await connect(B9);
+    big.ws.send(Buffer.alloc(1024 * 1024 + 1));
+    const bigClose = await big.closed;
+    check('a frame over 1 MiB closes the connection with 1009', bigClose.code === 1009, `${bigClose.code}`);
+
+    // Roll call ends on time even when no live text ever comes back.
+    const RC = (await api(base, 'POST', '/api/meetings', { title: 'ws' })).body.id;
+    await api(base, 'POST', `/api/meetings/${RC}/start`);
+    config.rollCall.maxSeconds = 22;
+    config.spend.meetingUsd = 0;
+    const nrc = requests.length;
+    const rc = await connect(RC);
+    await sendSeconds(rc, 23);
+    // The status is saved before the event is sent, so wait for both.
+    await until(() => metaOf(RC).status === 'recording' && rc.events.some((e) => e.type === 'roll_call_ended'));
+    Object.assign(config.rollCall, DEFAULT_ROLL_CALL);
+    resetLimits();
+    check(
+      'roll call ends at its time limit with every live call refused',
+      metaOf(RC).status === 'recording' &&
+        metaOf(RC).rollCallEndedAt >= 22 &&
+        rc.events.some((e) => e.type === 'roll_call_ended') &&
+        requests.length === nrc,
+      `${metaOf(RC).status} at ${metaOf(RC).rollCallEndedAt}, event ${rc.events.some((e) => e.type === 'roll_call_ended')}, ${requests.length - nrc} call(s)`,
+    );
+    rc.ws.close();
+
+    // A ledger that does not answer at all: live text waits, audio does not.
+    const H = (await api(base, 'POST', '/api/meetings', { title: 'ws' })).body.id;
+    const silent = memStorage();
+    silent.hangRead = true;
+    useLedger(silent);
+    const hung = await connect(H);
+    await sendSeconds(hung, 45, 500);
+    check(
+      'with the ledger hanging, every second is still acknowledged and saved',
+      acks(hung.events) === 45 && pcmBytes(H) === 45 * 32_000,
+      `${acks(hung.events)} acks, ${pcmBytes(H)} bytes`,
+    );
+    hung.ws.close();
+    spend.__setLedgerForTests(L);
 
     // The ledger is unreachable for the whole of this connection.
     const W1 = (await api(base, 'POST', '/api/meetings', { title: 'ws' })).body.id;
@@ -1468,9 +2025,13 @@ try {
     await sendSeconds(two, 20);
     await until(() => acks(two.events) === 81);
     await sleep(50);
+    config.spend.dayUsd = 0;
+    await sendSeconds(two, 20);
+    await until(() => acks(two.events) === 101);
+    await sleep(50);
     config.spend.monthUsd = 0;
     await sendSeconds(two, 40);
-    await until(() => acks(two.events) === 121);
+    await until(() => acks(two.events) === 141);
     await sleep(100);
     check(
       'three refused live chunks send one spend_limit',
@@ -1479,7 +2040,7 @@ try {
     );
     check(
       'each further limit is sent once',
-      spendEvents().map((e) => e.scope).join() === 'live,meeting,month',
+      spendEvents().map((e) => e.scope).join() === 'live,meeting,day,month',
       spendEvents().map((e) => e.scope).join(),
     );
     check(
@@ -1489,7 +2050,7 @@ try {
     );
     check(
       'and the recording carried on throughout',
-      pcmBytes(W2) === 121 * 32_000 && requests.length === n,
+      pcmBytes(W2) === 141 * 32_000 && requests.length === n,
       `${pcmBytes(W2)} bytes, ${requests.length - n} call(s)`,
     );
     two.ws.close();
@@ -1511,6 +2072,21 @@ try {
     const generations = new Map();
     const generation = (name) => generations.get(name) ?? (bucket.has(name) ? 1 : 0);
     const failGuardedSave = new Set();
+    /** Objects whose metadata, or download, fails with a 503. */
+    const failMeta = new Set();
+    /**
+     * Writes to these objects are held until this many are waiting, then all
+     * go at once: two instances that both read before either wrote.
+     */
+    const holdWrites = new Map();
+    const failDownload = new Set();
+    /** Run during a download, before it returns: something else writing meanwhile. */
+    const duringDownload = new Map();
+    /** Run on the first chunk an upload receives. */
+    const duringUpload = new Map();
+    const saveLog = [];
+    /** While set, the boot index listing waits for it. */
+    let indexGate = null;
     const proto = GcsFile.prototype;
     const saved = {
       save: proto.save,
@@ -1534,7 +2110,15 @@ try {
     };
     try {
       proto.save = async function (contents, options) {
+        saveLog.push(this.name);
         const expected = options?.preconditionOpts?.ifGenerationMatch;
+        const hold = holdWrites.get(this.name);
+        if (hold) {
+          hold.waiting++;
+          const end = Date.now() + 1_000;
+          while (hold.waiting < hold.until && Date.now() < end) await sleep(5);
+          holdWrites.delete(this.name);
+        }
         if (expected !== undefined && failGuardedSave.has(this.name)) {
           throw Object.assign(new Error('service unavailable'), { code: 503 });
         }
@@ -1545,6 +2129,7 @@ try {
         this.metadata = { ...(this.metadata ?? {}), generation: String(generation(this.name)) };
       };
       proto.getMetadata = async function () {
+        if (failMeta.has(this.name)) throw Object.assign(new Error('service unavailable'), { code: 503 });
         if (!bucket.has(this.name)) throw Object.assign(new Error('not found'), { code: 404 });
         return [{ size: bucket.get(this.name).length, generation: String(generation(this.name)) }];
       };
@@ -1552,8 +2137,11 @@ try {
         return [bucket.has(this.name)];
       };
       proto.download = async function () {
+        if (failDownload.has(this.name)) throw Object.assign(new Error('service unavailable'), { code: 503 });
         if (!bucket.has(this.name)) throw Object.assign(new Error('not found'), { code: 404 });
-        return [bucket.get(this.name)];
+        const contents = bucket.get(this.name);
+        duringDownload.get(this.name)?.();
+        return [contents];
       };
       proto.delete = async function () {
         bucket.delete(this.name);
@@ -1564,6 +2152,7 @@ try {
         const name = this.name;
         return new Writable({
           write(chunk, _encoding, done) {
+            if (chunks.length === 0) duringUpload.get(name)?.();
             chunks.push(chunk);
             done();
           },
@@ -1578,6 +2167,7 @@ try {
         return Readable.from([all.subarray(opts.start ?? 0, (opts.end ?? all.length - 1) + 1)]);
       };
       GcsBucket.prototype.getFiles = async function () {
+        if (indexGate) await indexGate;
         return [[...bucket.keys()].filter((n) => n.endsWith('/meta.json')).map((n) => this.file(n))];
       };
       config.gcsBucket = 'NOT A REAL BUCKET';
@@ -1679,8 +2269,12 @@ try {
       );
 
       // Retry the one that was interrupted twice: count reset, in the bucket too.
+      let atIdentify = null;
       sdk = (req) => {
         recordCall(req);
+        if (stageOfRequest(req) === 'identify') {
+          atIdentify = { transcript: bucket.has(`meetings/${lost}/transcript.json`), status: stored(lost).status };
+        }
         return pipelineSdk({ speakers: 'unsure' })(req);
       };
       const r = await api(base4, 'POST', `/api/meetings/${lost}/retry`);
@@ -1693,6 +2287,249 @@ try {
       check(
         'the usage log is archived with the meeting',
         bucket.has(`meetings/${lost}/usage.jsonl`),
+      );
+      check(
+        'the transcript, and "identifying", reach the bucket before identification starts',
+        atIdentify?.transcript === true && atIdentify.status === 'identifying',
+        JSON.stringify(atIdentify),
+      );
+
+      /* ---- leases ---- */
+      const OWNER = globalThis[Symbol.for('minutes.runOwner')];
+      const OTHER = 'another-revision/0000beef';
+      const callsFor = (id) => calls.filter((c) => c.id === id).length;
+      const minutesAgo = (m) => new Date(Date.now() - m * 60_000).toISOString();
+      sdk = (req) => {
+        recordCall(req);
+        throw new ApiError({ status: 400, message: 'model says no' });
+      };
+
+      const L1 = '2026-12-02-lease001';
+      stalled(L1, { heartbeatAt: minutesAgo(0), runOwner: OTHER, autoResumes: 1 });
+      await api(base4, 'GET', `/api/meetings/${L1}`);
+      await sleep(150);
+      check(
+        'a fresh lease held by another instance is left alone: not resumed, not failed',
+        callsFor(L1) === 0 && stored(L1).status === 'transcribing' && metaOf(L1).status === 'transcribing',
+        `${callsFor(L1)} call(s), bucket ${stored(L1).status}, here ${metaOf(L1).status}`,
+      );
+
+      const L2 = '2026-12-02-lease002';
+      stalled(L2, { heartbeatAt: minutesAgo(10), runOwner: OTHER, autoResumes: 0 });
+      await api(base4, 'GET', `/api/meetings/${L2}`);
+      await until(() => stored(L2).status === 'failed');
+      await api(base4, 'GET', `/api/meetings/${L2}`);
+      await sleep(50);
+      check(
+        'a stale lease is resumed, once',
+        callsFor(L2) === 1 && calls.find((c) => c.id === L2)?.countInBucket === 1,
+        `${callsFor(L2)} call(s)`,
+      );
+
+      const L3 = '2026-12-02-lease003';
+      stalled(L3, { heartbeatAt: minutesAgo(0), runOwner: OWNER, autoResumes: 0 });
+      await api(base4, 'GET', `/api/meetings/${L3}`);
+      await until(() => stored(L3).status === 'failed');
+      check(
+        "this process's own lease does not hold it back (its run is gone)",
+        callsFor(L3) === 1,
+        `${callsFor(L3)} call(s)`,
+      );
+
+      // A run a person starts, while another instance holds the lease.
+      const nL = requests.length;
+      const L4 = '2026-12-02-lease004';
+      const L4b = '2026-12-02-lease04b';
+      const L4c = '2026-12-02-lease04c';
+      for (const [id, status] of [[L4, 'complete'], [L4b, 'failed'], [L4c, 'complete']]) {
+        seedMeeting(id, { status, failedStage: status === 'failed' ? 'drafting' : undefined }, { 'transcript.json': TRANSCRIPT, 'speakers.json': SPEAKERS });
+      }
+      for (const id of [L4, L4b]) {
+        put(`meetings/${id}/meta.json`, JSON.stringify({ ...metaOf(id), status: 'drafting', heartbeatAt: minutesAgo(1), runOwner: OTHER }));
+      }
+      failMeta.add(`meetings/${L4c}/meta.json`);
+      const elsewhere = await api(base4, 'POST', `/api/meetings/${L4}/minutes/regenerate`);
+      const elsewhereRetry = await api(base4, 'POST', `/api/meetings/${L4b}/retry`);
+      const unknownLease = await api(base4, 'POST', `/api/meetings/${L4c}/minutes/regenerate`);
+      failMeta.clear();
+      check(
+        'a run a person starts is a 409 while another instance holds the lease',
+        elsewhere.status === 409 &&
+          /another copy of the server/.test(elsewhere.body?.error) &&
+          elsewhereRetry.status === 409 &&
+          metaOf(L4).status === 'complete' &&
+          metaOf(L4b).status === 'failed',
+        `${elsewhere.status}/${elsewhereRetry.status}: ${elsewhere.body?.error}`,
+      );
+      check(
+        'and when the lease cannot be checked',
+        unknownLease.status === 409 && /Could not check/.test(unknownLease.body?.error) && metaOf(L4c).status === 'complete',
+        `${unknownLease.status}: ${unknownLease.body?.error}`,
+      );
+      check('none of them reached the model', requests.length === nL, `${requests.length - nL} call(s)`);
+
+      // The heartbeat goes on through a model call that does not return.
+      Object.assign(config.run, { heartbeatSeconds: 0.05 });
+      const L5 = '2026-12-02-lease005';
+      seedMeeting(L5, { status: 'failed', failedStage: 'drafting' }, { 'transcript.json': TRANSCRIPT, 'speakers.json': SPEAKERS });
+      put(`meetings/${L5}/meta.json`, JSON.stringify(metaOf(L5)));
+      const slowModel = deferred();
+      sdk = () => slowModel.promise;
+      const n5 = requests.length;
+      const r5 = await api(base4, 'POST', `/api/meetings/${L5}/retry`);
+      await until(() => requests.length > n5);
+      const beat1 = stored(L5).heartbeatAt;
+      await sleep(250);
+      const beat2 = stored(L5).heartbeatAt;
+      Object.assign(config.run, DEFAULT_RUN);
+      check(
+        'the heartbeat is written to the bucket while a model call hangs',
+        r5.status === 200 && Date.parse(beat2) > Date.parse(beat1) && stored(L5).runOwner === OWNER && stored(L5).status === 'drafting',
+        `${beat1} -> ${beat2}`,
+      );
+      slowModel.resolve(pipelineSdk()(requests[n5]));
+      await until(() => stored(L5).status === 'complete');
+
+      // Archiving never lowers the resume count of the same run.
+      const L6 = '2026-12-02-lease006';
+      const base6 = { id: L6, status: 'complete', title: 't', createdAt: '2026-12-02T09:00:00Z', expectedAttendees: [], apologies: [], agenda: [], pauses: [] };
+      seedMeeting(L6, { ...base6, runId: 'run-1', autoResumes: 0 });
+      put(`meetings/${L6}/meta.json`, JSON.stringify({ ...base6, runId: 'run-1', autoResumes: 1 }));
+      const keptSame = await gcs.archiveMeta(L6, meetingDir(L6));
+      const sameRun = stored(L6).autoResumes;
+      seedMeeting(L6, { ...base6, runId: 'run-2', autoResumes: 0 });
+      const keptNew = await gcs.archiveMeta(L6, meetingDir(L6));
+      check(
+        'archiving keeps the higher resume count for the same run',
+        sameRun === 1 && keptSame === 1,
+        `bucket ${sameRun}, kept ${keptSame}`,
+      );
+      check(
+        'and resets it for a new run',
+        stored(L6).autoResumes === 0 && keptNew === undefined,
+        `bucket ${stored(L6).autoResumes}, kept ${keptNew}`,
+      );
+
+      // Two instances up at once, both finding the same stalled meeting.
+      const L7 = '2026-12-02-lease007';
+      stalled(L7);
+      holdWrites.set(`meetings/${L7}/meta.json`, { until: 2, waiting: 0 });
+      const before7 = calls.length;
+      sdk = (req) => {
+        recordCall(req);
+        return new Promise(() => {});
+      };
+      const gate = deferred();
+      indexGate = gate.promise;
+      fs.rmSync(path.join(DATA2, 'meetings'), { recursive: true, force: true });
+      const ownerKey = Symbol.for('minutes.runOwner');
+      const owners = ['instance-a/00000001', 'instance-b/00000002'];
+      for (const owner of owners) {
+        globalThis[ownerKey] = owner;
+        config.port = await freePort();
+        await import(`../dist/index.js?spend-boot=${++boots}`);
+      }
+      globalThis[ownerKey] = OWNER;
+      indexGate = null;
+      gate.resolve();
+      await until(() => calls.length > before7);
+      await sleep(300);
+      check(
+        'two instances starting together resume a stalled meeting once between them',
+        callsFor(L7) === 1 &&
+          stored(L7).status === 'transcribing' &&
+          owners.includes(stored(L7).runOwner) &&
+          stored(L7).autoResumes === 1,
+        `${callsFor(L7)} call(s); bucket ${stored(L7).status} by ${stored(L7).runOwner}`,
+      );
+
+      /* ---- saved work ---- */
+      sdk = (req) => {
+        recordCall(req);
+        return pipelineSdk({ speakers: 'unsure' })(req);
+      };
+      // The saved transcript cannot be fetched while resuming at identifying.
+      const L8 = '2026-12-02-restore1';
+      stalled(L8, { status: 'identifying' });
+      put(`meetings/${L8}/transcript.json`, JSON.stringify(TRANSCRIPT));
+      // The index is on this instance already; the documents are not.
+      seedMeeting(L8, stored(L8));
+      failDownload.add(`meetings/${L8}/transcript.json`);
+      const n8 = requests.length;
+      await api(base4, 'GET', `/api/meetings/${L8}`);
+      await until(() => stored(L8).status === 'failed');
+      check(
+        'a restore failure while resuming at identifying is recorded at identifying, nothing sent',
+        stored(L8).failedStage === 'identifying' && requests.length === n8,
+        `${stored(L8).status}/${stored(L8).failedStage}: ${stored(L8).error}`,
+      );
+      failDownload.clear();
+      const r8 = await api(base4, 'POST', `/api/meetings/${L8}/retry`);
+      await until(() => stored(L8).status === 'awaiting_speakers');
+      check(
+        'and Try again continues from identifying: no new transcript is paid for',
+        r8.status === 200 && r8.body.status === 'identifying' && requests.slice(n8).map(stageOfRequest).join() === 'identify',
+        `${r8.status} ${r8.body?.status}: ${requests.slice(n8).map(stageOfRequest).join()}`,
+      );
+
+      // A file that appears while it is being restored is not overwritten.
+      const L9 = '2026-12-02-restore2';
+      seedMeeting(L9, { status: 'complete' });
+      put(`meetings/${L9}/meta.json`, JSON.stringify(metaOf(L9)));
+      put(`meetings/${L9}/transcript.json`, JSON.stringify([{ start: 0, end: 1, speaker: 'Speaker 1', text: 'OLDER COPY' }]));
+      const newer = JSON.stringify([{ start: 0, end: 1, speaker: 'Speaker 1', text: 'NEWER COPY' }]);
+      duringDownload.set(`meetings/${L9}/transcript.json`, () =>
+        fs.writeFileSync(path.join(meetingDir(L9), 'transcript.json'), newer),
+      );
+      await api(base4, 'GET', `/api/meetings/${L9}`);
+      duringDownload.clear();
+      check(
+        'a restore never replaces a file written meanwhile',
+        fs.readFileSync(path.join(meetingDir(L9), 'transcript.json'), 'utf8') === newer,
+        fs.readFileSync(path.join(meetingDir(L9), 'transcript.json'), 'utf8').slice(0, 60),
+      );
+
+      // meta.json goes up last.
+      const L10 = '2026-12-02-archive1';
+      seedMeeting(L10, { status: 'complete' }, {
+        'transcript.json': TRANSCRIPT,
+        'speakers.json': SPEAKERS,
+        'minutes.json': { minutes: MINUTES, markdown: '# m' },
+        'minutes.md': '# m',
+        'usage.jsonl': '',
+      });
+      const slow10 = deferred();
+      sdk = () => slow10.promise;
+      saveLog.length = 0;
+      const n10 = requests.length;
+      await api(base4, 'POST', `/api/meetings/${L10}/minutes/regenerate`);
+      const order = saveLog.filter((n) => n.startsWith(`meetings/${L10}/`)).map((n) => n.split('/').pop());
+      const metaAt = order.indexOf('meta.json');
+      check(
+        'meta.json is archived after every other document',
+        metaAt > 0 && ['transcript.json', 'speakers.json', 'minutes.json', 'minutes.md'].every((d) => order.indexOf(d) > -1 && order.indexOf(d) < metaAt),
+        order.join(', '),
+      );
+      await until(() => requests.length > n10);
+      slow10.resolve(pipelineSdk()(requests[n10]));
+      await until(() => stored(L10).status === 'complete');
+
+      // The single-pass upload sends the bytes it was told to, however the file grows.
+      const UP = '2026-12-02-upload01';
+      fs.mkdirSync(meetingDir(UP), { recursive: true });
+      const pcmFile = path.join(meetingDir(UP), 'audio.pcm');
+      fs.writeFileSync(pcmFile, Buffer.alloc(200_000, 7));
+      duringUpload.set(`meetings/${UP}/audio.wav`, () => fs.appendFileSync(pcmFile, Buffer.alloc(100_000, 9)));
+      await gcs.uploadAudioFromFile(UP, pcmFile, 200_000);
+      duringUpload.clear();
+      const uploaded = bucket.get(`meetings/${UP}/audio.wav`);
+      check(
+        'the upload sends only the bytes it reserved for, even as the recording grows',
+        fs.statSync(pcmFile).size === 300_000 &&
+          uploaded?.length === 44 + 200_000 &&
+          uploaded.readUInt32LE(40) === 200_000 &&
+          !uploaded.subarray(44).includes(9),
+        `${uploaded?.length} bytes uploaded of a ${fs.statSync(pcmFile).size}-byte file`,
       );
     } finally {
       config.gcsBucket = undefined;
@@ -1734,6 +2571,8 @@ try {
       leaks.length === 0 && files.length > 10 && ledgerTexts.length > 5,
       leaks.slice(0, 4).join('; ') || `${files.length} logs, ${lines.length} lines, ${ledgerTexts.length} ledger documents`,
     );
+    const blocked = globalThis[Symbol.for('no-network.blocked')];
+    check('no network access was attempted', blocked === 0, `${blocked} blocked attempt(s)`);
     check(
       'usage lines hold counts and cost only',
       extra.length === 0 && longLabel.length === 0,

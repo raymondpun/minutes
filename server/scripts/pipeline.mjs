@@ -41,6 +41,10 @@ const store = await import('../dist/store.js');
 
 // Cloud Storage is off unless a test turns it on, whatever the machine exports.
 config.gcsBucket = undefined;
+// Every call here is charged to the real ledger, and the retry tests charge
+// whole reservations for errors without a status: about $5 in all, one day.
+// These tests are not about the daily limit (spend.mjs is), so set it out of reach.
+config.spend.dayUsd = 100;
 /** Not a legal bucket name, so a call that escapes its stub cannot find one. */
 const FAKE_BUCKET = 'NOT A REAL BUCKET';
 

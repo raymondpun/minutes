@@ -10,6 +10,8 @@
  *
  * A stub that misses one call into the Cloud Storage or Vertex client would
  * otherwise send a real request, with whatever credentials the machine has.
+ * scripts/test.mjs preloads this for every test and fails the run if anything
+ * was blocked.
  */
 import dgram from 'node:dgram';
 import dns from 'node:dns';
@@ -19,7 +21,12 @@ import net from 'node:net';
 const LOOPBACK = /^(?:localhost|127(?:\.\d{1,3}){3}|::1|::ffff:127(?:\.\d{1,3}){3}|0\.0\.0\.0|::)$/i;
 const isLoopback = (host) => host === undefined || host === null || host === '' || LOOPBACK.test(String(host).replace(/^\[|\]$/g, ''));
 
+/** How many attempts were blocked in this process, for a script to check. */
+const COUNT = Symbol.for('no-network.blocked');
+globalThis[COUNT] = 0;
+
 function report(what) {
+  globalThis[COUNT]++;
   const line = `[no-network] BLOCKED ${what} (pid ${process.pid})`;
   try {
     process.stderr.write(`${line}\n`);
