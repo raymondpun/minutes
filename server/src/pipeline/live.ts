@@ -2,7 +2,7 @@ import { ThinkingLevel } from '@google/genai';
 import { config } from '../config.js';
 import { audioPart, generate } from '../gemini.js';
 import { liveTranscriptPrompt } from '../prompts.js';
-import { pcmToWav } from '../wav.js';
+import { pcmDurationSeconds, pcmToWav } from '../wav.js';
 
 /**
  * Best-effort transcription of a single ~20s chunk while the meeting is running.
@@ -16,12 +16,15 @@ import { pcmToWav } from '../wav.js';
 export async function transcribeChunk(
   pcm: Buffer,
   tail: string,
+  meetingId?: string,
 ): Promise<string> {
   const wav = pcmToWav(pcm);
 
   const text = await generate({
     model: config.models.live,
     label: 'live-chunk',
+    meetingId,
+    audioSeconds: pcmDurationSeconds(pcm.length),
     parts: [
       audioPart({ bytes: wav, mimeType: 'audio/wav' }),
       { text: liveTranscriptPrompt(tail) },

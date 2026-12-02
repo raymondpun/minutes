@@ -6,6 +6,7 @@ import { config } from './config.js';
 import { pcmDurationSeconds } from './wav.js';
 import type {
   DigestBlock,
+  FailedStage,
   MeetingMeta,
   MeetingStatus,
   Minutes,
@@ -42,6 +43,7 @@ const paths = {
   speakers: (id: string) => path.join(dir(id), 'speakers.json'),
   minutesJson: (id: string) => path.join(dir(id), 'minutes.json'),
   minutesMd: (id: string) => path.join(dir(id), 'minutes.md'),
+  usage: (id: string) => path.join(dir(id), 'usage.jsonl'),
 };
 
 export async function createMeeting(
@@ -122,9 +124,22 @@ export async function setStatus(
   await patchMeta(id, { status, progress, error: undefined });
 }
 
-export async function fail(id: string, error: unknown): Promise<void> {
+/**
+ * Record a failure in one write, so a progress update queued behind it cannot
+ * land between the status and the reason.
+ *
+ * `status` is 'complete' for a redraft that failed with the earlier minutes
+ * still in place: those minutes are still good, and the error says why they
+ * were not replaced.
+ */
+export async function fail(
+  id: string,
+  error: unknown,
+  failedStage?: FailedStage,
+  status: 'failed' | 'complete' = 'failed',
+): Promise<void> {
   const message = error instanceof Error ? error.message : String(error);
-  await patchMeta(id, { status: 'failed', error: message, progress: undefined });
+  await patchMeta(id, { status, error: message, progress: undefined, failedStage });
 }
 
 export async function listMeetings(): Promise<MeetingMeta[]> {
@@ -314,6 +329,50 @@ export async function writeTranscript(
 export async function readTranscript(id: string): Promise<TranscriptSegment[]> {
   try {
     return JSON.parse(await fsp.readFile(paths.transcript(id), 'utf8'));
+  } catch {
+    return [];
+  }
+}
+
+/**
+ * The transcript, distinguishing "none saved" (null) from "saved but
+ * unreadable" (throws). A stage deciding whether to pay for a new transcript
+ * must not take the second for the first.
+ */
+export async function readSavedTranscript(id: string): Promise<TranscriptSegment[] | null> {
+  let raw: string;
+  try {
+    raw = await fsp.readFile(paths.transcript(id), 'utf8');
+  } catch (err) {
+    if ((err as NodeJS.ErrnoException).code === 'ENOENT') return null;
+    throw err;
+  }
+  const segments = JSON.parse(raw) as unknown;
+  if (!Array.isArray(segments)) throw new Error(`The saved transcript for ${id} is not a list`);
+  return segments as TranscriptSegment[];
+}
+
+/**
+ * One line per model call. The meeting folder must already exist: a call that
+ * finishes after the meeting was deleted must not bring the folder back.
+ */
+export async function appendUsage(id: string, line: Record<string, unknown>): Promise<void> {
+  await fsp.appendFile(paths.usage(id), `${JSON.stringify(line)}\n`);
+}
+
+export async function readUsage(id: string): Promise<Array<Record<string, unknown>>> {
+  try {
+    const raw = await fsp.readFile(paths.usage(id), 'utf8');
+    return raw
+      .split('\n')
+      .filter(Boolean)
+      .flatMap((l) => {
+        try {
+          return [JSON.parse(l) as Record<string, unknown>];
+        } catch {
+          return [];
+        }
+      });
   } catch {
     return [];
   }

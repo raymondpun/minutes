@@ -17,10 +17,13 @@ interface RawSpeakers {
  * means it cannot recognise anyone in a future meeting. That limitation is
  * deliberate.
  */
+export const IDENTIFY_MAX_OUTPUT_TOKENS = 16_384;
+
 export async function identifySpeakers(
   transcript: TranscriptSegment[],
   expectedAttendees: string[],
   rollCallEndedAt?: number,
+  meetingId?: string,
 ): Promise<SpeakerIdentification[]> {
   const counts = new Map<string, number>();
   for (const s of transcript) {
@@ -40,6 +43,7 @@ export async function identifySpeakers(
   const result = await generateJson<RawSpeakers>({
     model: config.models.identify,
     label: 'identify-speakers',
+    meetingId,
     parts: [
       {
         text: identifySpeakersPrompt({
@@ -51,7 +55,7 @@ export async function identifySpeakers(
     responseSchema: SPEAKERS_SCHEMA,
     // Matching names to voices is reasoning, so it gets some thinking. That
     // shares the cap with the JSON, hence the headroom.
-    maxOutputTokens: 16_384,
+    maxOutputTokens: IDENTIFY_MAX_OUTPUT_TOKENS,
     thinkingLevel: ThinkingLevel.LOW,
   });
 

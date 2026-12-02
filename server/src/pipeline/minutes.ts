@@ -9,6 +9,8 @@ import type {
   TranscriptSegment,
 } from '../types.js';
 
+export const MINUTES_MAX_OUTPUT_TOKENS = 65_536;
+
 export async function draftMinutes(
   meta: MeetingMeta,
   transcript: TranscriptSegment[],
@@ -21,9 +23,10 @@ export async function draftMinutes(
   const minutes = await generateJson<Minutes>({
     model: config.models.minutes,
     label: 'draft-minutes',
+    meetingId: meta.id,
     parts: [{ text: minutesPrompt({ meta, transcript, speakers }) }],
     responseSchema: MINUTES_SCHEMA,
-    maxOutputTokens: 65_536,
+    maxOutputTokens: MINUTES_MAX_OUTPUT_TOKENS,
     thinkingLevel: ThinkingLevel.MEDIUM,
   });
 

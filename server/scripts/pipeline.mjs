@@ -398,7 +398,7 @@ try {
     );
 
     // The two routes without a bucket come first, then the two with one.
-    const { createWriteStream, exists } = GcsFile.prototype;
+    const { createWriteStream, exists, getMetadata } = GcsFile.prototype;
     try {
       await seedAudio('2026-08-02-mod00001', 2);
       await asksFor(
@@ -424,6 +424,8 @@ try {
       GcsFile.prototype.createWriteStream = () =>
         new Writable({ write: (_chunk, _encoding, done) => done() });
       GcsFile.prototype.exists = async () => [true];
+      // Audio sent by reference is reserved for by its stored length.
+      GcsFile.prototype.getMetadata = async () => [{ size: 44 + 2 * 32_000, generation: '1' }];
 
       await asksFor(
         'final transcript, in one pass from the bucket',
@@ -441,7 +443,7 @@ try {
       );
     } finally {
       config.gcsBucket = undefined;
-      Object.assign(GcsFile.prototype, { createWriteStream, exists });
+      Object.assign(GcsFile.prototype, { createWriteStream, exists, getMetadata });
     }
   }
 
@@ -645,6 +647,7 @@ try {
       save: proto.save,
       exists: proto.exists,
       download: proto.download,
+      getMetadata: proto.getMetadata,
       getFiles: GcsBucket.prototype.getFiles,
       error: console.error,
       warn: console.warn,
@@ -677,8 +680,21 @@ try {
 
     try {
       config.gcsBucket = FAKE_BUCKET;
-      proto.save = async function (contents) {
+      // Generations as Cloud Storage keeps them, so a guarded write can fail.
+      // Objects put straight into the map below are at generation 1.
+      const generations = new Map();
+      const generation = (name) => generations.get(name) ?? (bucket.has(name) ? 1 : 0);
+      proto.save = async function (contents, options) {
+        const expected = options?.preconditionOpts?.ifGenerationMatch;
+        if (expected !== undefined && String(generation(this.name)) !== String(expected)) {
+          throw Object.assign(new Error('precondition failed'), { code: 412 });
+        }
+        generations.set(this.name, generation(this.name) + 1);
         bucket.set(this.name, Buffer.from(contents));
+      };
+      proto.getMetadata = async function () {
+        if (!bucket.has(this.name)) throw Object.assign(new Error('not found'), { code: 404 });
+        return [{ size: bucket.get(this.name).length, generation: String(generation(this.name)) }];
       };
       proto.exists = async function () {
         return [bucket.has(this.name)];
@@ -742,7 +758,12 @@ try {
     } finally {
       Object.assign(console, { log: real.log, warn: real.warn, error: real.error });
       config.gcsBucket = undefined;
-      Object.assign(proto, { save: real.save, exists: real.exists, download: real.download });
+      Object.assign(proto, {
+        save: real.save,
+        exists: real.exists,
+        download: real.download,
+        getMetadata: real.getMetadata,
+      });
       GcsBucket.prototype.getFiles = real.getFiles;
     }
   }

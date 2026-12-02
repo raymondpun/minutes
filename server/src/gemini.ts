@@ -1,6 +1,14 @@
 import { GoogleGenAI, ThinkingLevel } from '@google/genai';
 import type { Part } from '@google/genai';
 import { config } from './config.js';
+import {
+  LedgerUnavailable,
+  reserveCall,
+  settleError,
+  settleResponse,
+  SpendLimitError,
+  type CallHold,
+} from './spend.js';
 
 /**
  * Vertex-backed Gemini client. Auth comes from Application Default Credentials:
@@ -50,8 +58,18 @@ interface GenerateOptions {
    * them.
    */
   thinkingLevel?: ThinkingLevel;
-  /** Label used in logs so you can tell which stage was slow or failed. */
+  /**
+   * Label used in logs so you can tell which stage was slow or failed. Also
+   * decides which stage the cost is put down to, so it starts with the stage.
+   */
   label: string;
+  /** The meeting the cost is charged to. 'preflight' for the check script. */
+  meetingId?: string;
+  /**
+   * Length of the audio in the request. Required for audio sent by gs:// URI,
+   * which cannot be measured here; inline audio is measured if it is absent.
+   */
+  audioSeconds?: number;
 }
 
 /** The only models that accept MINIMAL. */
@@ -121,41 +139,65 @@ export async function generate(opts: GenerateOptions): Promise<string> {
   return callVertex(opts);
 }
 
+/** Every attempt is a separate charge, so this is also in the worst case for a retry. */
+export const MAX_ATTEMPTS = 4;
+
 async function callVertex(opts: GenerateOptions): Promise<string> {
-  const maxAttempts = 4;
+  const maxAttempts = MAX_ATTEMPTS;
   let lastError: unknown;
 
   for (let attempt = 1; attempt <= maxAttempts; attempt++) {
     const started = Date.now();
+    let held: CallHold;
     try {
-      const response = await ai.models.generateContent({
-        model: opts.model,
-        contents: [{ role: 'user', parts: opts.parts }],
-        config: {
-          // Minutes are a record, not a creative writing exercise. Any
-          // temperature above zero is the model inventing variety we don't want.
-          // Flash-Lite ignores a custom temperature. Whether 3.8 Flash does is
-          // unverified.
-          temperature: opts.temperature ?? 0,
-          maxOutputTokens: opts.maxOutputTokens ?? 32_768,
-          ...(opts.thinkingLevel !== undefined
-            ? {
-                thinkingConfig: {
-                  thinkingLevel: resolveThinkingLevel(opts.model, opts.thinkingLevel),
-                },
-              }
-            : {}),
-          ...(opts.systemInstruction
-            ? { systemInstruction: opts.systemInstruction }
-            : {}),
-          ...(opts.responseSchema
-            ? {
-                responseMimeType: 'application/json',
-                responseSchema: opts.responseSchema as never,
-              }
-            : {}),
-        },
-      });
+      // Before every attempt, retries included: each one can be billed.
+      held = await reserveCall({ ...opts, maxOutputTokens: opts.maxOutputTokens ?? 32_768 });
+    } catch (err) {
+      if (lastError !== undefined) {
+        console.warn(
+          `[gemini] ${opts.label} not retried: ${err instanceof Error ? err.message : String(err)}`,
+        );
+      }
+      // Thrown as they are, so callers can tell a limit from a model failure.
+      throw err;
+    }
+    try {
+      let response;
+      try {
+        response = await ai.models.generateContent({
+          model: opts.model,
+          contents: [{ role: 'user', parts: opts.parts }],
+          config: {
+            // Minutes are a record, not a creative writing exercise. Any
+            // temperature above zero is the model inventing variety we don't want.
+            // Flash-Lite ignores a custom temperature. Whether 3.8 Flash does is
+            // unverified.
+            temperature: opts.temperature ?? 0,
+            maxOutputTokens: opts.maxOutputTokens ?? 32_768,
+            ...(opts.thinkingLevel !== undefined
+              ? {
+                  thinkingConfig: {
+                    thinkingLevel: resolveThinkingLevel(opts.model, opts.thinkingLevel),
+                  },
+                }
+              : {}),
+            ...(opts.systemInstruction
+              ? { systemInstruction: opts.systemInstruction }
+              : {}),
+            ...(opts.responseSchema
+              ? {
+                  responseMimeType: 'application/json',
+                  responseSchema: opts.responseSchema as never,
+                }
+              : {}),
+          },
+        });
+      } catch (err) {
+        await settleError(held, err);
+        throw err;
+      }
+      // Billed from here on, even if what came back is no use.
+      await settleResponse(held, response?.usageMetadata);
 
       const text = response.text;
       if (!text) {
@@ -180,6 +222,7 @@ async function callVertex(opts: GenerateOptions): Promise<string> {
       console.log(`[gemini] ${opts.label} ok in ${Date.now() - started}ms`);
       return text;
     } catch (err) {
+      if (err instanceof SpendLimitError || err instanceof LedgerUnavailable) throw err;
       lastError = err;
       const message = err instanceof Error ? err.message : String(err);
       const retryable = isRetryable(err) && attempt < maxAttempts;

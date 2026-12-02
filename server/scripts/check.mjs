@@ -73,6 +73,10 @@ pass(
       : `${config.retainAudioDays} days`,
 );
 pass(
+  'spending limits',
+  `$${config.spend.meetingUsd.toFixed(2)} a meeting, $${config.spend.monthUsd.toFixed(2)} a month (estimated, USD)`,
+);
+pass(
   'transcription mode',
   config.gcsBucket ? `single pass via gs://${config.gcsBucket}` : 'segmented (no GCS_BUCKET)',
 );
@@ -120,6 +124,34 @@ heading('3. Vertex AI');
 
 const { ThinkingLevel } = await import('@google/genai');
 const { generate, generateJson, audioPart, resolveThinkingLevel } = await import('../dist/gemini.js');
+const { flushLedger, PREFLIGHT_ID, SpendLimitError, LedgerUnavailable } = await import('../dist/spend.js');
+
+/**
+ * Every call here goes through the same spending record as the server, under
+ * its own id: the monthly limit applies, no meeting limit does.
+ */
+const SPEND = { meetingId: PREFLIGHT_ID };
+
+/** A refused call needs a different fix from a model that is not there. */
+function spendFix(err) {
+  if (err instanceof SpendLimitError) {
+    return `Nothing was sent. Wait for next month or raise ${err.envVar}.`;
+  }
+  if (err instanceof LedgerUnavailable) {
+    return config.gcsBucket
+      ? `Nothing was sent. Check that gs://${config.gcsBucket}/usage/ can be read and written.`
+      : `Nothing was sent. Check that ${path.join(config.dataDir, 'usage')} can be read and written.`;
+  }
+  return null;
+}
+
+/** Settlements still queued would leave their reservations counted as spent. */
+async function exit(code) {
+  if (!(await flushLedger())) {
+    console.log(`  ${DIM}note: some spending could not be recorded yet; it is counted at its maximum${RESET}`);
+  }
+  process.exit(code);
+}
 
 // Thinking shares the output cap, so the probes set a cap they cannot exhaust.
 // Only tokens used are billed.
@@ -163,6 +195,7 @@ for (const { key, model, level, stages } of probesFor(Object.keys(config.models)
     const result = await generateJson({
       model,
       label: 'check-schema',
+      ...SPEND,
       parts: [
         {
           text: 'Reply with ok set to true and note set to the single word "ready".',
@@ -182,7 +215,9 @@ for (const { key, model, level, stages } of probesFor(Object.keys(config.models)
     failedProbes.add(key);
     const message = err instanceof Error ? err.message : String(err);
     let fix = 'Check the model id and region in .env.';
-    if (/permission|denied|forbidden|403/i.test(message)) {
+    if (spendFix(err)) {
+      fix = spendFix(err);
+    } else if (/permission|denied|forbidden|403/i.test(message)) {
       fix = 'gcloud services enable aiplatform.googleapis.com --project ' + config.projectId +
         '\n         and grant roles/aiplatform.user to whoever you authenticated as.';
     } else if (/not found|404|does not exist|unsupported/i.test(message)) {
@@ -225,6 +260,8 @@ for (const { key, model, level, stages } of probesFor(Object.keys(config.models)
       await generate({
         model,
         label: 'check-audio',
+        ...SPEND,
+        audioSeconds: samples.length / 16_000,
         parts: [
           audioPart({ bytes: wav, mimeType: 'audio/wav' }),
           { text: 'Transcribe any speech in this clip. If there is none, reply with the single word NONE.' },
@@ -237,7 +274,7 @@ for (const { key, model, level, stages } of probesFor(Object.keys(config.models)
       fail(
         `${key} accepts inline audio (used by ${stages.join(', ')})`,
         err instanceof Error ? err.message : String(err),
-        'The model may not support audio input in this region.',
+        spendFix(err) ?? 'The model may not support audio input in this region.',
       );
     }
   }
@@ -299,6 +336,9 @@ if (audioArg) {
       const { segments } = await generateJson({
         model: config.models.transcribe,
         label: 'check-transcribe',
+        // Its length is not known here, so the reservation assumes the lowest
+        // bitrate in use and the most seconds this many bytes could hold.
+        ...SPEND,
         parts: [
           audioPart({ bytes, mimeType: mime }),
           {
@@ -349,7 +389,7 @@ if (audioArg) {
       if (segments.length > 12) console.log(`  ${DIM}… ${segments.length - 12} more${RESET}`);
 
       const { identifySpeakers } = await import('../dist/pipeline/identify.js');
-      const identified = await identifySpeakers(segments, []);
+      const identified = await identifySpeakers(segments, [], undefined, PREFLIGHT_ID);
       console.log(`\n${BOLD}  Speakers${RESET}`);
       for (const s of identified) {
         console.log(
@@ -363,7 +403,7 @@ if (audioArg) {
       const { applySpeakerNames } = await import('../dist/pipeline/identify.js');
       const minutes = await draftMinutes(
         {
-          id: 'preflight',
+          id: PREFLIGHT_ID,
           title: 'Preflight Check',
           body: '',
           location: '',
@@ -385,7 +425,7 @@ if (audioArg) {
       console.log(`\n  ${BOLD}Written to ${out}${RESET}`);
       console.log(`  ${DIM}Read it. This is what a real meeting will produce.${RESET}`);
     } catch (err) {
-      fail('full pipeline', err instanceof Error ? err.message : String(err));
+      fail('full pipeline', err instanceof Error ? err.message : String(err), spendFix(err));
     }
   }
 } else {
@@ -401,4 +441,4 @@ console.log(
     ? `\n${RED}${BOLD}Not ready.${RESET} Fix the above before relying on this in a meeting.\n`
     : `\n${GREEN}${BOLD}Ready.${RESET}\n`,
 );
-process.exit(failed ? 1 : 0);
+await exit(failed ? 1 : 0);

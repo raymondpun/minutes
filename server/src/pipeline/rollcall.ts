@@ -23,10 +23,12 @@ export interface RollCallCheck {
 export async function checkRollCall(
   text: string,
   expectedAttendees: string[],
+  meetingId?: string,
 ): Promise<RollCallCheck> {
   const result = await generateJson<RollCallCheck>({
     model: config.models.digest,
     label: 'roll-call-check',
+    meetingId,
     parts: [{ text: rollCallPrompt(text, expectedAttendees) }],
     responseSchema: ROLL_CALL_SCHEMA,
     maxOutputTokens: 2_048,

@@ -52,6 +52,20 @@ function parseRetention(raw: string | undefined): number {
   return n < 0 ? Number.POSITIVE_INFINITY : n;
 }
 
+/**
+ * A spending limit in USD. Unset, blank or not a plain non-negative number means
+ * the default -- a typo must not remove the limit. 0 is meaningful: no AI calls.
+ */
+export function parseSpendLimit(raw: string | undefined, fallback: number, name = 'limit'): number {
+  const text = (raw ?? '').trim();
+  if (text === '') return fallback;
+  if (!/^(?:\d+(?:\.\d*)?|\.\d+)$/.test(text)) {
+    console.warn(`[config] ${name}="${raw}" is not an amount in USD; using ${fallback}`);
+    return fallback;
+  }
+  return Number(text);
+}
+
 export const config = {
   port: Number(process.env.PORT ?? 8080),
 
@@ -154,6 +168,20 @@ export const config = {
    * boundaries roughly track the agenda.
    */
   digestIntervalSeconds: Number(process.env.DIGEST_INTERVAL_SECONDS ?? 300),
+
+  /**
+   * Ceilings on estimated AI spend, in USD at list price. Environment only: no
+   * request can raise them. The defaults are about GBP 3 a meeting and GBP 10 a
+   * month.
+   */
+  spend: {
+    meetingUsd: parseSpendLimit(
+      process.env.SPEND_LIMIT_MEETING_USD,
+      3.9,
+      'SPEND_LIMIT_MEETING_USD',
+    ),
+    monthUsd: parseSpendLimit(process.env.SPEND_LIMIT_MONTH_USD, 13, 'SPEND_LIMIT_MONTH_USD'),
+  },
 
   rollCall: {
     /** Give up waiting for introductions to end and start the meeting anyway. */

@@ -4,13 +4,30 @@ import path from 'node:path';
 import { pipeline } from 'node:stream/promises';
 import { Readable } from 'node:stream';
 import { Storage } from '@google-cloud/storage';
-import { config } from './config.js';
+import { config, WAV_HEADER_BYTES, bytesPerSecond } from './config.js';
+import { LedgerConflict, type LedgerStorage } from './ledger.js';
 
 let storage: Storage | undefined;
 
 function client(): Storage {
   storage ??= new Storage({ projectId: config.projectId });
   return storage;
+}
+
+let conditional: Storage | undefined;
+
+/**
+ * A second client for writes guarded by a generation. Retries are this app's
+ * own, bounded and after a fresh read: the library's would wait up to ten
+ * minutes, and a stuck request holds up every model call behind it.
+ */
+function conditionalClient(): Storage {
+  conditional ??= new Storage({
+    projectId: config.projectId,
+    timeout: 15_000,
+    retryOptions: { autoRetry: false },
+  });
+  return conditional;
 }
 
 export const enabled = (): boolean => Boolean(config.gcsBucket);
@@ -74,6 +91,23 @@ export async function deleteAudio(meetingId: string): Promise<void> {
     .delete({ ignoreNotFound: true });
 }
 
+/**
+ * Length of the stored recording, from the object's size. Needed to reserve the
+ * cost of transcribing it before the call, when the audio goes by reference.
+ */
+export async function audioSeconds(meetingId: string): Promise<number> {
+  if (!config.gcsBucket) throw new Error('GCS_BUCKET is not configured');
+  const [metadata] = await client()
+    .bucket(config.gcsBucket)
+    .file(`meetings/${meetingId}/audio.wav`)
+    .getMetadata();
+  const size = Number(metadata?.size);
+  if (!Number.isFinite(size) || size < 0) {
+    throw new Error(`The stored recording for ${meetingId} has no usable size`);
+  }
+  return Math.max(0, size - WAV_HEADER_BYTES) / bytesPerSecond;
+}
+
 export async function audioExists(meetingId: string): Promise<boolean> {
   if (!config.gcsBucket) return false;
   const [exists] = await client()
@@ -119,6 +153,7 @@ export async function readAudioRange(
  */
 const ARCHIVED = [
   'meta.json',
+  'usage.jsonl',
   'minutes.json',
   'minutes.md',
   'transcript.json',
@@ -139,8 +174,12 @@ export async function archiveMeeting(meetingId: string, dir: string): Promise<vo
   if (!config.gcsBucket) return;
   const bucket = client().bucket(config.gcsBucket);
 
+  // meta.json last, and only once the rest is there. A status in the bucket is
+  // what the next cold start acts on, so it must never get ahead of the
+  // documents: "identifying" beside an older transcript would identify, and
+  // draft, from the wrong one.
   await Promise.all(
-    ARCHIVED.map(async (name) => {
+    ARCHIVED.filter((name) => name !== 'meta.json').map(async (name) => {
       let contents: Buffer;
       try {
         contents = await fsp.readFile(path.join(dir, name));
@@ -152,6 +191,13 @@ export async function archiveMeeting(meetingId: string, dir: string): Promise<vo
         .save(contents, { resumable: false });
     }),
   );
+  let meta: Buffer;
+  try {
+    meta = await fsp.readFile(path.join(dir, 'meta.json'));
+  } catch {
+    return;
+  }
+  await bucket.file(`meetings/${meetingId}/meta.json`).save(meta, { resumable: false });
 }
 
 async function download(
@@ -169,7 +215,28 @@ async function download(
   if (!exists) return false;
   await fsp.mkdir(path.dirname(dest), { recursive: true });
   const [contents] = await file.download();
-  await fsp.writeFile(dest, contents);
+  // Written aside and linked into place, which fails if the file appeared
+  // meanwhile. A plain write let a poll's restore hand a half-written transcript
+  // to a stage that then read it as empty and paid to make it again, or put an
+  // older copy over one the pipeline had just written.
+  const tmp = `${dest}.${process.pid}.${Math.random().toString(16).slice(2)}.restore`;
+  await fsp.writeFile(tmp, contents);
+  try {
+    try {
+      await fsp.link(tmp, dest);
+    } catch (err) {
+      const code = (err as NodeJS.ErrnoException).code;
+      if (code !== 'EPERM' && code !== 'ENOTSUP' && code !== 'ENOSYS') throw err;
+      // A filesystem without hard links. Still never over an existing file,
+      // though a reader can now catch it half-written.
+      await fsp.copyFile(tmp, dest, fs.constants.COPYFILE_EXCL);
+    }
+  } catch (err) {
+    if ((err as NodeJS.ErrnoException).code === 'EEXIST') return false;
+    throw err;
+  } finally {
+    await fsp.rm(tmp, { force: true });
+  }
   return true;
 }
 
@@ -213,3 +280,69 @@ export async function restoreMeeting(meetingId: string, dir: string): Promise<nu
   );
   return results.filter(Boolean).length;
 }
+
+/* ---------------------------------------------------- guarded objects --- */
+
+/** An object and the generation it was read at, or null if there is none. */
+export async function readVersioned(
+  objectName: string,
+): Promise<{ text: string; version: string } | null> {
+  if (!config.gcsBucket) throw new Error('GCS_BUCKET is not configured');
+  const file = conditionalClient().bucket(config.gcsBucket).file(objectName);
+  let generation: unknown;
+  try {
+    [{ generation }] = await file.getMetadata();
+  } catch (err) {
+    if ((err as { code?: unknown }).code === 404) return null;
+    throw err;
+  }
+  if (generation === undefined || generation === null) {
+    throw new Error(`${objectName} has no generation`);
+  }
+  // Downloaded after the generation was read, so it is that version or newer.
+  // Newer makes the guarded write below fail and be redone, which is safe.
+  const [contents] = await file.download();
+  return { text: contents.toString('utf8'), version: String(generation) };
+}
+
+/**
+ * Write only if the object is still at `expected` (null: does not exist).
+ * Throws LedgerConflict if it is not.
+ */
+export async function writeVersioned(
+  objectName: string,
+  text: string,
+  expected: string | null,
+): Promise<string | undefined> {
+  if (!config.gcsBucket) throw new Error('GCS_BUCKET is not configured');
+  const file = conditionalClient().bucket(config.gcsBucket).file(objectName);
+  try {
+    await file.save(text, {
+      resumable: false,
+      contentType: 'application/json',
+      // On a checksum mismatch the library deletes the object it just wrote.
+      // For the spending record that would be the whole month. A damaged copy
+      // fails to parse instead, and calls are refused until it is looked at.
+      validation: false,
+      preconditionOpts: { ifGenerationMatch: expected ?? 0 },
+    });
+  } catch (err) {
+    if ((err as { code?: unknown }).code === 412) throw new LedgerConflict();
+    throw err;
+  }
+  const generation = (file.metadata as { generation?: unknown } | undefined)?.generation;
+  return generation === undefined || generation === null ? undefined : String(generation);
+}
+
+/**
+ * The spending ledger in the bucket, outside meetings/ so that deleting a
+ * meeting, and the lifecycle rules on recordings, leave it alone.
+ */
+export const ledgerStorage: LedgerStorage = {
+  read: (month) => readVersioned(`usage/${month}.json`),
+  write: (month, text, expected) => writeVersioned(`usage/${month}.json`, text, expected),
+  // Cloud Storage allows about one write a second to one object.
+  minWriteIntervalMs: 1_100,
+  retryDelaysMs: [1_000, 2_000, 4_000, 8_000],
+  opTimeoutMs: 15_000,
+};

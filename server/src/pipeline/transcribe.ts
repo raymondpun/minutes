@@ -1,11 +1,13 @@
 import { ThinkingLevel } from '@google/genai';
-import { config } from '../config.js';
+import { bytesPerSecond, config } from '../config.js';
 import { audioPart, generateJson } from '../gemini.js';
-import { uploadAudioFromFile } from '../gcs.js';
+import { audioSeconds as storedAudioSeconds, uploadAudioFromFile } from '../gcs.js';
 import { diarizedTranscriptPrompt, TRANSCRIPT_SCHEMA } from '../prompts.js';
 import * as store from '../store.js';
 import { pcmDurationSeconds, pcmToWav, secondsToByteOffset, wavHeader } from '../wav.js';
 import type { TranscriptSegment } from '../types.js';
+
+export const TRANSCRIBE_MAX_OUTPUT_TOKENS = 65_536;
 
 interface RawSegments {
   segments: TranscriptSegment[];
@@ -44,6 +46,9 @@ export async function buildTranscript(
       const result = await generateJson<RawSegments>({
         model: config.models.transcribe,
         label: 'transcribe-archived',
+        meetingId,
+        // By reference, so its length has to come from the stored object.
+        audioSeconds: await storedAudioSeconds(meetingId),
         parts: [
           audioPart({
             gcsUri: `gs://${config.gcsBucket}/meetings/${meetingId}/audio.wav`,
@@ -59,7 +64,7 @@ export async function buildTranscript(
           },
         ],
         responseSchema: TRANSCRIPT_SCHEMA,
-        maxOutputTokens: 65_536,
+        maxOutputTokens: TRANSCRIBE_MAX_OUTPUT_TOKENS,
         // Transcription is perception, not reasoning. Unchecked, the model can
         // think for minutes and starve the transcript of output tokens.
         thinkingLevel: ThinkingLevel.MINIMAL,
@@ -87,6 +92,8 @@ export async function buildTranscript(
     const result = await generateJson<RawSegments>({
       model: config.models.transcribe,
       label: 'transcribe-full',
+      meetingId,
+      audioSeconds: totalSeconds,
       parts: [
         audioPart({ gcsUri: uri, mimeType: 'audio/wav' }),
         {
@@ -99,7 +106,7 @@ export async function buildTranscript(
         },
       ],
       responseSchema: TRANSCRIPT_SCHEMA,
-      maxOutputTokens: 65_536,
+      maxOutputTokens: TRANSCRIBE_MAX_OUTPUT_TOKENS,
       // Transcription is perception, not reasoning. Unchecked, the model can
       // think for minutes and starve the transcript of output tokens.
       thinkingLevel: ThinkingLevel.MINIMAL,
@@ -113,6 +120,8 @@ export async function buildTranscript(
     const result = await generateJson<RawSegments>({
       model: config.models.transcribe,
       label: 'transcribe-inline',
+      meetingId,
+      audioSeconds: pcmDurationSeconds(pcm.length),
       parts: [
         audioPart({ bytes: pcmToWav(pcm), mimeType: 'audio/wav' }),
         {
@@ -125,7 +134,7 @@ export async function buildTranscript(
         },
       ],
       responseSchema: TRANSCRIPT_SCHEMA,
-      maxOutputTokens: 65_536,
+      maxOutputTokens: TRANSCRIBE_MAX_OUTPUT_TOKENS,
       // Transcription is perception, not reasoning. Unchecked, the model can
       // think for minutes and starve the transcript of output tokens.
       thinkingLevel: ThinkingLevel.MINIMAL,
@@ -136,13 +145,7 @@ export async function buildTranscript(
   // Segmented fallback.
   const { segmentSeconds, segmentOverlapSeconds } = config;
   const stride = segmentSeconds - segmentOverlapSeconds;
-  // Counted by stride, the last segment is often a one-second runt whose output
-  // is then filtered away entirely -- a wasted model call and a misleading
-  // "part 11 of 11". Each segment is stride + overlap long, so count from that.
-  const segmentCount =
-    totalSeconds <= segmentSeconds
-      ? 1
-      : Math.ceil((totalSeconds - segmentSeconds) / stride) + 1;
+  const segmentCount = segmentCountFor(totalSeconds);
 
   const all: TranscriptSegment[] = [];
   const knownSpeakers = new Set<string>();
@@ -168,6 +171,8 @@ export async function buildTranscript(
     const result = await generateJson<RawSegments>({
       model: config.models.transcribe,
       label: `transcribe-part-${i + 1}`,
+      meetingId,
+      audioSeconds: pcmDurationSeconds(pcm.length),
       parts: [
         audioPart({ bytes: pcmToWav(pcm), mimeType: 'audio/wav' }),
         {
@@ -180,7 +185,7 @@ export async function buildTranscript(
         },
       ],
       responseSchema: TRANSCRIPT_SCHEMA,
-      maxOutputTokens: 65_536,
+      maxOutputTokens: TRANSCRIBE_MAX_OUTPUT_TOKENS,
       // Transcription is perception, not reasoning. Unchecked, the model can
       // think for minutes and starve the transcript of output tokens.
       thinkingLevel: ThinkingLevel.MINIMAL,
@@ -290,6 +295,27 @@ function dedupe(segments: TranscriptSegment[], seams: number[]): TranscriptSegme
 
 function normaliseText(t: string): string {
   return t.replace(/[\s\p{P}]/gu, '').toLowerCase();
+}
+
+/**
+ * How many model calls the final transcript takes: one, unless the meeting is
+ * too long to send inline and there is no bucket to send it by reference.
+ */
+export function transcriptionCalls(totalSeconds: number): number {
+  const wholeWavBytes = Math.ceil(totalSeconds * bytesPerSecond) + 44;
+  if (config.gcsBucket || wholeWavBytes <= config.maxInlineAudioBytes) return 1;
+  return segmentCountFor(totalSeconds);
+}
+
+function segmentCountFor(totalSeconds: number): number {
+  const { segmentSeconds, segmentOverlapSeconds } = config;
+  const stride = segmentSeconds - segmentOverlapSeconds;
+  // Counted by stride, the last segment is often a one-second runt whose output
+  // is then filtered away entirely -- a wasted model call and a misleading
+  // "part 11 of 11". Each segment is stride + overlap long, so count from that.
+  return totalSeconds <= segmentSeconds
+    ? 1
+    : Math.ceil((totalSeconds - segmentSeconds) / stride) + 1;
 }
 
 async function gcsAudioAvailable(meetingId: string): Promise<boolean> {
