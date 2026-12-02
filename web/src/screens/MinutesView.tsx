@@ -1,6 +1,14 @@
 import { useRef, useState } from 'react';
 import { api } from '../lib/api';
-import type { Evidence, MinuteItem, Minutes, Motion, TranscriptSegment } from '../types';
+import AiCost from '../components/AiCost';
+import type {
+  Evidence,
+  MeetingUsage,
+  MinuteItem,
+  Minutes,
+  Motion,
+  TranscriptSegment,
+} from '../types';
 
 interface Props {
   meetingId: string;
@@ -8,6 +16,9 @@ interface Props {
   minutes: Minutes;
   markdown: string;
   transcript: TranscriptSegment[];
+  usage: MeetingUsage;
+  /** Set when a redraft failed: the minutes shown are the earlier ones. */
+  redraftError?: string;
   onRetranscribe: () => void;
   onNew: () => void;
 }
@@ -18,6 +29,8 @@ export default function MinutesView({
   minutes,
   markdown,
   transcript,
+  usage,
+  redraftError,
   onRetranscribe,
   onNew,
 }: Props) {
@@ -52,6 +65,13 @@ export default function MinutesView({
         <p className="eyebrow">Draft — not a record until approved</p>
         <h1>{minutes.title}</h1>
       </div>
+
+      {redraftError && (
+        <div className="banner error">
+          <strong>Redrafting did not finish, so these are the earlier minutes.</strong>{' '}
+          {redraftError}
+        </div>
+      )}
 
       {minutes.flaggedForReview.length > 0 && (
         <details className="review">
@@ -199,6 +219,8 @@ export default function MinutesView({
           </a>
         </div>
       )}
+
+      <AiCost usage={usage} />
 
       <p className="footer-note">
         {audioAvailable

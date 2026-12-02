@@ -1,7 +1,13 @@
 import { useEffect, useMemo, useRef, useState } from 'react';
-import type { DigestBlock, LiveLine, MeetingMeta } from '../types';
+import type { DigestBlock, LiveLine, MeetingMeta, SpendScope } from '../types';
 
 export type Phase = 'roll_call' | 'recording' | 'paused';
+
+/** The strictest spending limit live text has hit during this recording. */
+export interface SpendLimitNotice {
+  scope: SpendScope;
+  message: string;
+}
 
 interface Props {
   meta: MeetingMeta;
@@ -16,6 +22,7 @@ interface Props {
   deviceLabel: string;
   wakeLockHeld: boolean;
   wakeLockSupported: boolean;
+  spendLimit: SpendLimitNotice | null;
   busy: boolean;
   onRollCallDone: () => void;
   onPause: () => void;
@@ -38,6 +45,7 @@ export default function Recording({
   deviceLabel,
   wakeLockHeld,
   wakeLockSupported,
+  spendLimit,
   busy,
   onRollCallDone,
   onPause,
@@ -128,6 +136,8 @@ export default function Recording({
 
         <Meter history={history} level={level} quiet={quiet} note={deviceLabel} />
 
+        <Notices spendLimit={spendLimit} />
+
         <div className="live-feed" ref={feedRef} onScroll={onScroll}>
           {liveLines.length === 0 ? (
             <p className="feed-empty">
@@ -177,6 +187,8 @@ export default function Recording({
           <div className="timer">{formatElapsed(elapsed)}</div>
           <div className="timer-label">{meta.title}</div>
         </div>
+
+        <Notices spendLimit={spendLimit} />
 
         <div className="paused-state">
           <span className="paused-mark">Paused</span>
@@ -241,6 +253,8 @@ export default function Recording({
           keep recording.
         </div>
       )}
+
+      <Notices spendLimit={spendLimit} />
 
       <div className="tabs" role="tablist">
         <button
@@ -324,6 +338,27 @@ export default function Recording({
           {busy ? 'Finishing…' : 'End meeting'}
         </button>
       </div>
+    </div>
+  );
+}
+
+/**
+ * A spending limit only stops the live text. The chair's first worry is the
+ * recording, so the notice says up front that it is still running.
+ */
+function Notices({ spendLimit }: { spendLimit: SpendLimitNotice | null }) {
+  return (
+    <div className="notices" role="status" aria-live="polite">
+      {spendLimit && (
+        <div className="banner warn">
+          <strong>Live text has paused. Recording continues.</strong>{' '}
+          {spendLimit.scope === 'month'
+            ? 'The monthly AI spending limit has been reached.'
+            : spendLimit.scope === 'meeting'
+              ? 'This meeting’s AI spending limit has been reached.'
+              : 'Live text has used its share of this meeting’s AI spending limit. The rest is kept for the transcript and minutes.'}
+        </div>
+      )}
     </div>
   );
 }

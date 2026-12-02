@@ -1338,3 +1338,85 @@ button:disabled {
   color: var(--ink-soft);
   margin-right: 6px;
 }
+
+/* ---------------------------------------------------------- spending ----- */
+
+/* Read by screen readers, not shown. */
+.visually-hidden {
+  position: absolute;
+  width: 1px;
+  height: 1px;
+  padding: 0;
+  margin: -1px;
+  overflow: hidden;
+  clip: rect(0 0 0 0);
+  white-space: nowrap;
+  border: 0;
+}
+
+/* The cost of a meeting is worth knowing, not worth looking at: one faint line
+   under the document, with the breakdown behind it. */
+.ai-cost {
+  font-size: 13px;
+  color: var(--ink-faint);
+}
+
+.ai-cost > summary {
+  cursor: pointer;
+  padding: 6px 0;
+  width: fit-content;
+  font-variant-numeric: tabular-nums;
+}
+
+.ai-cost[open] > summary {
+  color: var(--ink-soft);
+}
+
+.ai-cost-table {
+  border-collapse: collapse;
+  width: 100%;
+  max-width: 380px;
+  margin: 4px 0 10px;
+  font-size: 13px;
+  font-variant-numeric: tabular-nums;
+  color: var(--ink-soft);
+}
+
+.ai-cost-table th,
+.ai-cost-table td {
+  text-align: right;
+  padding: 5px 0 5px 12px;
+  border-bottom: 1px solid var(--rule);
+  font-weight: 400;
+}
+
+.ai-cost-table th:first-child {
+  text-align: left;
+  padding-left: 0;
+}
+
+.ai-cost-table thead th {
+  font-size: 11.5px;
+  letter-spacing: 0.045em;
+  text-transform: uppercase;
+  font-weight: 600;
+  color: var(--ink-faint);
+}
+
+/* Where a retry continues from and what it can cost, under the button. */
+.retry-note {
+  font-size: 13.5px;
+  color: var(--ink-soft);
+  line-height: 1.5;
+  margin-top: -2px;
+}
+
+/* Always mounted so a notice that appears mid-meeting is announced. Empty, it
+   gives back the gap the column would otherwise leave for it. */
+.notices:empty {
+  margin-top: -14px;
+}
+
+.month-spend {
+  font-variant-numeric: tabular-nums;
+}

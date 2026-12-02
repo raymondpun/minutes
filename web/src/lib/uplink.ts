@@ -1,12 +1,4 @@
-import type { DigestBlock, LiveLine } from '../types';
-
-type ServerEvent =
-  | { type: 'ready'; meetingId: string }
-  | { type: 'live'; start: number; end: number; text: string }
-  | { type: 'digest'; block: DigestBlock }
-  | { type: 'roll_call_ended'; at: number; namesHeard: string[] }
-  | { type: 'chunk_ack'; index: number; seconds: number }
-  | { type: 'error'; message: string };
+import type { DigestBlock, LiveLine, ServerEvent, SpendScope } from '../types';
 
 export interface UplinkCallbacks {
   onLive: (line: LiveLine) => void;
@@ -14,6 +6,8 @@ export interface UplinkCallbacks {
   onRollCallEnded: (namesHeard: string[]) => void;
   onSecondsRecorded: (seconds: number) => void;
   onConnectionChange: (connected: boolean) => void;
+  /** A spending limit stopped live text. The recording itself carries on. */
+  onSpendLimit: (scope: SpendScope, message: string) => void;
 }
 
 /**
@@ -76,6 +70,8 @@ export class Uplink {
         this.callbacks.onRollCallEnded(message.namesHeard);
       } else if (message.type === 'chunk_ack') {
         this.callbacks.onSecondsRecorded(message.seconds);
+      } else if (message.type === 'spend_limit') {
+        this.callbacks.onSpendLimit(message.scope, message.message);
       }
     };
 

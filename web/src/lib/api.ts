@@ -1,4 +1,9 @@
-import type { MeetingMeta, MeetingSnapshot, SpeakerIdentification } from '../types';
+import type {
+  MeetingMeta,
+  MeetingSnapshot,
+  MonthUsage,
+  SpeakerIdentification,
+} from '../types';
 
 async function request<T>(path: string, init?: RequestInit): Promise<T> {
   const response = await fetch(path, {
@@ -73,6 +78,13 @@ export const api = {
 
   retranscribe: (id: string) =>
     request<MeetingMeta>(`/api/meetings/${id}/retranscribe`, { method: 'POST' }),
+
+  /** Carry on a failed meeting from the stage that failed, reusing saved work. */
+  retry: (id: string) =>
+    request<MeetingMeta>(`/api/meetings/${id}/retry`, { method: 'POST' }),
+
+  /** This month's estimated AI spend. 503 when the record cannot be read. */
+  usage: () => request<MonthUsage>('/api/usage'),
 
   deleteMeeting: (id: string) =>
     request<{ ok: boolean }>(`/api/meetings/${id}`, { method: 'DELETE' }),

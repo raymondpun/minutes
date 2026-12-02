@@ -5,15 +5,19 @@ import { Uplink } from './lib/uplink';
 import { ScreenLockGuard } from './lib/wakeLock';
 import Setup from './screens/Setup';
 import Preflight from './screens/Preflight';
-import Recording, { type Phase } from './screens/Recording';
+import Recording, { type Phase, type SpendLimitNotice } from './screens/Recording';
 import Speakers from './screens/Speakers';
 import MinutesView from './screens/MinutesView';
+import AiCost from './components/AiCost';
+import { ceilingUsd, retryFromText, usd } from './lib/spend';
 import type {
   DigestBlock,
   LiveLine,
   MeetingMeta,
   MeetingSnapshot,
+  MonthUsage,
   SpeakerIdentification,
+  SpendScope,
 } from './types';
 
 type View = 'home' | 'setup' | 'preflight' | 'recording' | 'review';
@@ -38,6 +42,8 @@ export default function App() {
   const [deviceLabel, setDeviceLabel] = useState('');
   const [wakeLockHeld, setWakeLockHeld] = useState(false);
   const [stopping, setStopping] = useState(false);
+  const [spendLimit, setSpendLimit] = useState<SpendLimitNotice | null>(null);
+  const [monthUsage, setMonthUsage] = useState<MonthUsage | null>(null);
 
   const recorderRef = useRef<RecorderHandle | null>(null);
   const uplinkRef = useRef<Uplink | null>(null);
@@ -57,9 +63,21 @@ export default function App() {
     }
   }, []);
 
+  // This month's AI spend. A nice-to-know, so any failure (the server answers
+  // 503 when its spending record cannot be read) just hides the line.
+  const refreshMonthUsage = useCallback(async () => {
+    try {
+      setMonthUsage(await api.usage());
+    } catch {
+      setMonthUsage(null);
+    }
+  }, []);
+
   useEffect(() => {
-    if (view === 'home') void refreshMeetings();
-  }, [view, refreshMeetings]);
+    if (view !== 'home') return;
+    void refreshMeetings();
+    void refreshMonthUsage();
+  }, [view, refreshMeetings, refreshMonthUsage]);
 
   /* -------------------------------------------------------- recording --- */
 
@@ -98,6 +116,12 @@ export default function App() {
         },
         onSecondsRecorded: (seconds) => setElapsed(seconds),
         onConnectionChange: setConnected,
+        // Sent once per connection per limit, so a reconnect can repeat one.
+        // Keep the strictest seen: the monthly limit says the most.
+        onSpendLimit: (scope, message) =>
+          setSpendLimit((prev) =>
+            prev && SCOPE_RANK[prev.scope] >= SCOPE_RANK[scope] ? prev : { scope, message },
+          ),
       });
 
       const recorder = await startRecorder(
@@ -129,6 +153,7 @@ export default function App() {
       setLiveLines([]);
       setDigest([]);
       setNamesHeard([]);
+      setSpendLimit(null);
       setPhase('roll_call');
       setView('recording');
     } catch (err) {
@@ -299,14 +324,18 @@ export default function App() {
 
   /* ----------------------------------------------------------- review --- */
 
-  const loadSnapshot = useCallback(async (id: string) => {
+  /**
+   * `quiet` is for the background poll: a dropped request there is retried on
+   * the next tick, and reporting it would leave a stale error on screen.
+   */
+  const loadSnapshot = useCallback(async (id: string, quiet = false) => {
     try {
       const next = await api.getMeeting(id);
       setSnapshot(next);
       setMeta(next.meta);
       return next;
     } catch (err) {
-      setError(message(err));
+      if (!quiet) setError(message(err));
       return null;
     }
   }, []);
@@ -326,7 +355,7 @@ export default function App() {
     let cancelled = false;
     const tick = async () => {
       if (cancelled) return;
-      const next = await loadSnapshot(meta.id);
+      const next = await loadSnapshot(meta.id, true);
       const status = next?.meta.status;
       if (
         !cancelled &&
@@ -345,6 +374,7 @@ export default function App() {
   const confirmSpeakers = async (speakers: SpeakerIdentification[]) => {
     if (!meta) return;
     setBusy(true);
+    setError(null);
     try {
       await api.confirmSpeakers(meta.id, speakers);
       await loadSnapshot(meta.id);
@@ -366,8 +396,12 @@ export default function App() {
     // From a failure there is nothing to lose. From finished minutes there is:
     // the transcript, the speaker mapping and any names a human corrected all
     // get regenerated from the audio.
+    // A failure that left a transcript behind has something to lose as well.
+    const savedWork =
+      meta.status !== 'failed' ||
+      (snapshot?.retry?.from ?? 'transcribing') !== 'transcribing';
     if (
-      meta.status !== 'failed' &&
+      savedWork &&
       !window.confirm(
         'Re-process the whole recording? The transcript, minutes and any corrected speaker names will be regenerated from scratch.',
       )
@@ -375,12 +409,32 @@ export default function App() {
       return;
     }
     setBusy(true);
+    setError(null);
     try {
       await api.retranscribe(meta.id);
       // The snapshot now says "transcribing", which restarts the polling loop.
       await loadSnapshot(meta.id);
     } catch (err) {
       setError(message(err));
+      // A 409 usually means another tab or the server got there first. Show
+      // what the meeting is doing now, under the message.
+      await loadSnapshot(meta.id, true);
+    } finally {
+      setBusy(false);
+    }
+  };
+
+  /** Carry on a failed meeting from where it stopped, reusing the saved work. */
+  const retry = async () => {
+    if (!meta) return;
+    setBusy(true);
+    setError(null);
+    try {
+      await api.retry(meta.id);
+      await loadSnapshot(meta.id);
+    } catch (err) {
+      setError(message(err));
+      await loadSnapshot(meta.id, true);
     } finally {
       setBusy(false);
     }
@@ -404,6 +458,7 @@ export default function App() {
       {view === 'home' && (
         <Home
           meetings={meetings}
+          monthUsage={monthUsage}
           error={error}
           onNew={() => {
             setError(null);
@@ -443,6 +498,7 @@ export default function App() {
             deviceLabel={deviceLabel}
             wakeLockHeld={wakeLockHeld}
             wakeLockSupported={ScreenLockGuard.supported}
+            spendLimit={spendLimit}
             busy={busy || stopping}
             onRollCallDone={finishRollCall}
             onPause={pauseRecording}
@@ -458,6 +514,7 @@ export default function App() {
           busy={busy}
           error={error}
           onConfirmSpeakers={confirmSpeakers}
+          onRetry={retry}
           onRetranscribe={retranscribe}
           onNew={reset}
         />
@@ -470,11 +527,13 @@ export default function App() {
 
 function Home({
   meetings,
+  monthUsage,
   error,
   onNew,
   onOpen,
 }: {
   meetings: MeetingMeta[];
+  monthUsage: MonthUsage | null;
   error: string | null;
   onNew: () => void;
   onOpen: (id: string) => void;
@@ -537,6 +596,15 @@ function Home({
         )}
       </div>
 
+      {monthUsage && (
+        <p className="footer-note month-spend">
+          {monthUsage.limitUsd > 0
+            ? `This month: ${usd(monthUsage.usd)} of ${usd(monthUsage.limitUsd)} (estimated)` +
+              (monthUsage.usd >= monthUsage.limitUsd ? ' — limit reached' : '')
+            : 'AI is switched off this month: the spending limit is $0.'}
+        </p>
+      )}
+
       <p className="footer-note">
         Audio is processed by Gemini on Vertex AI in your own Google Cloud
         project, and deleted once the minutes are drafted.
@@ -545,14 +613,17 @@ function Home({
   );
 }
 
-function Review(props: {
+interface ReviewProps {
   snapshot: MeetingSnapshot | null;
   busy: boolean;
   error: string | null;
   onConfirmSpeakers: (speakers: SpeakerIdentification[]) => void;
+  onRetry: () => void;
   onRetranscribe: () => void;
   onNew: () => void;
-}) {
+}
+
+function Review(props: ReviewProps) {
   // The one piece of navigation every review state needs: a way back to the
   // list. Without it, opening an old meeting was a dead end -- the only exits
   // were buttons at the bottom of a long document, or none at all while the
@@ -562,6 +633,13 @@ function Review(props: {
       <button className="back-link" onClick={props.onNew}>
         ← All meetings
       </button>
+      {/* Whatever was just tried and refused -- including "already being
+          processed" -- sits above whatever the meeting is doing now. */}
+      {props.error && (
+        <div className="banner error" role="alert">
+          {props.error}
+        </div>
+      )}
       <ReviewBody {...props} />
     </>
   );
@@ -570,18 +648,11 @@ function Review(props: {
 function ReviewBody({
   snapshot,
   busy,
-  error,
   onConfirmSpeakers,
+  onRetry,
   onRetranscribe,
   onNew,
-}: {
-  snapshot: MeetingSnapshot | null;
-  busy: boolean;
-  error: string | null;
-  onConfirmSpeakers: (speakers: SpeakerIdentification[]) => void;
-  onRetranscribe: () => void;
-  onNew: () => void;
-}) {
+}: ReviewProps) {
   if (!snapshot) {
     return (
       <div className="center">
@@ -594,6 +665,7 @@ function ReviewBody({
   const { meta, speakers, transcript, minutes, markdown } = snapshot;
 
   if (meta.status === 'failed') {
+    const { retry } = snapshot;
     return (
       <>
         <div>
@@ -602,15 +674,37 @@ function ReviewBody({
         </div>
         <div className="banner error">{meta.error ?? 'Unknown error'}</div>
         <p className="sub">
-          {snapshot.audioAvailable
-            ? 'The recording is still on the server, so nothing is lost — this can be retried.'
-            : 'The recording is no longer available.'}
+          {retry && retry.from !== 'transcribing'
+            ? 'The work done so far is saved, so this can carry on from where it stopped.'
+            : retry || snapshot.audioAvailable
+              ? 'The recording is still on the server, so nothing is lost — this can be retried.'
+              : 'The recording is no longer available.'}
         </p>
+        {retry && (
+          <div className="stack">
+            <button className="btn-primary" onClick={onRetry} disabled={busy}>
+              {busy ? 'Starting…' : 'Try again'}
+            </button>
+            <p className="retry-note">
+              {retryFromText(retry.from)}{' '}
+              {retryCostText(retry.maxUsd)}
+            </p>
+          </div>
+        )}
         {snapshot.audioAvailable && (
-          <button className="btn-primary" onClick={onRetranscribe} disabled={busy}>
-            {busy ? 'Starting…' : 'Re-process the recording'}
+          <button
+            className={retry ? 'btn-ghost' : 'btn-primary'}
+            onClick={onRetranscribe}
+            disabled={busy}
+          >
+            {retry
+              ? 'Re-process the recording from scratch'
+              : busy
+                ? 'Starting…'
+                : 'Re-process the recording'}
           </button>
         )}
+        <AiCost usage={snapshot.usage} />
       </>
     );
   }
@@ -618,7 +712,6 @@ function ReviewBody({
   if (meta.status === 'awaiting_speakers') {
     return (
       <>
-        {error && <div className="banner error">{error}</div>}
         <Speakers
           speakers={speakers}
           transcript={transcript}
@@ -626,6 +719,7 @@ function ReviewBody({
           busy={busy}
           onConfirm={onConfirmSpeakers}
         />
+        <AiCost usage={snapshot.usage} />
       </>
     );
   }
@@ -638,6 +732,8 @@ function ReviewBody({
         minutes={minutes}
         markdown={markdown}
         transcript={transcript}
+        usage={snapshot.usage}
+        redraftError={meta.error}
         onRetranscribe={onRetranscribe}
         onNew={onNew}
       />
@@ -661,11 +757,27 @@ function ReviewBody({
         Keep this screen open if you can — it holds the server awake. Locking
         the phone will not lose anything, but it may pause until you come back.
       </p>
+      <AiCost usage={snapshot.usage} />
     </div>
   );
 }
 
 /* ------------------------------------------------------------- helpers --- */
+
+/**
+ * The server's figure is a true ceiling, retries included, so it is worded as
+ * one. Zero means the limits leave nothing to spend.
+ */
+function retryCostText(maxUsd: number): string {
+  if (typeof maxUsd !== 'number' || !Number.isFinite(maxUsd)) return '';
+  if (maxUsd <= 0) {
+    return 'The AI spending limit has been reached, so this would stop again straight away.';
+  }
+  return `AI cost: at most ${ceilingUsd(maxUsd)} (estimated).`;
+}
+
+/** How much a spending-limit notice says: the monthly limit outranks the rest. */
+const SCOPE_RANK: Record<SpendScope, number> = { live: 0, meeting: 1, month: 2 };
 
 function statusLabel(status: MeetingMeta['status']): string {
   switch (status) {

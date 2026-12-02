@@ -30,8 +30,49 @@ export interface MeetingMeta {
   status: MeetingStatus;
   progress?: string;
   error?: string;
+  /** Which stage the last failure happened in. Cleared when a new run starts. */
+  failedStage?: FailedStage;
+  /** How many times an interrupted run was restarted without anyone asking. */
+  autoResumes?: number;
   durationSeconds?: number;
   createdAt: string;
+}
+
+export type FailedStage = 'transcribing' | 'identifying' | 'drafting';
+
+/** Where AI spending is attributed. Roll call and digest count as live. */
+export type SpendStage = 'live' | 'rollcall' | 'digest' | 'transcribe' | 'identify' | 'minutes';
+
+/** Which limit stopped a call. `live` is the half of a meeting's limit live text may use. */
+export type SpendScope = 'live' | 'meeting' | 'month';
+
+/** Estimated AI cost of one meeting, in USD at Google's list prices. */
+export interface MeetingUsage {
+  usd: number;
+  limitUsd: number;
+  /** Part of it is a full reservation or a guessed price, not a measured cost. */
+  assumed: boolean;
+  calls: number;
+  /** Only the stages that ran. */
+  byStage: Array<{ stage: SpendStage; usd: number; calls: number }>;
+}
+
+/**
+ * Offered on a failed meeting: where a retry continues from, and the most it
+ * can cost (a true ceiling, retries included). Null unless the meeting failed,
+ * and null when transcription is needed but the recording is gone.
+ */
+export interface RetryOffer {
+  from: FailedStage;
+  maxUsd: number;
+}
+
+/** GET /api/usage */
+export interface MonthUsage {
+  /** UTC month, YYYY-MM. */
+  month: string;
+  usd: number;
+  limitUsd: number;
 }
 
 export interface TranscriptSegment {
@@ -148,4 +189,17 @@ export interface MeetingSnapshot {
   digest: DigestBlock[];
   audioSeconds: number;
   audioAvailable: boolean;
+  usage: MeetingUsage;
+  retry: RetryOffer | null;
 }
+
+/** Server -> client over the websocket during recording. */
+export type ServerEvent =
+  | { type: 'ready'; meetingId: string }
+  | { type: 'live'; start: number; end: number; text: string }
+  | { type: 'digest'; block: DigestBlock }
+  | { type: 'roll_call_ended'; at: number; namesHeard: string[] }
+  | { type: 'chunk_ack'; index: number; seconds: number }
+  | { type: 'error'; message: string }
+  /** Sent once per connection per scope. Recording carries on regardless. */
+  | { type: 'spend_limit'; scope: SpendScope; message: string };
