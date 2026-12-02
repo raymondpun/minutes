@@ -14,6 +14,7 @@ import './no-network.mjs';
 
 import { execFileSync } from 'node:child_process';
 import fs from 'node:fs';
+import fsp from 'node:fs/promises';
 import net from 'node:net';
 import os from 'node:os';
 import path from 'node:path';
@@ -332,6 +333,23 @@ const stageOfRequest = (req) => {
   if (/segments/.test(schema)) return 'transcribe';
   if (/speakerId/.test(schema)) return 'identify';
   return 'minutes';
+};
+
+/* ------------------------------------------------------- slow meta reads --- */
+
+const metaWatch = { path: null, gate: null, reads: 0, writes: 0 };
+const fspReadFile = fsp.readFile;
+const fspRename = fsp.rename;
+fsp.readFile = function (file, ...rest) {
+  if (metaWatch.path && file === metaWatch.path) {
+    metaWatch.reads++;
+    if (metaWatch.gate) return metaWatch.gate.then(() => fspReadFile.call(this, file, ...rest));
+  }
+  return fspReadFile.call(this, file, ...rest);
+};
+fsp.rename = function (from, to, ...rest) {
+  if (metaWatch.path && to === metaWatch.path) metaWatch.writes++;
+  return fspRename.call(this, from, to, ...rest);
 };
 
 /* ---------------------------------------------------------------- server --- */
@@ -1593,17 +1611,145 @@ try {
     resetLimits();
     check(
       'and never more than the meeting limit leaves',
-      tightOffer && tightOffer.maxUsd <= 0.4 && tightOffer.maxUsd < typical.maxUsd,
+      tightOffer && tightOffer.maxUsd <= 0.4 && tightOffer.maxUsd < typical.maxUsd && tightOffer.blockedBy === null,
       JSON.stringify(tightOffer),
     );
-    config.spend.dayUsd = (await L.month()).dayNano / 1e9 + 0.25; // $0.25 left today
-    const dayOffer = (await api(base, 'GET', `/api/meetings/${tight}`)).body.retry;
-    resetLimits();
+
+    // Which limit caps the ceiling, and which stops the run starting at all.
+    const P = '2026-12-02-price001';
+    seedMeeting(P, { status: 'failed', failedStage: 'drafting' }, { 'transcript.json': TRANSCRIPT, 'speakers.json': SPEAKERS });
+    const offerP = async () => (await api(base, 'GET', `/api/meetings/${P}`)).body.retry;
+    const under = async (limits) => {
+      Object.assign(config.spend, limits);
+      try {
+        return await offerP();
+      } finally {
+        resetLimits();
+      }
+    };
+    const roomy = await offerP();
     check(
-      'or than today leaves',
-      dayOffer && dayOffer.maxUsd <= 0.25 + 1e-9 && dayOffer.maxUsd > 0.2,
-      JSON.stringify(dayOffer),
+      'with room for the first call, nothing blocks the run',
+      roomy?.blockedBy === null && roomy.maxUsd > 0.3,
+      JSON.stringify(roomy),
     );
+    const totals = await L.month();
+    const dayShort = { dayUsd: totals.dayNano / 1e9 + 0.1 };
+    const monthShort = { monthUsd: totals.nano / 1e9 + 0.1 };
+    const meetingShort = { meetingUsd: 0.1 }; // nothing spent on this meeting yet
+    const dayOnly = await under(dayShort);
+    check(
+      "today's limit blocks the start but leaves the ceiling as it was",
+      dayOnly?.blockedBy === 'day' && dayOnly.maxUsd === roomy.maxUsd,
+      JSON.stringify(dayOnly),
+    );
+    const monthOnly = await under(monthShort);
+    check(
+      'the monthly limit blocks it and caps the ceiling',
+      monthOnly?.blockedBy === 'month' && Math.abs(monthOnly.maxUsd - 0.1) < 1e-6,
+      JSON.stringify(monthOnly),
+    );
+    const meetingOnly = await under(meetingShort);
+    check(
+      'and so does the meeting limit',
+      meetingOnly?.blockedBy === 'meeting' && Math.abs(meetingOnly.maxUsd - 0.1) < 1e-6,
+      JSON.stringify(meetingOnly),
+    );
+    const allShort = await under({ ...dayShort, ...monthShort, ...meetingShort });
+    const dayAndMeeting = await under({ ...dayShort, ...meetingShort });
+    check(
+      'the month is named first, then the day, then the meeting',
+      allShort?.blockedBy === 'month' && dayAndMeeting?.blockedBy === 'day',
+      `${allShort?.blockedBy}, ${dayAndMeeting?.blockedBy}`,
+    );
+
+    // Redrafting finished minutes from the saved transcript and names.
+    const redraftOf = async (id) => (await api(base, 'GET', `/api/meetings/${id}`)).body.redraft;
+    const RD = '2026-12-02-redraf01';
+    seedMeeting(RD, { status: 'complete' }, {
+      'transcript.json': TRANSCRIPT,
+      'speakers.json': SPEAKERS,
+      'minutes.json': MINUTES,
+      'minutes.md': '# OLD MINUTES',
+    });
+    const RDnone = '2026-12-02-redraf02';
+    seedMeeting(RDnone, { status: 'complete' }, { 'speakers.json': SPEAKERS, 'minutes.json': MINUTES, 'minutes.md': '# m' });
+    const RDbad = '2026-12-02-redraf03';
+    seedMeeting(RDbad, { status: 'complete' }, { 'transcript.json': '{"broken', 'speakers.json': SPEAKERS, 'minutes.json': MINUTES, 'minutes.md': '# m' });
+    const offered = await redraftOf(RD);
+    check(
+      'a finished meeting with a readable transcript offers a redraft',
+      offered && typeof offered.maxUsd === 'number' && offered.blockedBy === null && Object.keys(offered).sort().join() === 'blockedBy,maxUsd',
+      JSON.stringify(offered),
+    );
+    check(
+      'priced exactly as Try again from drafting is',
+      offered?.maxUsd === roomy.maxUsd,
+      `${offered?.maxUsd} and ${roomy.maxUsd}`,
+    );
+    const notOffered = [await redraftOf(P), await redraftOf(RDnone), await redraftOf(RDbad)];
+    check(
+      'none when the meeting is not complete, or its transcript is missing or unreadable',
+      notOffered.every((o) => o === null),
+      JSON.stringify(notOffered),
+    );
+    sdk = pipelineSdk();
+    const nRD = requests.length;
+    await api(base, 'POST', `/api/meetings/${RD}/minutes/regenerate`);
+    await until(() => metaOf(RD).status === 'complete' && requests.length > nRD);
+    const redraftPrompt = requests[nRD]?.contents[0].parts[0].text ?? '';
+    check(
+      'the redraft keeps the corrected names',
+      requests.slice(nRD).map(stageOfRequest).join() === 'minutes' && redraftPrompt.includes('Cheryl Lau: ZEBRA-BRAVO'),
+      requests.slice(nRD).map(stageOfRequest).join(),
+    );
+    // A redraft stopped by a limit keeps the old minutes; the server says why,
+    // and the page leaves the button out on that reason.
+    const RL = '2026-12-02-redraf04';
+    seedMeeting(RL, { status: 'complete' }, { 'transcript.json': TRANSCRIPT, 'speakers.json': SPEAKERS, 'minutes.json': MINUTES, 'minutes.md': '# OLD' });
+    config.spend.meetingUsd = 0;
+    await api(base, 'POST', `/api/meetings/${RL}/minutes/regenerate`);
+    await until(() => metaOf(RL).status !== 'drafting');
+    resetLimits();
+    const afterLimit = (await api(base, 'GET', `/api/meetings/${RL}`)).body;
+    check(
+      'a redraft refused by a limit is complete, with the old minutes and the reason',
+      afterLimit.meta.status === 'complete' &&
+        afterLimit.meta.failedStage === 'drafting' &&
+        afterLimit.meta.failedReason === 'spend_limit' &&
+        afterLimit.markdown === '# OLD',
+      `${afterLimit.meta.status}/${afterLimit.meta.failedReason}`,
+    );
+
+    // Drafting from saved work it cannot read: stop, spend nothing, say why.
+    const DT = '2026-12-02-draftt01';
+    const DS = '2026-12-02-drafts01';
+    const DK = '2026-12-02-draftk01';
+    seedMeeting(DT, { status: 'awaiting_speakers' }, { 'transcript.json': '{"broken', 'speakers.json': SPEAKERS });
+    seedMeeting(DS, { status: 'awaiting_speakers' }, { 'transcript.json': TRANSCRIPT, 'speakers.json': '[{"broken' });
+    seedMeeting(DK, { status: 'complete' }, { 'transcript.json': TRANSCRIPT, 'speakers.json': '[{"broken', 'minutes.json': MINUTES, 'minutes.md': '# KEPT' });
+    const nD = requests.length;
+    for (const id of [DT, DS, DK]) {
+      await api(base, 'POST', `/api/meetings/${id}/minutes/regenerate`);
+      await until(() => metaOf(id).status !== 'drafting');
+    }
+    check(
+      'an unreadable transcript stops drafting: failed at drafting, nothing sent, and it says so',
+      metaOf(DT).status === 'failed' && metaOf(DT).failedStage === 'drafting' && /saved transcript could not be read/.test(metaOf(DT).error),
+      `${metaOf(DT).status}/${metaOf(DT).failedStage}: ${metaOf(DT).error}`,
+    );
+    check(
+      'so do unreadable speaker names',
+      metaOf(DS).status === 'failed' && metaOf(DS).failedStage === 'drafting' && /speaker names could not be read/.test(metaOf(DS).error),
+      `${metaOf(DS).status}/${metaOf(DS).failedStage}: ${metaOf(DS).error}`,
+    );
+    const keptDK = (await api(base, 'GET', `/api/meetings/${DK}`)).body;
+    check(
+      'with earlier minutes, the meeting stays complete with that error',
+      keptDK.meta.status === 'complete' && /speaker names could not be read/.test(keptDK.meta.error) && keptDK.markdown === '# KEPT',
+      `${keptDK.meta.status}: ${keptDK.meta.error}`,
+    );
+    check('none of the three reached the model', requests.length === nD, `${requests.length - nD} call(s)`);
 
     // A transcript on disk that cannot be read is not the same as none.
     const U = '2026-12-02-corrupt1';
@@ -1613,10 +1759,11 @@ try {
     const retryU = await api(base, 'POST', `/api/meetings/${U}/retry`);
     await until(() => !['transcribing', 'identifying', 'drafting'].includes(metaOf(U).status));
     const paidU = requests.slice(nU).map(stageOfRequest);
+    const offerU = (await api(base, 'GET', `/api/meetings/${U}`)).body.retry;
     check(
-      'retry does not pay for a new transcript when the saved one cannot be read',
-      !paidU.includes('transcribe'),
-      `${retryU.status} from ${retryU.body?.status}: ${paidU.join(', ') || 'no calls'}`,
+      'retry does not pay for a new transcript when the saved one cannot be read: a 409 that says so',
+      retryU.status === 409 && /could not be read/.test(retryU.body?.error) && paidU.length === 0 && offerU === null && metaOf(U).status === 'failed',
+      `${retryU.status} ${retryU.body?.error}: ${paidU.join(', ') || 'no calls'}`,
     );
   }
 
@@ -1972,6 +2119,54 @@ try {
     );
     rc.ws.close();
 
+    // Two frames over the time limit while one read of meta.json is held.
+    const RC2 = (await api(base, 'POST', '/api/meetings', { title: 'ws' })).body.id;
+    await api(base, 'POST', `/api/meetings/${RC2}/start`);
+    config.rollCall.maxSeconds = 22;
+    config.spend.meetingUsd = 0;
+    const rc2 = await connect(RC2);
+    await sendSeconds(rc2, 21);
+    const held = deferred();
+    Object.assign(metaWatch, { path: path.join(meetingDir(RC2), 'meta.json'), gate: held.promise, reads: 0, writes: 0 });
+    await sendSeconds(rc2, 2);
+    await sleep(100);
+    const readsHeld = metaWatch.reads;
+    metaWatch.gate = null;
+    held.resolve();
+    await until(() => rc2.events.some((e) => e.type === 'roll_call_ended'));
+    await sleep(150);
+    const endings = rc2.events.filter((e) => e.type === 'roll_call_ended').length;
+    const statusWrites = metaWatch.writes;
+    metaWatch.path = null;
+    Object.assign(config.rollCall, DEFAULT_ROLL_CALL);
+    resetLimits();
+    check(
+      'two over-limit frames during one slow meta read end the roll call once',
+      endings === 1 && statusWrites === 1 && metaOf(RC2).rollCallEndedAt === 22 && metaOf(RC2).status === 'recording',
+      `${endings} roll_call_ended, ${statusWrites} write(s) of meta.json, ${readsHeld} read(s) held, ended at ${metaOf(RC2).rollCallEndedAt}`,
+    );
+    rc2.ws.close();
+
+    // Frames held until after the client has gone.
+    const E6 = '2026-12-02-early006';
+    const release6 = fifoMeeting(E6);
+    const gone = await open(E6);
+    for (let i = 0; i < 21; i++) gone.ws.send(ONE_SECOND); // over one live chunk
+    await sleep(50);
+    gone.ws.close();
+    await gone.closed;
+    await sleep(50);
+    sdk = okText;
+    const n6 = requests.length;
+    release6(JSON.stringify({ id: E6, status: 'recording', title: 'late', createdAt: new Date().toISOString(), expectedAttendees: [], apologies: [], agenda: [], pauses: [] }));
+    await until(() => pcmBytes(E6) === 21 * 32_000);
+    await sleep(150);
+    check(
+      'frames held until after the client left are written, with no live text paid for',
+      pcmBytes(E6) === 21 * 32_000 && requests.length === n6,
+      `${pcmBytes(E6)} bytes, ${requests.length - n6} call(s)`,
+    );
+
     // A ledger that does not answer at all: live text waits, audio does not.
     const H = (await api(base, 'POST', '/api/meetings', { title: 'ws' })).body.id;
     const silent = memStorage();
@@ -2080,11 +2275,16 @@ try {
      */
     const holdWrites = new Map();
     const failDownload = new Set();
+    /** Fail the next download of these, once: a fetch that would work if tried again. */
+    const failDownloadOnce = new Set();
     /** Run during a download, before it returns: something else writing meanwhile. */
     const duringDownload = new Map();
     /** Run on the first chunk an upload receives. */
     const duringUpload = new Map();
     const saveLog = [];
+    const saveContents = [];
+    /** Every status written to a meeting's meta.json in the bucket, in order. */
+    const metaHistory = new Map();
     /** While set, the boot index listing waits for it. */
     let indexGate = null;
     const proto = GcsFile.prototype;
@@ -2111,6 +2311,14 @@ try {
     try {
       proto.save = async function (contents, options) {
         saveLog.push(this.name);
+        saveContents.push({ name: this.name, text: this.name.endsWith('.wav') ? '' : Buffer.from(contents).toString('utf8') });
+        if (this.name.endsWith('/meta.json')) {
+          try {
+            const statuses = metaHistory.get(this.name) ?? [];
+            statuses.push(JSON.parse(Buffer.from(contents).toString('utf8')).status);
+            metaHistory.set(this.name, statuses);
+          } catch {}
+        }
         const expected = options?.preconditionOpts?.ifGenerationMatch;
         const hold = holdWrites.get(this.name);
         if (hold) {
@@ -2138,6 +2346,7 @@ try {
       };
       proto.download = async function () {
         if (failDownload.has(this.name)) throw Object.assign(new Error('service unavailable'), { code: 503 });
+        if (failDownloadOnce.delete(this.name)) throw Object.assign(new Error('service unavailable'), { code: 503 });
         if (!bucket.has(this.name)) throw Object.assign(new Error('not found'), { code: 404 });
         const contents = bucket.get(this.name);
         duringDownload.get(this.name)?.();
@@ -2390,6 +2599,50 @@ try {
       slowModel.resolve(pipelineSdk()(requests[n5]));
       await until(() => stored(L5).status === 'complete');
 
+      // And stops when the run ends, however it ends.
+      const heartbeatHolds = async (id) => {
+        await sleep(100); // a beat already on its way may still land
+        const before = stored(id).heartbeatAt;
+        await sleep(300);
+        return { steady: stored(id).heartbeatAt === before, before, after: stored(id).heartbeatAt };
+      };
+      const completed = await heartbeatHolds(L5);
+      Object.assign(config.run, { heartbeatSeconds: 0.05 });
+      try {
+        const LF = '2026-12-02-beat0001';
+        seedMeeting(LF, { status: 'failed', failedStage: 'drafting' }, { 'transcript.json': TRANSCRIPT, 'speakers.json': SPEAKERS });
+        put(`meetings/${LF}/meta.json`, JSON.stringify(metaOf(LF)));
+        sdk = () => {
+          throw new ApiError({ status: 400, message: 'model says no' });
+        };
+        await api(base4, 'POST', `/api/meetings/${LF}/retry`);
+        await until(() => stored(LF).status === 'failed');
+        const failedRun = await heartbeatHolds(LF);
+        const LR = '2026-12-02-beat0002';
+        stalled(LR, { heartbeatAt: minutesAgo(10), runOwner: OTHER });
+        await api(base4, 'GET', `/api/meetings/${LR}`);
+        await until(() => stored(LR).status === 'failed');
+        const resumedRun = await heartbeatHolds(LR);
+        const LL = '2026-12-02-beat0003';
+        stalled(LL, { heartbeatAt: minutesAgo(0), runOwner: OTHER });
+        await api(base4, 'GET', `/api/meetings/${LL}`);
+        const leftAlone = await heartbeatHolds(LL);
+        check(
+          'the heartbeat stops when a run completes',
+          completed.steady,
+          `${completed.before} -> ${completed.after}`,
+        );
+        check('and when it fails', failedRun.steady, `${failedRun.before} -> ${failedRun.after}`);
+        check('and when a resumed run ends', resumedRun.steady && stored(LR).runOwner === OWNER, `${resumedRun.before} -> ${resumedRun.after}`);
+        check(
+          'a meeting left alone gets no heartbeat from this instance',
+          leftAlone.steady && stored(LL).runOwner === OTHER && stored(LL).status === 'transcribing',
+          `${leftAlone.before} -> ${leftAlone.after}, ${stored(LL).runOwner}`,
+        );
+      } finally {
+        Object.assign(config.run, DEFAULT_RUN);
+      }
+
       // Archiving never lowers the resume count of the same run.
       const L6 = '2026-12-02-lease006';
       const base6 = { id: L6, status: 'complete', title: 't', createdAt: '2026-12-02T09:00:00Z', expectedAttendees: [], apologies: [], agenda: [], pauses: [] };
@@ -2487,6 +2740,131 @@ try {
         'a restore never replaces a file written meanwhile',
         fs.readFileSync(path.join(meetingDir(L9), 'transcript.json'), 'utf8') === newer,
         fs.readFileSync(path.join(meetingDir(L9), 'transcript.json'), 'utf8').slice(0, 60),
+      );
+
+      /* ---- a resume takes the bucket's stage and documents ---- */
+      const stale = { heartbeatAt: minutesAgo(10), runOwner: OTHER };
+      const STALE_SPEAKERS = SPEAKERS.map((sp) => (sp.speakerId === 'Speaker 2' ? { ...sp, name: 'Shirley Stale' } : sp));
+      const statusesOf = (id) => metaHistory.get(`meetings/${id}/meta.json`) ?? [];
+      const callsSince = (n) => requests.slice(n).map(stageOfRequest);
+
+      // Here "transcribing"; there "identifying", with the transcript.
+      const I1 = '2026-12-02-adopt001';
+      seedMeeting(I1, { status: 'transcribing', runId: 'run-i1' }, { 'audio.pcm': ONE_SECOND });
+      put(`meetings/${I1}/meta.json`, JSON.stringify({ ...metaOf(I1), status: 'identifying', ...stale }));
+      put(`meetings/${I1}/transcript.json`, JSON.stringify(TRANSCRIPT));
+      put(`meetings/${I1}/audio.wav`, Buffer.alloc(44 + 32_000));
+      metaHistory.delete(`meetings/${I1}/meta.json`);
+      sdk = pipelineSdk({ speakers: 'unsure' });
+      const nI1 = requests.length;
+      await api(base4, 'GET', `/api/meetings/${I1}`);
+      await until(() => stored(I1).status === 'awaiting_speakers');
+      check(
+        "a resume takes the bucket's stage: no transcription when the bucket has the transcript",
+        callsSince(nI1).join() === 'identify' && stored(I1).status === 'awaiting_speakers',
+        `${callsSince(nI1).join() || 'no calls'} -> ${stored(I1).status}`,
+      );
+      check(
+        "and the bucket's meta.json never goes back to an earlier stage",
+        statusesOf(I1).length > 0 && !statusesOf(I1).includes('transcribing'),
+        statusesOf(I1).join(' > '),
+      );
+
+      // Here "identifying" with names from before a person corrected them;
+      // there "drafting" with the corrected ones.
+      const I2 = '2026-12-02-adopt002';
+      seedMeeting(I2, { status: 'identifying', runId: 'run-i2' }, { 'transcript.json': TRANSCRIPT, 'speakers.json': STALE_SPEAKERS });
+      put(`meetings/${I2}/meta.json`, JSON.stringify({ ...metaOf(I2), status: 'drafting', ...stale }));
+      put(`meetings/${I2}/transcript.json`, JSON.stringify(TRANSCRIPT));
+      put(`meetings/${I2}/speakers.json`, JSON.stringify(SPEAKERS));
+      metaHistory.delete(`meetings/${I2}/meta.json`);
+      sdk = pipelineSdk();
+      const nI2 = requests.length;
+      await api(base4, 'GET', `/api/meetings/${I2}`);
+      await until(() => stored(I2).status === 'complete');
+      const draftI2 = requests[nI2]?.contents[0].parts[0].text ?? '';
+      check(
+        'resuming at drafting drafts only, with the corrected names',
+        callsSince(nI2).join() === 'minutes' && draftI2.includes('Cheryl Lau: ZEBRA-BRAVO') && !draftI2.includes('Shirley Stale'),
+        callsSince(nI2).join() || 'no calls',
+      );
+      check(
+        'and meta.json in the bucket stays at drafting or later',
+        statusesOf(I2).length > 0 && statusesOf(I2).every((st) => ['drafting', 'complete'].includes(st)),
+        statusesOf(I2).join(' > '),
+      );
+
+      // Already resumed once: give up at the bucket's stage.
+      const I3 = '2026-12-02-adopt003';
+      seedMeeting(I3, { status: 'transcribing', runId: 'run-i3', autoResumes: 0 }, { 'audio.pcm': ONE_SECOND });
+      put(`meetings/${I3}/meta.json`, JSON.stringify({ ...metaOf(I3), status: 'drafting', autoResumes: 1, ...stale }));
+      put(`meetings/${I3}/transcript.json`, JSON.stringify(TRANSCRIPT));
+      put(`meetings/${I3}/speakers.json`, JSON.stringify(SPEAKERS));
+      const nI3 = requests.length;
+      await api(base4, 'GET', `/api/meetings/${I3}`);
+      await until(() => stored(I3).status === 'failed');
+      check(
+        "giving up records the bucket's stage",
+        stored(I3).failedStage === 'drafting' && stored(I3).failedReason === 'interrupted' && requests.length === nI3,
+        `${stored(I3).failedStage}/${stored(I3).failedReason}, ${requests.length - nI3} call(s)`,
+      );
+
+      // The bucket has no minutes for this run; the old ones here must go.
+      const I4 = '2026-12-02-adopt004';
+      seedMeeting(I4, { status: 'identifying', runId: 'run-i4' }, {
+        'transcript.json': TRANSCRIPT,
+        'speakers.json': SPEAKERS,
+        'minutes.json': MINUTES,
+        'minutes.md': '# STALE MINUTES',
+      });
+      put(`meetings/${I4}/meta.json`, JSON.stringify({ ...metaOf(I4), status: 'drafting', ...stale }));
+      put(`meetings/${I4}/transcript.json`, JSON.stringify(TRANSCRIPT));
+      put(`meetings/${I4}/speakers.json`, JSON.stringify(SPEAKERS));
+      let minutesAtDraft = null;
+      sdk = () => {
+        minutesAtDraft = fs.existsSync(path.join(meetingDir(I4), 'minutes.md'));
+        throw new ApiError({ status: 400, message: 'model says no' });
+      };
+      await api(base4, 'GET', `/api/meetings/${I4}`);
+      await until(() => stored(I4).status === 'failed' || stored(I4).status === 'complete');
+      check(
+        'a document the bucket does not have is removed here',
+        minutesAtDraft === false && stored(I4).status === 'failed' && !fs.existsSync(path.join(meetingDir(I4), 'minutes.md')),
+        `minutes here at the draft: ${minutesAtDraft}; ${stored(I4).status}`,
+      );
+
+      // The saved work cannot be fetched.
+      const I5 = '2026-12-02-adopt005';
+      const STALE_TRANSCRIPT = [{ start: 0, end: 4, speaker: 'Speaker 1', text: 'STALE-TRANSCRIPT' }];
+      seedMeeting(I5, { status: 'identifying', runId: 'run-i5' }, { 'transcript.json': STALE_TRANSCRIPT, 'speakers.json': STALE_SPEAKERS });
+      put(`meetings/${I5}/meta.json`, JSON.stringify({ ...metaOf(I5), status: 'drafting', ...stale }));
+      put(`meetings/${I5}/transcript.json`, JSON.stringify(TRANSCRIPT));
+      put(`meetings/${I5}/speakers.json`, JSON.stringify(SPEAKERS));
+      // Once only: trying again would work, but this run must not.
+      failDownloadOnce.add(`meetings/${I5}/speakers.json`);
+      saveContents.length = 0;
+      sdk = pipelineSdk();
+      const nI5 = requests.length;
+      await api(base4, 'GET', `/api/meetings/${I5}`);
+      await until(() => stored(I5).status === 'failed');
+      await sleep(50);
+      failDownloadOnce.clear();
+      const staleArchived = saveContents
+        .filter((c) => c.name.startsWith(`meetings/${I5}/`) && /STALE|Shirley/.test(c.text))
+        .map((c) => c.name.split('/').pop());
+      check(
+        'a failed fetch fails at that stage with nothing sent',
+        stored(I5).failedStage === 'drafting' && /could not be loaded/.test(stored(I5).error) && requests.length === nI5,
+        `${stored(I5).failedStage}: ${stored(I5).error}; ${requests.length - nI5} call(s)`,
+      );
+      check(
+        'removes the stale copies here, and does not archive them over the saved work',
+        !(fs.existsSync(path.join(meetingDir(I5), 'speakers.json')) && fs.readFileSync(path.join(meetingDir(I5), 'speakers.json'), 'utf8').includes('Shirley')) &&
+          !fs.readFileSync(path.join(meetingDir(I5), 'transcript.json'), 'utf8').includes('STALE') &&
+          bucket.get(`meetings/${I5}/speakers.json`).toString().includes('Cheryl Lau') &&
+          bucket.get(`meetings/${I5}/transcript.json`).toString().includes('ZEBRA') &&
+          staleArchived.length === 0,
+        `stale copies archived: ${staleArchived.join(', ') || 'none'}`,
       );
 
       // meta.json goes up last.
