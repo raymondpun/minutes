@@ -110,6 +110,8 @@ Optional, but do it. Without a bucket:
   across every seam.
 - **Nothing survives a restart**, and with scale-to-zero that is between every
   meeting. Your history disappears.
+- The record of AI spending is lost at every restart too, so the
+  [spending limits](README.md#spending-limits) start again from zero each time.
 - Audio cannot be retained, so the play buttons under each quote never work.
 
 Bucket names are globally unique, so prefix with your project ID:
@@ -196,8 +198,18 @@ The script:
 5. Passes the configuration to the service with `--set-env-vars`, which replaces
    **every** env var already on it — see
    [Environment variables](#environment-variables)
-6. Builds and deploys
+6. Builds and deploys, with `--allow-unauthenticated`, which makes the URL public
 7. Prints your HTTPS URL
+
+**Then make the service private again.** The owner keeps it private until the
+app has a login, because anyone who can open it can use up the monthly AI
+budget. `deploy.sh` adds public access back on every run, so do this after
+every run of it — see [Locking it down](#locking-it-down):
+
+```bash
+gcloud run services remove-iam-policy-binding minutes --region europe-west1 \
+  --member=allUsers --role=roles/run.invoker
+```
 
 ## 2.3 Two locations, not one
 
@@ -277,8 +289,11 @@ gcloud run services update minutes --region europe-west1 \
 
 ```bash
 URL=$(gcloud run services describe minutes --region europe-west1 --format='value(status.url)')
-curl -s $URL/api/health
+curl -s -H "Authorization: Bearer $(gcloud auth print-identity-token)" $URL/api/health
 ```
+
+The token is needed because the service is private. Without it the answer is
+`403 Forbidden`.
 
 ```json
 {
@@ -304,6 +319,12 @@ If `models` shows anything else, a `MODEL_*` variable is set on the service — 
 [Upgrading to a model per stage](#upgrading-to-a-model-per-stage).
 
 ## 3.2 Run a two-minute test meeting
+
+> **While the service is private, a phone cannot open it** — it gets
+> `403 Forbidden`. Until the app has a login, run this test from a laptop
+> through `gcloud run services proxy minutes --region europe-west1`, which
+> serves the service at `http://localhost:8080` with your own credentials.
+> Whether the proxy carries the audio websocket has not been tested here.
 
 **This is the real test, and it needs no terminal.** Open the URL on your phone,
 and record a two-minute meeting with a colleague. Both say your names at the
@@ -364,7 +385,11 @@ hunch.
 
 # Part 4 — Put it on your phone
 
-Open the URL from 2.3 in the phone's browser and add it to the home screen:
+> **Not possible while the service is private.** This part applies once the app
+> has a login and public access is turned back on. See
+> [Locking it down](#locking-it-down).
+
+Open the URL from 2.2 in the phone's browser and add it to the home screen:
 
 - **iPhone:** Share → Add to Home Screen. Must be Safari.
 - **Android:** menu → Install app / Add to Home screen.
@@ -420,10 +445,12 @@ export GCS_BUCKET=ray-minutes-app-recordings
 `RETAIN_AUDIO_DAYS`. The other app variables use the defaults below unless you
 set them on the service yourself.
 
-> **`deploy.sh` removes anything else.** It does not pass `MODEL_*`, and its
-> `--set-env-vars` replaces all existing env vars. Any you set by hand are gone
-> after the next `./deploy.sh` and have to be set again. Its location comes from
-> `VERTEX_LOCATION`, `global` if unset.
+> **`deploy.sh` removes anything else.** It does not pass `MODEL_*`,
+> `SPEND_LIMIT_*` or `RUN_*`, and its `--set-env-vars` replaces all existing env
+> vars. Any you set by hand are gone after the next `./deploy.sh` and have to be
+> set again; until then the defaults below apply. Its location comes from
+> `VERTEX_LOCATION`, `global` if unset. The GitHub Actions deploy and a plain
+> `gcloud run deploy` keep the env vars the service already has.
 
 | Variable | Default | What it does |
 | --- | --- | --- |
@@ -440,6 +467,16 @@ set them on the service yourself.
 | `LIVE_STEADY_CHUNK_SECONDS` | `60` | Live batching after the mic-check window |
 | `DIGEST_INTERVAL_SECONDS` | `300` | How often a summary block is written |
 | `ROLL_CALL_MAX_SECONDS` | `240` | Give up waiting for introductions to end |
+| `SPEND_LIMIT_MEETING_USD` | `3.90` | Most estimated AI spend for one meeting, in USD at list price. Live text may use half of it. `0` = no AI calls for meetings |
+| `SPEND_LIMIT_DAY_USD` | `5.00` | Most estimated AI spend per UTC day. `0` = no AI calls |
+| `SPEND_LIMIT_MONTH_USD` | `13.00` | Most estimated AI spend per UTC month. `0` = no AI calls |
+| `RUN_HEARTBEAT_SECONDS` | `60` | How often a running transcription or draft writes its heartbeat into `meta.json` |
+| `RUN_STALE_SECONDS` | `300` | How old that heartbeat must be before another instance resumes the run |
+
+An empty or unreadable `SPEND_LIMIT_*` value means the default, not "no limit".
+What the limits count and what happens when one is reached:
+[Spending limits in the README](README.md#spending-limits). Resume and the
+heartbeat: [When processing is interrupted](README.md#when-processing-is-interrupted).
 
 Every `MODEL_*` id must be Gemini 3 or later: the app sets thinking levels, not
 token budgets. `MINIMAL` thinking becomes `LOW` on models that reject it. Why
@@ -503,20 +540,44 @@ the service config.
 
 # Locking it down
 
-`deploy.sh` uses `--allow-unauthenticated`, so **anyone with the URL can open the
-app**. The URL is long and unguessable, so this is not an emergency — but it is
-not access control either, and this app holds recordings of your colleagues.
+**The owner keeps the service private until the app has a login.** The app has
+no login of its own, and every meeting started at the URL spends from the same
+monthly AI budget. With public access, anyone who has the URL could start
+meetings up to the daily limit each day until the monthly limit is used up, and
+after that no meeting gets a transcript or minutes until the next UTC month. The app also holds recordings of
+your colleagues.
 
-1. **Leave it.** Reasonable if you treat the URL as a password and the meetings
-   are low sensitivity.
-2. **Identity-Aware Proxy**, restricted to your Google account or Workspace
+`deploy.sh` still passes `--allow-unauthenticated`, which gives everyone
+(`allUsers`) permission to call the service. Remove it after every run of
+`./deploy.sh`:
+
+```bash
+gcloud run services remove-iam-policy-binding minutes --region europe-west1 \
+  --member=allUsers --role=roles/run.invoker
+```
+
+The GitHub Actions deploy and a plain `gcloud run deploy` leave the permissions
+as they are.
+
+Check it worked: `curl -s -o /dev/null -w '%{http_code}\n' $URL/api/health`
+prints `403`. While it is private, a browser cannot open the app; use
+`gcloud run services proxy minutes --region europe-west1` from a laptop (see
+[3.2](#32-run-a-two-minute-test-meeting)).
+
+**Leaving it public is not an option while there is no login.** An unguessable
+URL is not access control, and the spending limits cap the bill but do not stop
+someone else using it up.
+
+Ways to let people in without making it public:
+
+1. **Identity-Aware Proxy**, restricted to your Google account or Workspace
    domain. The proper answer —
    [Cloud Run IAP](https://cloud.google.com/iap/docs/enabling-cloud-run).
    **Test a real recording immediately after enabling it:** IAP authenticates
    browser requests, and this app streams audio over a long-lived WebSocket.
    That combination needs verifying, and I have not been able to verify it.
-3. **An access code in the app.** Simplest thing that genuinely gates it for one
-   user. Not built — ask if you want it.
+2. **A login in the app.** Not built yet. Public access goes back on only once
+   it exists.
 
 The bucket is already private either way: `--uniform-bucket-level-access` means
 only the service account can read the recordings.
@@ -531,6 +592,8 @@ export GCS_BUCKET=ray-minutes-app-recordings
 ./deploy.sh ray-minutes-app europe-west1
 ```
 
+Then remove public access again, as in [Locking it down](#locking-it-down).
+
 Cloud Run keeps every revision:
 
 ```bash
@@ -543,12 +606,86 @@ gcloud run services update-traffic minutes --region europe-west1 \
 Rolling back also restores that revision's env vars and its default models. A
 revision from before the per-stage models defaults to `gemini-3.6-flash`, which
 shuts down on 28 January 2027 and has been blocked for new and inactive Vertex
-projects since 19 November 2026.
+projects since 19 November 2026. A revision from before the spending limits runs
+with no limits at all: its code ignores the `SPEND_LIMIT_*` variables.
+
+## Deploying the spending-limits version
+
+Do all of this with no meeting in progress.
+
+Set these eight variables **in the same step as the deploy, never before it**.
+Setting them first, with `gcloud run services update`, starts a new revision of
+the old code with the new models. The old code sends a thinking setting
+(`thinkingBudget`) that the new models reject, and the calls that send it fail
+until the deploy.
+
+| Variable | Value |
+| --- | --- |
+| `MODEL_LIVE` | `gemini-3.5-flash-lite` |
+| `MODEL_DIGEST` | `gemini-3.5-flash-lite` |
+| `MODEL_TRANSCRIBE` | `gemini-3.5-flash-lite` |
+| `MODEL_IDENTIFY` | `gemini-3.8-flash` |
+| `MODEL_MINUTES` | `gemini-3.8-flash` |
+| `SPEND_LIMIT_MEETING_USD` | `3.90` |
+| `SPEND_LIMIT_DAY_USD` | `5.00` |
+| `SPEND_LIMIT_MONTH_USD` | `13.00` |
+
+**1. Check the bucket.** The recordings bucket now lives in `europe-west1`; it
+was moved from `asia-east2`. `GCS_BUCKET` on the service must name the
+`europe-west1` bucket, because the spending record is kept there too.
+
+```bash
+gcloud run services describe minutes --region europe-west1 \
+  --format='value(spec.template.spec.containers[0].env)' | tr ';' '\n' \
+  | grep -E 'GCS_BUCKET|MODEL_|SPEND_LIMIT_|GOOGLE_CLOUD_LOCATION'
+
+gcloud storage buckets describe gs://ray-minutes-app-recordings --format='value(location)'
+```
+
+The second command must print `EUROPE-WEST1`.
+
+**2. Deploy, with the values in the same step.** Only `./deploy.sh` wipes env
+vars. The GitHub Actions deploy and a plain `gcloud run deploy` keep the ones
+the service already has, including any old `MODEL_*`.
+
+- **Plain `gcloud run deploy`** — from Cloud Shell, in the `minutes` folder, on
+  the code being deployed:
+
+  ```bash
+  gcloud run deploy minutes --source . --region europe-west1 \
+    --update-env-vars MODEL_LIVE=gemini-3.5-flash-lite,MODEL_DIGEST=gemini-3.5-flash-lite,MODEL_TRANSCRIBE=gemini-3.5-flash-lite,MODEL_IDENTIFY=gemini-3.8-flash,MODEL_MINUTES=gemini-3.8-flash,SPEND_LIMIT_MEETING_USD=3.90,SPEND_LIMIT_DAY_USD=5.00,SPEND_LIMIT_MONTH_USD=13.00
+  ```
+
+- **GitHub Actions** (a push to `main`) passes no env vars, so it cannot set
+  these. Either deploy this version by hand with the command above, after which
+  the Actions deploy keeps them, or set them with
+  `gcloud run services update minutes --region europe-west1 --update-env-vars ...`
+  straight after the Actions deploy has finished — never before it starts.
+- **`./deploy.sh`** replaces every env var and does not pass `MODEL_*` or
+  `SPEND_LIMIT_*`, so it removes them and the defaults in the code apply. Those
+  defaults are exactly the values above. Export `GCS_BUCKET` (the `europe-west1`
+  bucket) and `RETAIN_AUDIO_DAYS` first, or they are removed as well. Afterwards,
+  remove public access again ([Locking it down](#locking-it-down)).
+
+**3. Check it.**
+
+```bash
+URL=$(gcloud run services describe minutes --region europe-west1 --format='value(status.url)')
+TOKEN=$(gcloud auth print-identity-token)
+curl -s -H "Authorization: Bearer $TOKEN" $URL/api/health   # models as in the table
+curl -s -H "Authorization: Bearer $TOKEN" $URL/api/usage    # limitUsd 13, day.limitUsd 5
+```
+
+`/api/usage` answering `503` means the service cannot read the spending record
+in the bucket, and every AI call will be refused until it can. Check that the
+service account has `roles/storage.objectAdmin` on the `europe-west1` bucket.
 
 ## Upgrading to a model per stage
 
-For a service deployed while `gemini-3.6-flash` was the default. Start with
-step 1 before deploying, and do all of it with no meeting in progress.
+For a service deployed while `gemini-3.6-flash` was the default. If you are
+deploying the spending-limits version, the steps above already cover this: they
+set all five `MODEL_*` explicitly. Otherwise start with step 1 below before
+deploying, and do all of it with no meeting in progress.
 
 **1. See what the service has set, before deploying.** Any `MODEL_*` variable on
 Cloud Run overrides the new defaults.
@@ -605,9 +742,31 @@ lists the model for each stage. An old `.env` overrides the defaults for
 Expect **about US$0.46 of Vertex per two-hour meeting** from 1 January 2027, and
 about $0.40 until 31 December 2026. `MODEL_TRANSCRIBE=gemini-3.8-flash` takes the
 January figure to about $0.88. These are estimates and leave out thinking tokens
-and the Chinese half of bilingual minutes — see [Cost in the README](README.md#cost)
+and the Chinese half of bilingual minutes; what those add is not yet measured.
+The app now records the real cost per meeting — see [Cost in the README](README.md#cost)
 for the breakdown and prices. Cloud Run scales to zero, so it costs nothing while
 idle. Storage is about half a cent per retained meeting per month.
+
+**In the app.** Each meeting shows "AI cost: about $X (estimated)", with the cost
+by stage behind it. The home screen shows this month's and today's totals
+against the limits, and `GET /api/usage` returns the same figures. These count
+Gemini calls only, at list price: not Cloud Run, storage or tax.
+
+**Spending limits.** The app refuses AI calls past `SPEND_LIMIT_MEETING_USD`
+(default $3.90), `SPEND_LIMIT_DAY_USD` ($5.00 per UTC day) and
+`SPEND_LIMIT_MONTH_USD` ($13.00 per UTC month). Recording carries on at a limit;
+live text pauses, and transcription and minutes stop with a message until Try
+again. Change one with:
+
+```bash
+gcloud run services update minutes --region europe-west1 \
+  --update-env-vars SPEND_LIMIT_MONTH_USD=20
+```
+
+The record they are checked against is `gs://<bucket>/usage/YYYY-MM.json`, one
+document per UTC month. Deleting meetings does not reduce it. A reservation left
+by an instance that died mid-call stays counted as spent for the rest of that
+month. Full details: [Spending limits in the README](README.md#spending-limits).
 
 [console.cloud.google.com/billing](https://console.cloud.google.com/billing) →
 Reports → filter by project.
@@ -637,7 +796,15 @@ scope to this project → alert at 50%, 90%, 100%.
 | Microphone button does nothing on the phone | Not a secure context | Use the `https://…run.app` URL, never an IP |
 | iPhone stops recording partway | Screen locked | Auto-Lock → Never; don't switch apps |
 | Status pill flicks to "Reconnecting" near 60 min | Cloud Run caps a request at 60 min; a WebSocket is one request | Expected. Audio buffers across it, nothing is lost |
-| Meeting stuck on "Transcribing" | Instance reclaimed while the phone was locked | Reopen the meeting — it restarts and reads the recording back from the bucket |
+| Meeting stuck on "Transcribing" | Instance reclaimed while the phone was locked | Reopen the meeting. Once its heartbeat is older than `RUN_STALE_SECONDS` (5 minutes) it restarts once and reads the recording back from the bucket |
+| "Processing was interrupted more than once" | The run was cut off again after its one automatic resume | Press **Try again**. It carries on from the saved work |
+| "The AI spending limit for … has been reached" | A spending limit refused the next call | Wait for the next UTC day or month, or raise the variable the message names; then **Try again** |
+| "Live text has paused. Recording continues." | Live text used its half of the meeting limit, or another limit was reached | Nothing to do during the meeting: the recording is unaffected. After Stop, the transcript and minutes are made if the meeting, day and month limits leave room |
+| "The record of AI spending could not be read or saved" | The service cannot read or write `usage/` in the bucket, or the document there is damaged | Check the service account's access to the bucket; look at the file with `gcloud storage cat gs://<bucket>/usage/YYYY-MM.json` |
+| "This meeting is already being processed", or "… being processed by another copy of the server" | A run is going on this instance, or on another one whose heartbeat is recent (for example during a deploy) | Wait for it to finish |
+| "2 meetings are already being processed on this server" | Two runs are going and a third was started | Wait for one to finish, then start it again |
+| `403 Forbidden` opening the URL | The service is private | Expected until the app has a login — see [Locking it down](#locking-it-down) |
+| "… is longer than N characters" or "… has more than N entries" | A field on the setup screen is over its cap | Shorten it. Caps: [README](README.md#when-processing-is-interrupted) |
 | Past meetings vanished | No `GCS_BUCKET`, instance recycled | Set a bucket and redeploy. Nothing recovers what is already gone |
 | Minutes name people "Speaker 2" | Nobody was identified | Check the roll call happened; fill in the attendee list next time |
 | Cantonese comes out as 是/不是/的 | Model drifted to 書面語 | Confirm with `npm run check -- recording.m4a`, then strengthen rule 1 in `server/src/prompts.ts` or try another `MODEL_TRANSCRIBE` |
@@ -655,7 +822,8 @@ gcloud run services logs read minutes --region europe-west1 --limit 100
 ```bash
 gcloud run services delete minutes --region europe-west1
 
-# Deletes every recording, transcript and set of minutes. Irreversible.
+# Deletes every recording, transcript and set of minutes, and the spending
+# record under usage/. Irreversible.
 gcloud storage rm -r gs://ray-minutes-app-recordings
 
 gcloud iam service-accounts delete \

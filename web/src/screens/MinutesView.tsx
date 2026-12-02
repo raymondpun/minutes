@@ -1,6 +1,18 @@
 import { useRef, useState } from 'react';
 import { api } from '../lib/api';
-import type { Evidence, MinuteItem, Minutes, Motion, TranscriptSegment } from '../types';
+import AiCost from '../components/AiCost';
+import { runBlocked, runCostText } from '../lib/spend';
+import type {
+  Evidence,
+  FailedReason,
+  FailedStage,
+  MeetingUsage,
+  RedraftOffer,
+  MinuteItem,
+  Minutes,
+  Motion,
+  TranscriptSegment,
+} from '../types';
 
 interface Props {
   meetingId: string;
@@ -8,6 +20,15 @@ interface Props {
   minutes: Minutes;
   markdown: string;
   transcript: TranscriptSegment[];
+  usage: MeetingUsage;
+  /** Set when a later run failed and these minutes were kept. */
+  redraftError?: string;
+  failedStage?: FailedStage;
+  failedReason?: FailedReason;
+  /** Redrafting from the saved transcript and names, priced; null if not possible. */
+  redraft: RedraftOffer | null;
+  busy: boolean;
+  onRedraft: () => void;
   onRetranscribe: () => void;
   onNew: () => void;
 }
@@ -18,6 +39,13 @@ export default function MinutesView({
   minutes,
   markdown,
   transcript,
+  usage,
+  redraftError,
+  failedStage,
+  failedReason,
+  redraft,
+  busy,
+  onRedraft,
   onRetranscribe,
   onNew,
 }: Props) {
@@ -52,6 +80,27 @@ export default function MinutesView({
         <p className="eyebrow">Draft — not a record until approved</p>
         <h1>{minutes.title}</h1>
       </div>
+
+      {redraftError && (
+        <div className="banner error">
+          <strong>{keptMinutesHeadline(failedStage, failedReason)}</strong> {redraftError}
+          {/* Not after a spending limit: the limit, not the work, is what stopped it. */}
+          {redraft && failedStage === 'drafting' && failedReason !== 'spend_limit' && (
+            <div className="stack">
+              <button
+                className="btn-primary"
+                onClick={onRedraft}
+                disabled={busy || runBlocked(redraft)}
+              >
+                {busy ? 'Starting…' : 'Redraft the minutes'}
+              </button>
+              <p className="retry-note">
+                Uses the saved transcript and speaker names. {runCostText(redraft)}
+              </p>
+            </div>
+          )}
+        </div>
+      )}
 
       {minutes.flaggedForReview.length > 0 && (
         <details className="review">
@@ -199,6 +248,8 @@ export default function MinutesView({
           </a>
         </div>
       )}
+
+      <AiCost usage={usage} />
 
       <p className="footer-note">
         {audioAvailable
@@ -456,4 +507,21 @@ function formatDate(iso: string): string {
     month: 'long',
     year: 'numeric',
   });
+}
+
+/**
+ * What happened, for minutes kept after a later run stopped. Only a redraft
+ * that failed leaves a meeting complete with an error; anything else is older
+ * data, and is said plainly rather than guessed at.
+ */
+function keptMinutesHeadline(stage?: FailedStage, reason?: FailedReason): string {
+  if (stage !== 'drafting') return 'Something went wrong after these minutes were drafted.';
+  switch (reason) {
+    case 'interrupted':
+      return 'Redrafting was interrupted, so these are the earlier minutes.';
+    case 'spend_limit':
+      return 'Redrafting stopped at the AI spending limit, so these are the earlier minutes.';
+    default:
+      return 'Redrafting failed, so these are the earlier minutes.';
+  }
 }

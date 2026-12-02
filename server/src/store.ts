@@ -6,6 +6,8 @@ import { config } from './config.js';
 import { pcmDurationSeconds } from './wav.js';
 import type {
   DigestBlock,
+  FailedReason,
+  FailedStage,
   MeetingMeta,
   MeetingStatus,
   Minutes,
@@ -25,6 +27,14 @@ export class BadMeetingId extends Error {
   }
 }
 
+/**
+ * The shape createMeeting gives an id: the UTC date and eight characters. Only
+ * these are meetings; 'preflight' and the like can never be.
+ */
+const MEETING_ID = /^\d{4}-\d{2}-\d{2}-[a-z0-9]{8}$/;
+
+export const isMeetingId = (id: string): boolean => MEETING_ID.test(id);
+
 function dir(id: string): string {
   // Ids are server-generated hex, but never build a path from client input
   // without checking it.
@@ -42,6 +52,7 @@ const paths = {
   speakers: (id: string) => path.join(dir(id), 'speakers.json'),
   minutesJson: (id: string) => path.join(dir(id), 'minutes.json'),
   minutesMd: (id: string) => path.join(dir(id), 'minutes.md'),
+  usage: (id: string) => path.join(dir(id), 'usage.jsonl'),
 };
 
 export async function createMeeting(
@@ -106,6 +117,11 @@ function withMetaLock<T>(id: string, fn: () => Promise<T>): Promise<T> {
   return next;
 }
 
+/** Replace the record outright, in the same queue as patches. */
+export function replaceMeta(meta: MeetingMeta): Promise<void> {
+  return withMetaLock(meta.id, () => writeMeta(meta));
+}
+
 export function patchMeta(id: string, patch: Partial<MeetingMeta>): Promise<MeetingMeta> {
   return withMetaLock(id, async () => {
     const meta = { ...(await readMeta(id)), ...patch };
@@ -122,9 +138,23 @@ export async function setStatus(
   await patchMeta(id, { status, progress, error: undefined });
 }
 
-export async function fail(id: string, error: unknown): Promise<void> {
+/**
+ * Record a failure in one write, so a progress update queued behind it cannot
+ * land between the status and the reason.
+ *
+ * `status` is 'complete' for a redraft that failed with the earlier minutes
+ * still in place: those minutes are still good, and the error says why they
+ * were not replaced.
+ */
+export async function fail(
+  id: string,
+  error: unknown,
+  failedStage?: FailedStage,
+  status: 'failed' | 'complete' = 'failed',
+  failedReason: FailedReason = 'error',
+): Promise<void> {
   const message = error instanceof Error ? error.message : String(error);
-  await patchMeta(id, { status: 'failed', error: message, progress: undefined });
+  await patchMeta(id, { status, error: message, progress: undefined, failedStage, failedReason });
 }
 
 export async function listMeetings(): Promise<MeetingMeta[]> {
@@ -319,11 +349,69 @@ export async function readTranscript(id: string): Promise<TranscriptSegment[]> {
   }
 }
 
+/**
+ * The transcript, distinguishing "none saved" (null) from "saved but
+ * unreadable" (throws). A stage deciding whether to pay for a new transcript
+ * must not take the second for the first.
+ */
+export async function readSavedTranscript(id: string): Promise<TranscriptSegment[] | null> {
+  let raw: string;
+  try {
+    raw = await fsp.readFile(paths.transcript(id), 'utf8');
+  } catch (err) {
+    if ((err as NodeJS.ErrnoException).code === 'ENOENT') return null;
+    throw err;
+  }
+  const segments = JSON.parse(raw) as unknown;
+  if (!Array.isArray(segments)) throw new Error(`The saved transcript for ${id} is not a list`);
+  return segments as TranscriptSegment[];
+}
+
+/**
+ * One line per model call. The meeting folder must already exist: a call that
+ * finishes after the meeting was deleted must not bring the folder back.
+ */
+export async function appendUsage(id: string, line: Record<string, unknown>): Promise<void> {
+  await fsp.appendFile(paths.usage(id), `${JSON.stringify(line)}\n`);
+}
+
+export async function readUsage(id: string): Promise<Array<Record<string, unknown>>> {
+  try {
+    const raw = await fsp.readFile(paths.usage(id), 'utf8');
+    return raw
+      .split('\n')
+      .filter(Boolean)
+      .flatMap((l) => {
+        try {
+          return [JSON.parse(l) as Record<string, unknown>];
+        } catch {
+          return [];
+        }
+      });
+  } catch {
+    return [];
+  }
+}
+
 export async function writeSpeakers(
   id: string,
   speakers: SpeakerIdentification[],
 ): Promise<void> {
   await writeJsonAtomic(paths.speakers(id), speakers);
+}
+
+/** The speaker list: null if none saved, throws if saved but unreadable. */
+export async function readSavedSpeakers(id: string): Promise<SpeakerIdentification[] | null> {
+  let raw: string;
+  try {
+    raw = await fsp.readFile(paths.speakers(id), 'utf8');
+  } catch (err) {
+    if ((err as NodeJS.ErrnoException).code === 'ENOENT') return null;
+    throw err;
+  }
+  const speakers = JSON.parse(raw) as unknown;
+  if (!Array.isArray(speakers)) throw new Error(`The saved speaker list for ${id} is not a list`);
+  return speakers as SpeakerIdentification[];
 }
 
 export async function readSpeakers(id: string): Promise<SpeakerIdentification[]> {
@@ -370,6 +458,15 @@ export async function deleteAudio(id: string): Promise<void> {
     fsp.rm(paths.pcm(id), { force: true }),
     fsp.rm(paths.wav(id), { force: true }),
   ]);
+}
+
+/** Remove local copies of some of a meeting's documents (by file name). */
+export async function discardDocuments(id: string, names: readonly string[]): Promise<void> {
+  await Promise.all(
+    names
+      .filter((name) => /^[a-z]+(?:\.[a-z]+)+$/.test(name))
+      .map((name) => fsp.rm(path.join(dir(id), name), { force: true })),
+  );
 }
 
 export async function deleteMeeting(id: string): Promise<void> {

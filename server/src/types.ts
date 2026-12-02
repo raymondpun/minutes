@@ -50,8 +50,87 @@ export interface MeetingMeta {
   /** Human-readable note about what the pipeline is doing right now. */
   progress?: string;
   error?: string;
+  /**
+   * Which stage the last failure happened in, so a retry can continue from there
+   * with the work already saved. Cleared when a new run starts.
+   */
+  failedStage?: FailedStage;
+  /**
+   * How many times an interrupted run has been restarted without anyone asking.
+   * Capped at one: a run that keeps getting interrupted would otherwise be paid
+   * for on every cold start. Reset by any run a person starts.
+   */
+  autoResumes?: number;
+  /**
+   * Which run a person started that the fields above belong to. A new id with
+   * each run, so an archive from an older run can be told apart and a count from
+   * this run is never lowered.
+   */
+  runId?: string;
+  /** Written every minute or so while a run is going, with the process running it. */
+  heartbeatAt?: string;
+  runOwner?: string;
+  /** Why the last run stopped, when `error` is set. */
+  failedReason?: FailedReason;
   durationSeconds?: number;
   createdAt: string;
+}
+
+export type FailedStage = 'transcribing' | 'identifying' | 'drafting';
+
+/** Where AI spending is attributed. Roll call and digest count as live. */
+export type SpendStage = 'live' | 'rollcall' | 'digest' | 'transcribe' | 'identify' | 'minutes';
+
+/** Which limit stopped a call. `live` is the half of a meeting's limit live text may use. */
+export type SpendScope = 'live' | 'meeting' | 'day' | 'month';
+
+/**
+ * `interrupted`: the run was cut off more than once and was not restarted
+ * again. `spend_limit`: a spending limit refused a call. `error`: anything else.
+ */
+export type FailedReason = 'interrupted' | 'spend_limit' | 'error';
+
+/** Estimated AI cost of one meeting, in USD at Google's list prices. */
+export interface MeetingUsage {
+  usd: number;
+  limitUsd: number;
+  /** Part of it is a full reservation or a guessed price, not a measured cost. */
+  assumed: boolean;
+  calls: number;
+  byStage: Array<{ stage: SpendStage; usd: number; calls: number }>;
+}
+
+/** Offered on a failed meeting: where a retry continues from, and the most it can cost. */
+export interface RetryOffer {
+  from: FailedStage;
+  /**
+   * The most the run can cost, capped by what the meeting and month limits
+   * allow. Not by today's: a run started before midnight UTC carries on into
+   * the next day's allowance.
+   */
+  maxUsd: number;
+  /**
+   * The limit that leaves no room for the first call right now, or null. While
+   * it is set the run would stop at once, so it is not offered. 'day' clears at
+   * 00:00 UTC.
+   */
+  blockedBy: SpendBlock | null;
+}
+
+/** Which limit leaves no room to start a run now. Checked month, day, meeting. */
+export type SpendBlock = 'month' | 'day' | 'meeting';
+
+/** Redrafting finished minutes again from the saved transcript and names. */
+export type RedraftOffer = Omit<RetryOffer, 'from'>;
+
+/** GET /api/usage */
+export interface MonthUsage {
+  /** UTC month, YYYY-MM. */
+  month: string;
+  usd: number;
+  limitUsd: number;
+  /** Today, UTC. */
+  day: { date: string; usd: number; limitUsd: number };
 }
 
 /** One line of the verbatim transcript. Cantonese stays in 口語. */
@@ -185,4 +264,6 @@ export type ServerEvent =
   | { type: 'digest'; block: DigestBlock }
   | { type: 'roll_call_ended'; at: number; namesHeard: string[] }
   | { type: 'chunk_ack'; index: number; seconds: number }
-  | { type: 'error'; message: string };
+  | { type: 'error'; message: string }
+  /** Sent once per connection per scope. Recording carries on regardless. */
+  | { type: 'spend_limit'; scope: SpendScope; message: string };

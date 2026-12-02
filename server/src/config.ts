@@ -52,6 +52,25 @@ function parseRetention(raw: string | undefined): number {
   return n < 0 ? Number.POSITIVE_INFINITY : n;
 }
 
+/**
+ * A spending limit in USD. Unset, blank or not a plain non-negative number means
+ * the default -- a typo must not remove the limit. 0 is meaningful: no AI calls.
+ */
+export function parseSpendLimit(raw: string | undefined, fallback: number, name = 'limit'): number {
+  const text = (raw ?? '').trim();
+  if (text === '') return fallback;
+  if (!/^(?:\d+(?:\.\d*)?|\.\d+)$/.test(text)) {
+    console.warn(`[config] ${name}="${raw}" is not an amount in USD; using ${fallback}`);
+    return fallback;
+  }
+  return Number(text);
+}
+
+function positiveNumber(raw: string | undefined, fallback: number): number {
+  const n = Number(raw);
+  return raw !== undefined && raw.trim() !== '' && Number.isFinite(n) && n > 0 ? n : fallback;
+}
+
 export const config = {
   port: Number(process.env.PORT ?? 8080),
 
@@ -154,6 +173,39 @@ export const config = {
    * boundaries roughly track the agenda.
    */
   digestIntervalSeconds: Number(process.env.DIGEST_INTERVAL_SECONDS ?? 300),
+
+  /**
+   * Ceilings on estimated AI spend, in USD at list price. Environment only: no
+   * request can raise them. The defaults are about GBP 3 a meeting and GBP 10 a
+   * month.
+   */
+  spend: {
+    meetingUsd: parseSpendLimit(
+      process.env.SPEND_LIMIT_MEETING_USD,
+      3.9,
+      'SPEND_LIMIT_MEETING_USD',
+    ),
+    monthUsd: parseSpendLimit(process.env.SPEND_LIMIT_MONTH_USD, 13, 'SPEND_LIMIT_MONTH_USD'),
+    /** Per UTC day, so one bad day cannot use up the month. */
+    dayUsd: parseSpendLimit(process.env.SPEND_LIMIT_DAY_USD, 5, 'SPEND_LIMIT_DAY_USD'),
+  },
+
+  /**
+   * Post-meeting runs. A run that is going writes a heartbeat into meta.json
+   * and archives it; another instance treats the run as abandoned only once the
+   * heartbeat is older than `staleSeconds`. A deploy starts a new revision while
+   * the old one may still be mid-run, and status alone cannot tell "running
+   * over there" from "died over there".
+   */
+  run: {
+    heartbeatSeconds: positiveNumber(process.env.RUN_HEARTBEAT_SECONDS, 60),
+    staleSeconds: positiveNumber(process.env.RUN_STALE_SECONDS, 300),
+    /**
+     * Transcriptions and drafts at once in this process. Each holds a large
+     * buffer and a long model call; a third waits or is turned away.
+     */
+    maxConcurrent: 2,
+  },
 
   rollCall: {
     /** Give up waiting for introductions to end and start the meeting anyway. */

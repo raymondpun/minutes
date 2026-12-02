@@ -20,10 +20,12 @@ export async function buildDigest(args: {
   recentHeadings: string[];
   fromSeconds: number;
   toSeconds: number;
+  meetingId?: string;
 }): Promise<DigestBlock> {
   const result = await generateJson<RawDigest>({
     model: config.models.digest,
     label: `digest-${Math.round(args.fromSeconds)}s`,
+    meetingId: args.meetingId,
     parts: [{ text: digestPrompt(args) }],
     responseSchema: DIGEST_SCHEMA,
     maxOutputTokens: 4_096,
