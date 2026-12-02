@@ -1,5 +1,8 @@
-import 'dotenv/config';
 import path from 'node:path';
+import { loadEnv } from './env.js';
+
+// Before anything below reads process.env.
+loadEnv();
 
 function required(name: string): string {
   const v = process.env[name];

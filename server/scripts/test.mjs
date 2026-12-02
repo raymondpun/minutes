@@ -25,6 +25,9 @@ const log = path.join(logDir, 'blocked.log');
 const env = { ...process.env };
 // A bucket exported in the shell must never reach a test.
 delete env.GCS_BUCKET;
+// Nor anything in a developer's .env (a real project id, a bucket, limits):
+// the server's .env loader skips both files when this is set.
+env.MINUTES_IGNORE_DOTENV = '1';
 env.NODE_OPTIONS = `${env.NODE_OPTIONS ?? ''} --import=${blocker}`.trim();
 env.NO_NETWORK_LOG = log;
 
