@@ -7,18 +7,17 @@ import path from 'node:path';
 import { fileURLToPath } from 'node:url';
 import { WebSocketServer, type WebSocket } from 'ws';
 
-import { config, liveChunkBytes } from './config.js';
+import { config } from './config.js';
 import * as store from './store.js';
 import * as gcs from './gcs.js';
-import { transcribeChunk } from './pipeline/live.js';
-import { buildDigest } from './pipeline/digest.js';
-import { checkRollCall } from './pipeline/rollcall.js';
 import { buildTranscript } from './pipeline/transcribe.js';
 import { applySpeakerNames, identifySpeakers } from './pipeline/identify.js';
 import { draftMinutes, renderMarkdown } from './pipeline/minutes.js';
 import { renderDocx } from './pipeline/docx.js';
 import { pcmDurationSeconds, pcmToWav, secondsToByteOffset } from './wav.js';
 import { firstCallCeiling, worstCaseToFinish } from './estimate.js';
+import { BadInput, Busy, requireStatus, TooManyRuns, wrap } from './http-errors.js';
+import { createLiveSession } from './live-session.js';
 import { toUsd } from './pricing.js';
 import {
   flushLedger,
@@ -38,7 +37,6 @@ import type {
   SpendBlock,
   ServerEvent,
   SpeakerIdentification,
-  SpendScope,
 } from './types.js';
 
 const app = express();
@@ -65,68 +63,6 @@ if (config.corsOrigins.length) {
     if (req.method === 'OPTIONS') return res.sendStatus(204);
     next();
   });
-}
-
-const wrap =
-  (fn: (req: Request, res: Response) => Promise<unknown>) =>
-  (req: Request, res: Response) => {
-    fn(req, res).catch((err: unknown) => {
-      const message = err instanceof Error ? err.message : String(err);
-      const status =
-        err instanceof WrongStatus || err instanceof Busy || err instanceof TooManyRuns
-          ? 409
-          : err instanceof store.BadMeetingId || err instanceof BadInput
-            ? 400
-            : (err as NodeJS.ErrnoException)?.code === 'ENOENT'
-              ? 404
-              : 500;
-      if (status === 500) console.error(`[api] ${req.method} ${req.path} failed:`, err);
-      if (!res.headersSent) {
-        res.status(status).json({
-          error: status === 404 ? 'Meeting not found' : message,
-        });
-      }
-    });
-  };
-
-/**
- * Reject a lifecycle action that does not make sense for the meeting's current
- * state. Without this, an ordinary retry from a stale tab can push a finished
- * meeting back into the pipeline -- and since the audio is gone by then,
- * transcription throws "No audio was recorded" and a meeting with perfectly
- * good minutes ends up displaying as failed.
- */
-class WrongStatus extends Error {
-  readonly status = 409;
-  constructor(action: string, actual: MeetingMeta['status'], allowed: readonly string[]) {
-    super(
-      `Cannot ${action} a meeting that is "${actual}" — only ${allowed.join(' or ')}.`,
-    );
-  }
-}
-
-class Busy extends Error {
-  readonly status = 409;
-  constructor(
-    message = 'This meeting is already being processed. Wait for that to finish.',
-  ) {
-    super(message);
-  }
-}
-
-class TooManyRuns extends Error {
-  readonly status = 409;
-  constructor() {
-    super(
-      `${config.run.maxConcurrent} meetings are already being processed on this server. ` +
-        'Wait for one of them to finish, then start this one again.',
-    );
-  }
-}
-
-/** A request that asks for something this server will not take. */
-class BadInput extends Error {
-  readonly status = 400;
 }
 
 /**
@@ -158,14 +94,6 @@ function items(value: unknown, name: string, max: number): string[] {
     throw new BadInput(`An entry in ${name} is longer than ${LIMITS.item} characters.`);
   }
   return list;
-}
-
-function requireStatus(
-  meta: MeetingMeta,
-  action: string,
-  allowed: readonly MeetingMeta['status'][],
-): void {
-  if (!allowed.includes(meta.status)) throw new WrongStatus(action, meta.status, allowed);
 }
 
 /* ------------------------------------------------------------------ api --- */
@@ -1427,142 +1355,9 @@ wss.on('connection', (ws: WebSocket, req) => {
     if (ws.readyState === ws.OPEN) ws.send(JSON.stringify(event));
   };
 
-  /**
-   * Tell the client once per kind of limit, not once per refused chunk. True if
-   * the error was a limit. The audio is unaffected either way: it was written
-   * before any of this.
-   */
-  const limitsReported = new Set<SpendScope>();
-  const reportLimit = (err: unknown): boolean => {
-    if (!(err instanceof SpendLimitError)) return false;
-    if (!limitsReported.has(err.scope)) {
-      limitsReported.add(err.scope);
-      console.warn(`[spend] ${meetingId}: ${err.message}`);
-      send({ type: 'spend_limit', scope: err.scope, message: err.message });
-    }
-    return true;
-  };
-
-  let pending: Buffer[] = [];
-  let pendingBytes = 0;
-  let chunkIndex = 0;
-  let tail = '';
-  /** Serialises live transcriptions so chunks come back in order. */
-  let liveQueue: Promise<void> = Promise.resolve();
-
-  // Roll-call state. The phase ends by itself; the button is only a shortcut.
-  let rollCallText: string[] = [];
-  let rollCallChecking = false;
-  let rollCallDone = false;
-
-  /**
-   * Watch the opening of the meeting and move on once the introductions have
-   * clearly finished, so nobody has to press anything mid-roll-call.
-   */
-  const maybeEndRollCall = async (nowSeconds: number) => {
-    if (rollCallDone || rollCallChecking) return;
-    // Hard stop. If the check keeps saying "not yet" -- a rambling chair, a
-    // transcript too poor to read -- the meeting still has to start, and the
-    // identification step works from the whole recording regardless. Checked
-    // on every frame of audio, so it fires on time even when no live text is
-    // coming back (a spending limit, or the live model failing).
-    const overrun = nowSeconds >= config.rollCall.maxSeconds;
-    if (!overrun && rollCallText.length === 0) return;
-
-    // Taken before the first await. Set after it, two frames a second apart
-    // could both pass the check above while the meta read was out, and the roll
-    // call would end twice, the second time moving rollCallEndedAt.
-    rollCallChecking = true;
-    try {
-      const meta = await store.readMeta(meetingId).catch(() => null);
-      // A transient read failure is not evidence the roll call ended, and
-      // neither is a pause. Latching on either would disable auto-detection for
-      // the rest of the meeting and leave rollCallEndedAt unset.
-      if (!meta) return;
-      if (meta.status === 'paused') return;
-      if (meta.status !== 'roll_call') {
-        rollCallDone = true;
-        return;
-      }
-
-      const verdict = overrun
-        ? { finished: true, namesHeard: [], reason: 'time limit reached' }
-        : await checkRollCall(rollCallText.join('\n'), meta.expectedAttendees, meetingId);
-
-      if (!verdict.finished) return;
-
-      rollCallDone = true;
-      const updated = await store.patchMeta(meetingId, {
-        status: 'recording',
-        rollCallEndedAt: nowSeconds,
-      });
-      // Count, not names. Cloud Logging retains for 30 days by default and is
-      // readable by anyone with project viewer -- a wider audience than the
-      // meeting had. This was the only line putting attendees' names there,
-      // which sits badly next to an app that asks the room for consent and
-      // deletes the recording on a schedule.
-      console.log(
-        `[roll-call] ended at ${nowSeconds.toFixed(0)}s (${verdict.reason}); ` +
-          `${verdict.namesHeard.length} name(s) heard`,
-      );
-      send({ type: 'roll_call_ended', at: nowSeconds, namesHeard: verdict.namesHeard });
-      void updated;
-    } catch (err) {
-      // Never let this block the meeting. Worst case the chair taps the button.
-      if (!reportLimit(err)) console.warn('[roll-call] check failed:', err);
-    } finally {
-      rollCallChecking = false;
-    }
-  };
-
-  // Rolling summary state.
-  let digestBuffer: string[] = [];
-  let digestFrom = 0;
-  let digestHeadings: string[] = [];
-  let digestRunning = false;
-
-  /**
-   * Fold everything transcribed since the last block into a summary block.
-   * Runs off the live transcript rather than the audio, so it costs almost
-   * nothing on top of a pass that was happening anyway.
-   */
-  const maybeDigest = async (nowSeconds: number, force = false) => {
-    if (digestRunning || digestBuffer.length === 0) return;
-    const elapsed = nowSeconds - digestFrom;
-    if (!force && elapsed < config.digestIntervalSeconds) return;
-    // A forced flush of a few seconds of speech is not worth a summary block.
-    if (force && elapsed < 45) return;
-
-    digestRunning = true;
-    const text = digestBuffer.join('\n');
-    const from = digestFrom;
-    digestBuffer = [];
-    digestFrom = nowSeconds;
-
-    try {
-      const block = await buildDigest({
-        text,
-        recentHeadings: digestHeadings.slice(-3),
-        fromSeconds: from,
-        toSeconds: nowSeconds,
-        meetingId,
-      });
-      digestHeadings.push(block.heading);
-      await store.appendDigest(meetingId, block);
-      send({ type: 'digest', block });
-    } catch (err) {
-      // The summary is a convenience, but losing the window silently is not:
-      // digestFrom has already advanced, so the gap would be invisible. Put the
-      // text back so the next block covers it.
-      if (!reportLimit(err)) {
-        console.warn('[digest] block failed, folding the window into the next one:', err);
-      }
-      digestBuffer = [...text.split('\n'), ...digestBuffer];
-      digestFrom = Math.min(digestFrom, from);
-    } finally {
-      digestRunning = false;
-    }
-  };
+  // Live text, the roll call and the summaries. Per connection, as before: a
+  // reconnect starts a new live chunk and a new summary window.
+  const live = createLiveSession({ meetingId, send });
 
   /**
    * Frames that arrive before the meeting is confirmed to exist. Held, not
@@ -1616,44 +1411,11 @@ wss.on('connection', (ws: WebSocket, req) => {
       try {
         await store.appendPcm(meetingId, data);
         if (socketClosed) return;
-        pending.push(data);
-        pendingBytes += data.length;
+        live.hold(data);
 
         const seconds = await store.recordedSeconds(meetingId);
-        send({ type: 'chunk_ack', index: chunkIndex, seconds });
-
-        if (!rollCallDone && seconds >= config.rollCall.maxSeconds) {
-          void maybeEndRollCall(seconds);
-        }
-
-        if (pendingBytes < liveChunkBytes(seconds)) return;
-
-        const chunk = Buffer.concat(pending);
-        const endsAt = seconds;
-        const startsAt = Math.max(0, endsAt - pcmDurationSeconds(chunk.length));
-        const index = chunkIndex++;
-        pending = [];
-        pendingBytes = 0;
-
-        liveQueue = liveQueue.then(async () => {
-          try {
-            const text = await transcribeChunk(chunk, tail, meetingId);
-            if (!text) return;
-            tail = text.slice(-240);
-            await store.appendLive(meetingId, { start: startsAt, end: endsAt, text });
-            send({ type: 'live', start: startsAt, end: endsAt, text });
-
-            rollCallText.push(text);
-            void maybeEndRollCall(endsAt);
-
-            digestBuffer.push(text);
-            void maybeDigest(endsAt);
-          } catch (err) {
-            // A failed live chunk is cosmetic -- the audio is already safe on
-            // disk and the real transcript is built from that at the end.
-            if (!reportLimit(err)) console.warn(`[live] chunk ${index} failed:`, err);
-          }
-        });
+        send({ type: 'chunk_ack', index: live.chunkIndex, seconds });
+        live.reached(seconds);
       } catch (err) {
         console.error('[ws] failed to persist audio chunk:', err);
         send({ type: 'error', message: 'Failed to save audio' });
@@ -1664,15 +1426,14 @@ wss.on('connection', (ws: WebSocket, req) => {
   ws.on('close', () => {
     socketClosed = true;
     // Nothing to salvage from the audio: every frame was written to disk the
-    // moment it arrived. `pending` only buffers toward the next live
+    // moment it arrived. The held audio only buffers toward the next live
     // transcription, which is disposable -- the real transcript comes from the
     // file. But flush the trailing summary block so the last stretch of the
     // meeting is not missing from the scrollback.
-    pending = [];
-    pendingBytes = 0;
+    live.discardPending();
     void store
       .recordedSeconds(meetingId)
-      .then((seconds) => maybeDigest(seconds, true))
+      .then((seconds) => live.flushDigest(seconds))
       .catch(() => {});
   });
 });
