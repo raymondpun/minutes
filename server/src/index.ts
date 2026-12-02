@@ -627,12 +627,18 @@ app.get(
 );
 
 /**
- * A few seconds of audio around a timestamp.
+ * The audio of the sentence said at a timestamp.
  *
  * Every quote in the minutes carries the time it was said, so this is what
  * turns the evidence layer from "trust the translation" into "listen to it".
  * Serves a small standalone WAV rather than a range of the full recording, so
  * a phone fetches kilobytes instead of a couple of hundred megabytes.
+ *
+ * A quote carries only its start, so the sentence's end comes from the saved
+ * transcript: the segment that contains `at`, or starts or ends within a
+ * second of it (the web app rounds `at` to whole seconds). That plays the
+ * sentence and a second either side, rather than a fixed window that cut long
+ * sentences short and played the neighbours of short ones.
  */
 app.get(
   '/api/meetings/:id/clip',
@@ -642,11 +648,22 @@ app.get(
     if (!Number.isFinite(at) || at < 0) {
       return res.status(400).json({ error: 'A valid ?at= position in seconds is required' });
     }
-    // Start slightly before the quote: people rarely remember the exact moment,
-    // and the run-up is usually what makes it make sense.
-    const pad = Math.min(30, Math.max(2, Number(req.query.pad) || 6));
-    const from = Math.max(0, at - pad);
-    const to = at + pad;
+    const segment = clipSegment(await store.readTranscript(id), at);
+    let from: number;
+    let to: number;
+    if (segment) {
+      from = Math.max(0, segment.start - CLIP_MARGIN_SECONDS);
+      // Capped: one runaway segment (a model that never split a monologue)
+      // must not turn a quote's clip into a download of the meeting.
+      to = Math.min(segment.end + CLIP_MARGIN_SECONDS, from + CLIP_MAX_SECONDS);
+    } else {
+      // No transcript, or nothing said near `at`: a window around it. Start
+      // slightly before the quote: people rarely remember the exact moment,
+      // and the run-up is usually what makes it make sense.
+      const pad = Math.min(30, Math.max(2, Number(req.query.pad) || 6));
+      from = Math.max(0, at - pad);
+      to = at + pad;
+    }
     const startByte = secondsToByteOffset(from);
     const endByte = secondsToByteOffset(to);
 
@@ -666,6 +683,41 @@ app.get(
     res.send(pcmToWav(pcm));
   }),
 );
+
+/** Played either side of a sentence, so its first and last words are not clipped. */
+const CLIP_MARGIN_SECONDS = 1;
+/** Longest clip of one sentence, from the clip's start. */
+const CLIP_MAX_SECONDS = 30;
+/** How far `at` may fall outside a segment and still mean it. */
+const CLIP_NEAR_SECONDS = 1;
+
+/**
+ * The transcript segment a clip request at `at` refers to, if any.
+ *
+ * Containing beats nearby, and among equals the one starting nearest `at`:
+ * a quote is cited by its segment's start, and where two segments overlap
+ * (people talking over each other) the one starting there is the quote.
+ * The transcript is read from disk as JSON, so every field is checked.
+ */
+function clipSegment(
+  transcript: unknown,
+  at: number,
+): { start: number; end: number } | undefined {
+  if (!Array.isArray(transcript)) return undefined;
+  let best: { start: number; end: number; gap: number; offset: number } | undefined;
+  for (const s of transcript as Array<{ start?: unknown; end?: unknown } | null>) {
+    const start = Number(s?.start);
+    const end = Number(s?.end);
+    if (!Number.isFinite(start) || !Number.isFinite(end) || end < start) continue;
+    const gap = at < start ? start - at : at > end ? at - end : 0;
+    if (gap > CLIP_NEAR_SECONDS) continue;
+    const offset = Math.abs(at - start);
+    if (!best || gap < best.gap || (gap === best.gap && offset < best.offset)) {
+      best = { start, end, gap, offset };
+    }
+  }
+  return best && { start: best.start, end: best.end };
+}
 
 app.delete(
   '/api/meetings/:id/audio',
