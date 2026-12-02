@@ -157,7 +157,8 @@ A few tiny calls — a fraction of a cent — verifying credentials, that every
 distinct configured model (and thinking level) is served at your Vertex location
 with structured output honoured, that the models which hear audio accept it
 inline, and that the bucket is readable and writable. Every failure prints the
-likely fix.
+likely fix. Its calls count towards the daily and monthly
+[spending limits](#spending-limits), and a call a limit refuses is not sent.
 
 The more valuable mode takes a real recording:
 
@@ -200,6 +201,14 @@ cloudflared tunnel --url http://localhost:8080
 Then open the HTTPS URL on the phone and add it to the home screen — iOS
 `Share → Add to Home Screen`, Android `menu → Install app`. Running from the
 home screen keeps Safari's chrome from stealing taps mid-meeting.
+
+**Until the app has a login, the deployed service is kept private** (see
+[Privacy](#privacy)), and a phone's browser gets `403 Forbidden` from it. To
+use the deployed service from a laptop in the meantime,
+`gcloud run services proxy minutes --region europe-west1` serves it at
+`http://localhost:8080` with your own Google credentials; `localhost` counts as
+a secure context, so the microphone works there. Whether the proxy carries the
+audio websocket has not been tested here.
 
 ### Long meetings
 
@@ -253,8 +262,13 @@ Auto-Lock → Never**, and do not switch apps.
 - No voiceprints are computed or stored, so nobody is identifiable across
   meetings.
 
-`./deploy.sh` deploys with `--allow-unauthenticated`. The URL is unguessable but
-public — put IAP in front of it before it holds anything sensitive.
+**The service is kept private until the app has a login.** That is the owner's
+decision. Every meeting started at the URL spends from the same monthly AI budget
+(see [Spending limits](#spending-limits)), so an anonymous visitor could use it up,
+and after that no meeting gets a transcript or minutes until the next month.
+`./deploy.sh` still passes `--allow-unauthenticated`, so after every run of it,
+remove public access again — the command is in
+[Locking it down](DEPLOY.md#locking-it-down).
 
 ## Where everything is stored
 
@@ -271,7 +285,15 @@ data/meetings/<meeting-id>/
   speakers.json      voice → name mapping, with the evidence for each
   minutes.json       the structured minutes
   minutes.md         the rendered document
+  usage.jsonl        one line per AI call: model, token counts, estimated cost.
+                     No prompts, transcript text or names
 ```
+
+The record the spending limits are checked against is **not** in the meeting
+folder. It is one file per UTC month, `usage/YYYY-MM.json` — in the bucket when
+there is one, otherwise under `DATA_DIR/usage`. Deleting a meeting deletes its
+`usage.jsonl` but leaves its cost in that monthly record. See
+[Spending limits](#spending-limits).
 
 Locally that is `./data`. On Cloud Run it is the instance's disk, **which does
 not survive the instance** — and with scale-to-zero the instance is reclaimed
@@ -396,7 +418,9 @@ Until 31 December 2026 the total is about $0.40. Halve it for a one-hour
 meeting. Without the chunk ramp the live pass alone would be about $0.20.
 
 The figures leave out thinking tokens, which are billed as output, and the
-Chinese half of bilingual minutes. Expect the real bill to be somewhat higher.
+Chinese half of bilingual minutes. What those add is not yet measured; the app
+now records the real cost per meeting, so check the **AI cost** line on a
+finished meeting rather than this table.
 
 Prices per 1M tokens on the global endpoint, from
 [Google's pricing page](https://cloud.google.com/model-garden/pricing), checked
@@ -435,6 +459,188 @@ that restored every document for every meeting it would get slower with each
 meeting ever recorded. So boot restores **only the meeting index** (one small
 `meta.json` each, fetched in parallel), and a meeting's transcript and minutes
 are pulled down the first time you actually open it.
+
+## Spending limits
+
+**Why they exist.** In August 2026 about 18 minutes of test meetings cost about
+GBP 5. The cause was most likely failed transcriptions being run again on cold
+starts; that is not confirmed. A two-hour meeting should cost under a dollar
+(see [Cost](#cost)), so a bill like that means work is being repeated. The
+limits stop it going further, and the per-call record shows where the money
+went.
+
+Three limits, in US dollars at Google's list prices:
+
+| Variable | Default | What it covers |
+| --- | --- | --- |
+| `SPEND_LIMIT_MEETING_USD` | `3.90` | One meeting, every stage and every retry. Live text, roll call detection and the rolling summary together may use at most half of it, so live text alone cannot use up the meeting's limit before the transcript and minutes |
+| `SPEND_LIMIT_DAY_USD` | `5.00` | Every AI call in one UTC day |
+| `SPEND_LIMIT_MONTH_USD` | `13.00` | Every AI call in one UTC month |
+
+The defaults are about GBP 3, 4 and 10.
+
+- **Estimates of Gemini only.** Worked out from the token counts Vertex returns
+  and the prices in `server/src/pricing.ts`. Cloud Run, storage, tax, discounts
+  and credits are not included. The real bill is on Google's billing page. A
+  model missing from the price table is charged at $4 in / $20 out per 1M
+  tokens, and any endpoint other than `global` at 10% more.
+- **Set in the environment only.** On the Cloud Run service, or in `.env`
+  locally. No request and no screen can raise them. Empty, or anything that is
+  not a plain number, means the default, with a warning in the log. `0` switches
+  AI off for that scope: no call is sent to Vertex at all.
+- **Checked before every call, against the worst case.** Before each call,
+  retries included, the app reserves the most that call can cost: every byte of
+  prompt, system instruction and schema as one token, 32 tokens per second of
+  audio, and the full output cap at the output price. If what is spent, plus
+  every reservation for calls still in progress, plus this one would go over a
+  limit, the call is refused. The checks run month, day, meeting, then the
+  live-text half. Near a limit this can refuse a call that would in fact have
+  cost much less.
+- **Settled after the call.** A response replaces the reservation with the
+  measured cost, even when the response was no use, because Google bills it. An
+  HTTP error releases the reservation: nothing is charged. No answer at all (a
+  dropped connection, a timeout) charges the full reservation, marked as a guess,
+  because Google may have billed it.
+
+### What happens at a limit
+
+- **Recording carries on.** Audio is written to disk before any of this and
+  never waits on it.
+- **Live text pauses.** The recording screen shows "Live text has paused.
+  Recording continues." and which limit was reached. Summary blocks stop too.
+  The roll call still ends by itself after `ROLL_CALL_MAX_SECONDS`.
+- **Transcription, name matching and drafting stop with a message** that names
+  the limit, the amount spent, the limit itself and the variable that sets it.
+  The meeting shows as failed. A redraft that hits a limit keeps the earlier
+  minutes and shows the message above them.
+- **Try again** carries on from where it stopped, once there is room: the next
+  UTC day for the daily limit, the next UTC month for the monthly one, or after
+  the variable is raised. The button shows the most the rest can cost. When the
+  limits leave nothing, it says so and is disabled.
+
+### Where the record lives
+
+Every reservation and every settled cost goes into one JSON document per UTC
+month: `usage/YYYY-MM.json` in the bucket, or `DATA_DIR/usage/YYYY-MM.json`
+without one. Per-meeting and per-day totals are in the same document.
+
+- **Deleting a meeting does not reset it.** The document is outside `meetings/`,
+  so neither deleting a meeting nor the audio lifecycle rule touches it.
+- **Without a bucket on Cloud Run, the record is on the instance's disk** and is
+  lost at every cold start, so all three limits start again from zero. Use a
+  bucket.
+- **It fails closed.** If the record cannot be read or saved — no permission,
+  the bucket unreachable, the document not in the expected format — no AI call
+  is made, and the stage fails with "The record of AI spending could not be read
+  or saved, so no AI call was made." A damaged document blocks every AI call
+  until someone repairs or removes it by hand.
+- **A crash can leave money counted that was not spent.** The reservation is
+  saved before the call. If the instance dies before the real cost is recorded,
+  the reservation stays in the document and counts as spent for the rest of that
+  month, marked as a guess. Nothing clears it automatically. A normal shutdown
+  writes out pending settlements first.
+- **`npm run check` uses the same record**, under the id `preflight`: the daily
+  and monthly limits apply, the meeting limit does not. With `GCS_BUCKET` in
+  `.env` it shares the deployed service's record; without, it uses `./data/usage`
+  on the machine you run it on.
+
+### Seeing what was spent
+
+- **On a meeting:** "AI cost: about $0.22 (estimated)" on the minutes, the
+  speaker review, the processing screen and the failed screen. Tap it for the
+  cost by stage. If part of it is a reservation charged in full or a guessed
+  price, it says so.
+- **On the home screen:** "This month: $X of $Y · Today: $A of $B (estimated)".
+- **`GET /api/usage`:**
+
+  ```json
+  {
+    "month": "2026-12",
+    "usd": 1.84,
+    "limitUsd": 13,
+    "day": { "date": "2026-12-02", "usd": 0.41, "limitUsd": 5 }
+  }
+  ```
+
+  A 503 means the record could not be read. `GET /api/meetings/<id>` adds the
+  same for one meeting as `usage` (total, limit, calls, cost by stage), and, on a
+  failed meeting, `retry` (where it would continue from, and the most it can
+  cost).
+- **Per call:** `usage.jsonl` in the meeting folder.
+
+The home line and `/api/usage` leave out calls still in progress.
+
+## When processing is interrupted
+
+Transcription, name matching and drafting run on the server after you press
+Stop. If the instance dies partway — a deploy, a crash, Cloud Run reclaiming it
+— the meeting is left at "Transcribing", "Identifying" or "Drafting" with
+nothing running.
+
+**Automatic resume, at most once.** The server restarts such a run when it boots,
+one meeting at a time, and when anyone opens the meeting (the screen's status
+poll counts). It does this at most once for each run a person started. Before
+any model call, it records that the resume happened — with a bucket, in the
+archived `meta.json`, with a write that only one instance can win. If that
+cannot be saved, it does not resume, and looks again next time. A run
+interrupted a second time is not restarted: the meeting shows as failed with
+"Processing was interrupted more than once", and the work saved so far is kept.
+Every run a person starts (Stop, confirming speakers, redraft, re-process, Try
+again) has its one automatic resume.
+
+The transcript is saved, and archived, before name matching starts. A run
+interrupted during name matching or drafting therefore resumes with it rather
+than paying to transcribe again. A run interrupted during transcription
+transcribes again from the start.
+
+**The lease.** While a run is going, the server writes a heartbeat into
+`meta.json` and archives it every `RUN_HEARTBEAT_SECONDS` (default 60). Another
+instance treats the run as abandoned only when the heartbeat is older than
+`RUN_STALE_SECONDS` (default 300). So after a crash a meeting can stay at
+"Transcribing" for about five minutes before it is resumed, and during a deploy
+the new revision leaves alone a run the old one is still doing.
+
+**What can still happen:**
+
+- The one automatic resume pays again for the stage that was interrupted.
+- An instance that is still running but cannot write its heartbeat for
+  `RUN_STALE_SECONDS` (the bucket unreachable, say) can have its run resumed by
+  another instance while it carries on. Both pay.
+- Reservations left by the instance that died count as spent (see above).
+- Each Try again or re-process is a new run with its own automatic resume, so
+  pressing it repeatedly pays each time. The spending limits are what bound that.
+
+**Try again or re-process.** A failed meeting offers both:
+
+| | Try again | Re-process the recording from scratch |
+| --- | --- | --- |
+| Endpoint | `POST /api/meetings/<id>/retry` | `POST /api/meetings/<id>/retranscribe` |
+| Allowed when | the meeting failed | the meeting failed, is complete, or is waiting for speaker names |
+| Starts from | the stage that failed, with the saved transcript and names. No saved transcript: transcription. No saved speaker list: name matching | transcription |
+| Speaker names corrected by a person | kept when it carries on from drafting | replaced |
+| Needs the recording | only if it has to transcribe | always |
+| Cost shown | "at most $X": every remaining call retried to its last attempt, capped at what the limits still allow | none |
+
+**At most two runs at once.** Two transcriptions or drafts can run at once on a
+server process — on the service as a whole, given `--max-instances 1`. A third
+that a person starts is refused with "2 meetings are already being processed on
+this server" and changes nothing. Pressing Stop is never refused: its
+transcription waits for a free slot, as automatic resumes do. Starting a run on
+a meeting that is already being processed — on this instance, or on another one
+whose heartbeat is recent — is refused with "already being processed".
+
+**Size caps on new meetings.** Everything typed on the setup screen goes into
+every prompt the meeting sends, so its size is a cost. Anything too long is
+refused with a message, not shortened:
+
+| Field | Cap |
+| --- | --- |
+| Title, body, location, date, chair, secretary | 200 characters each |
+| Agenda | 50 items |
+| Expected attendees, apologies | 60 names each |
+| Each agenda item or name | 300 characters |
+| A speaker's name or role, when confirming speakers | 200 characters |
+| The whole request that creates a meeting | 64 kB |
 
 ## Models
 
@@ -485,6 +691,10 @@ server/src/
   store.ts            one directory per meeting, no database
   wav.ts              PCM framing
   gemini.ts           Vertex client, retries, JSON coercion
+  spend.ts            reserve before each call, settle after, usage.jsonl
+  ledger.ts           the monthly spending record and the limit checks
+  pricing.ts          list prices per model
+  estimate.ts         the most finishing a failed meeting can cost
   prompts.ts          ← the actual product. Language rules, grounding rules,
                         formal-minutes house style.
   pipeline/
@@ -501,17 +711,18 @@ web/src/
 ```
 
 ```bash
-npm test         # 127 assertions, no credentials needed
+npm test         # no credentials needed
 npm run typecheck
 npm run check    # the only thing that talks to Vertex
 ```
 
-Three suites, none of which touch Vertex:
+Four suites, none of which touch Vertex:
 
 | Suite | What it exercises |
 | --- | --- |
 | `units.mjs` | WAV framing byte by byte, sample-boundary offsets, the chunk ramp, the Markdown renderer, and the Word document — inflated from the zip and asserted against parsed XML, because grepping compressed bytes proves nothing about what Word opens. |
 | `pipeline.mjs` | The model stubbed out, so everything *downstream* of a Gemini call runs: shifting segment timestamps into meeting time, de-duplicating the overlap seam, carrying speaker labels between segments, rejecting a hallucinated speaker, backfilling the minutes header, and raising a review flag for every unnamed voice, unowned action and unclear vote. |
+| `spend.mjs` | Spending limits, settlement, the monthly record (with conflicts and storage failures forced), automatic resume and Try again, with the model call stubbed and any connection off this machine refused. |
 | `smoke.mjs` | A real server, real HTTP, a real websocket carrying real synthetic PCM. Audio lands on disk to the byte, roll call / pause / resume move the state machine correctly, clips extract at the right offsets, traversal is refused. |
 
 **What none of them can tell you** is whether the prompts work — whether Gemini
@@ -536,4 +747,8 @@ and it should be the first thing you run.
 - **The queue is capped at ~5 minutes** of buffered audio when the connection
   drops. Longer than that and the oldest audio is discarded rather than killing
   the tab.
-- **No auth.** See the privacy note above.
+- **No login.** So the service is kept private: see the
+  [privacy note](#privacy). While it is, a phone cannot open it.
+- **Two post-meeting runs at once.** A third is refused until one finishes,
+  except Stop, which waits. See
+  [When processing is interrupted](#when-processing-is-interrupted).

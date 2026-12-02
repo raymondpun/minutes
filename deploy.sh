@@ -62,8 +62,14 @@ gcloud projects add-iam-policy-binding "$PROJECT" \
   --quiet >/dev/null
 
 # These go to --set-env-vars below, which replaces every env var already on the
-# service. MODEL_* is not passed, so any set by hand is removed and the defaults
-# in server/src/config.ts apply; set it again after deploying if you need it.
+# service. MODEL_*, SPEND_LIMIT_* and RUN_* are not passed, so any set by hand
+# are removed and the defaults in server/src/config.ts apply (spending limits
+# $3.90 a meeting, $5.00 a UTC day, $13.00 a UTC month); set them again after
+# deploying if you need other values. A plain `gcloud run deploy`, as the GitHub
+# Actions deploy runs, keeps them instead.
+#
+# Without GCS_BUCKET the spending record is kept on the instance's disk and is
+# lost at every cold start, so the limits start again from zero each time.
 ENV_VARS="GOOGLE_CLOUD_PROJECT=${PROJECT},GOOGLE_CLOUD_LOCATION=${VERTEX_LOCATION}"
 
 if [[ -n "${GCS_BUCKET:-}" ]]; then
@@ -159,6 +165,9 @@ gcloud run deploy "$SERVICE" \
   `# job that runs after you press stop. This keeps the CPU allocated for the` \
   `# life of the instance.` \
   --no-cpu-throttling \
+  `# Makes the URL public. The owner keeps the service private until the app` \
+  `# has a login, because anyone who can open it can use up the monthly AI` \
+  `# budget: remove the allUsers binding after every run (printed below).` \
   --allow-unauthenticated
 
 URL=$(gcloud run services describe "$SERVICE" \
@@ -177,10 +186,20 @@ Vertex is serving from "$VERTEX_LOCATION"; the service and recordings are in
 (untested here, 10% more per token): set VERTEX_LOCATION to one of those, and
 run "npm run check" against it first. See DEPLOY.md 2.3.
 
-This deploy replaced every env var on the service. If you had set MODEL_* by
-hand, set it again now, MODEL_IDENTIFY included.
+This deploy replaced every env var on the service. If you had set MODEL_*,
+SPEND_LIMIT_* or RUN_* by hand, set them again now, MODEL_IDENTIFY included.
+Until then the defaults apply: spending limits of \$3.90 a meeting, \$5.00 a
+UTC day and \$13.00 a UTC month. If GCS_BUCKET was not exported, the spending
+record is on the instance's disk and resets at every cold start.
 
-Note --allow-unauthenticated: this URL is public. It is unguessable, but
-anyone with the link can record a meeting into your project. Put IAP in
-front of it before it holds anything you would not want read aloud.
+This deploy made the URL public (--allow-unauthenticated). The owner keeps the
+service private until the app has a login: anyone who can open it can record
+meetings and use up the monthly AI budget. Make it private again now:
+
+  gcloud run services remove-iam-policy-binding $SERVICE \\
+    --project $PROJECT --region $REGION \\
+    --member=allUsers --role=roles/run.invoker
+
+Then a browser gets 403 Forbidden, which is expected. See "Locking it down" in
+DEPLOY.md.
 EOF
