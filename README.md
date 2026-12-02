@@ -515,8 +515,15 @@ The defaults are about GBP 3, 4 and 10.
   minutes and shows the message above them.
 - **Try again** carries on from where it stopped, once there is room: the next
   UTC day for the daily limit, the next UTC month for the monthly one, or after
-  the variable is raised. The button shows the most the rest can cost. When the
-  limits leave nothing, it says so and is disabled.
+  the variable is raised. The button shows the most the rest can cost, counting the
+  meeting and monthly limits; a run that passes UTC midnight is checked against
+  the new day. When a limit leaves no room for the next call, the button is
+  disabled and names that limit; for the daily one it shows when it resets
+  (00:00 UTC, also in local time).
+- **Redraft the minutes** appears on finished minutes whose redraft failed for
+  any reason except a spending limit. It reuses the saved transcript and speaker
+  names (`POST /api/meetings/<id>/minutes/regenerate`) and shows its at-most
+  cost the same way.
 
 ### Where the record lives
 
@@ -619,7 +626,8 @@ the new revision leaves alone a run the old one is still doing.
 | Starts from | the stage that failed, with the saved transcript and names. No saved transcript: transcription. No saved speaker list: name matching | transcription |
 | Speaker names corrected by a person | kept when it carries on from drafting | replaced |
 | Needs the recording | only if it has to transcribe | always |
-| Cost shown | "at most $X": every remaining call retried to its last attempt, capped at what the limits still allow | none |
+| Cost shown | "at most $X": every remaining call retried to its last attempt, capped at what the meeting and monthly limits still allow | none |
+| After a resume on another instance | carries on from the stage saved in the bucket, never an earlier one | transcription |
 
 **At most two runs at once.** Two transcriptions or drafts can run at once on a
 server process — on the service as a whole, given `--max-instances 1`. A third
@@ -716,7 +724,10 @@ npm run typecheck
 npm run check    # the only thing that talks to Vertex
 ```
 
-Four suites, none of which touch Vertex:
+Four suites, none of which touch Vertex. `npm test` runs them through
+`server/scripts/test.mjs`, which loads `no-network.mjs` into every process,
+including the smoke test's server, and fails the run if anything tries to
+connect off this machine:
 
 | Suite | What it exercises |
 | --- | --- |
