@@ -117,6 +117,11 @@ function withMetaLock<T>(id: string, fn: () => Promise<T>): Promise<T> {
   return next;
 }
 
+/** Replace the record outright, in the same queue as patches. */
+export function replaceMeta(meta: MeetingMeta): Promise<void> {
+  return withMetaLock(meta.id, () => writeMeta(meta));
+}
+
 export function patchMeta(id: string, patch: Partial<MeetingMeta>): Promise<MeetingMeta> {
   return withMetaLock(id, async () => {
     const meta = { ...(await readMeta(id)), ...patch };
@@ -395,6 +400,20 @@ export async function writeSpeakers(
   await writeJsonAtomic(paths.speakers(id), speakers);
 }
 
+/** The speaker list: null if none saved, throws if saved but unreadable. */
+export async function readSavedSpeakers(id: string): Promise<SpeakerIdentification[] | null> {
+  let raw: string;
+  try {
+    raw = await fsp.readFile(paths.speakers(id), 'utf8');
+  } catch (err) {
+    if ((err as NodeJS.ErrnoException).code === 'ENOENT') return null;
+    throw err;
+  }
+  const speakers = JSON.parse(raw) as unknown;
+  if (!Array.isArray(speakers)) throw new Error(`The saved speaker list for ${id} is not a list`);
+  return speakers as SpeakerIdentification[];
+}
+
 export async function readSpeakers(id: string): Promise<SpeakerIdentification[]> {
   try {
     return JSON.parse(await fsp.readFile(paths.speakers(id), 'utf8'));
@@ -439,6 +458,15 @@ export async function deleteAudio(id: string): Promise<void> {
     fsp.rm(paths.pcm(id), { force: true }),
     fsp.rm(paths.wav(id), { force: true }),
   ]);
+}
+
+/** Remove local copies of some of a meeting's documents (by file name). */
+export async function discardDocuments(id: string, names: readonly string[]): Promise<void> {
+  await Promise.all(
+    names
+      .filter((name) => /^[a-z]+(?:\.[a-z]+)+$/.test(name))
+      .map((name) => fsp.rm(path.join(dir(id), name), { force: true })),
+  );
 }
 
 export async function deleteMeeting(id: string): Promise<void> {

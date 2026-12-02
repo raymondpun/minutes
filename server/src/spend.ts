@@ -329,6 +329,12 @@ export async function monthUsage(): Promise<MonthUsage> {
 }
 
 /** The most the limits still let this meeting spend, in nano-dollars. */
+export function remainingByLimit(
+  meetingId: string,
+): Promise<{ meeting: number; month: number; day: number }> {
+  return within(ledger().remainingByLimit(meetingId), 3_000);
+}
+
 export function remainingNano(meetingId: string): Promise<number> {
   return within(ledger().remaining(meetingId), 3_000);
 }

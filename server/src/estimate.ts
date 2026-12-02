@@ -48,6 +48,33 @@ export function worstCaseToFinish(
   saved: { transcript: TranscriptSegment[] | null; speakers: SpeakerIdentification[] },
   at: number,
 ): number {
+  const stages = stageCeilings(from, meta, audioSeconds, saved, at);
+  return stages.reduce((n, s) => n + s.total, 0) * MAX_ATTEMPTS;
+}
+
+/**
+ * One attempt of the first call the run would make: what a limit must still
+ * have room for, or the run stops at once.
+ */
+export function firstCallCeiling(
+  from: FailedStage,
+  meta: MeetingMeta,
+  audioSeconds: number,
+  saved: { transcript: TranscriptSegment[] | null; speakers: SpeakerIdentification[] },
+  at: number,
+): number {
+  return stageCeilings(from, meta, audioSeconds, saved, at)[0]!.firstCall;
+}
+
+/** Per remaining stage: one attempt of all its calls, and one attempt of its first call. */
+function stageCeilings(
+  from: FailedStage,
+  meta: MeetingMeta,
+  audioSeconds: number,
+  saved: { transcript: TranscriptSegment[] | null; speakers: SpeakerIdentification[] },
+  at: number,
+): Array<{ total: number; firstCall: number }> {
+  const stages: Array<{ total: number; firstCall: number }> = [];
   const { models } = config;
   const transcriptKnown = Boolean(saved.transcript?.length) && from !== 'transcribing';
   const transcript = transcriptKnown ? saved.transcript! : [];
@@ -60,7 +87,6 @@ export function worstCaseToFinish(
     ? 0
     : (transcript.length + unknownTranscriptBytes / 20) * NAME_BYTES;
 
-  let nano = 0;
   if (from === 'transcribing') {
     const calls = transcriptionCalls(audioSeconds);
     // Segments overlap, so together they are a little longer than the meeting.
@@ -76,7 +102,7 @@ export function worstCaseToFinish(
       ) +
       schemaBytes(TRANSCRIPT_SCHEMA) +
       KNOWN_SPEAKERS_BYTES;
-    nano += worstCaseNano(
+    const total = worstCaseNano(
       models.transcribe,
       {
         text: prompt * calls,
@@ -85,6 +111,17 @@ export function worstCaseToFinish(
       },
       at,
     );
+    const firstSeconds = calls === 1 ? audioSeconds : config.segmentSeconds;
+    const firstCall = worstCaseNano(
+      models.transcribe,
+      {
+        text: prompt,
+        audio: firstSeconds * AUDIO_TOKENS_PER_SECOND,
+        output: TRANSCRIBE_MAX_OUTPUT_TOKENS,
+      },
+      at,
+    );
+    stages.push({ total, firstCall });
   }
   if (from !== 'drafting') {
     // The whole transcript: the stage sends a sample of it, never more.
@@ -98,11 +135,12 @@ export function worstCaseToFinish(
       ) +
       schemaBytes(SPEAKERS_SCHEMA) +
       unknownTranscriptBytes;
-    nano += worstCaseNano(
+    const total = worstCaseNano(
       models.identify,
       { text: prompt, audio: 0, output: IDENTIFY_MAX_OUTPUT_TOKENS },
       at,
     );
+    stages.push({ total, firstCall: total });
   }
   const minutes =
     bytes(
@@ -115,6 +153,11 @@ export function worstCaseToFinish(
     schemaBytes(MINUTES_SCHEMA) +
     unknownTranscriptBytes +
     unknownNameBytes;
-  nano += worstCaseNano(models.minutes, { text: minutes, audio: 0, output: MINUTES_MAX_OUTPUT_TOKENS }, at);
-  return nano * MAX_ATTEMPTS;
+  const total = worstCaseNano(
+    models.minutes,
+    { text: minutes, audio: 0, output: MINUTES_MAX_OUTPUT_TOKENS },
+    at,
+  );
+  stages.push({ total, firstCall: total });
+  return stages;
 }

@@ -18,14 +18,14 @@ import { applySpeakerNames, identifySpeakers } from './pipeline/identify.js';
 import { draftMinutes, renderMarkdown } from './pipeline/minutes.js';
 import { renderDocx } from './pipeline/docx.js';
 import { pcmDurationSeconds, pcmToWav, secondsToByteOffset } from './wav.js';
-import { worstCaseToFinish } from './estimate.js';
+import { firstCallCeiling, worstCaseToFinish } from './estimate.js';
 import { toUsd } from './pricing.js';
 import {
   flushLedger,
   ledger,
   meetingUsage,
   monthUsage,
-  remainingNano,
+  remainingByLimit,
   SpendLimitError,
 } from './spend.js';
 import type {
@@ -33,7 +33,9 @@ import type {
   FailedStage,
   MeetingMeta,
   MeetingStatus,
+  RedraftOffer,
   RetryOffer,
+  SpendBlock,
   ServerEvent,
   SpeakerIdentification,
   SpendScope,
@@ -263,6 +265,10 @@ app.get(
       usage: await meetingUsage(id),
       retry: await retryOffer(meta).catch((err) => {
         console.warn(`[spend] could not price a retry for ${id}:`, err);
+        return null;
+      }),
+      redraft: await redraftOffer(meta).catch((err) => {
+        console.warn(`[spend] could not price a redraft for ${id}:`, err);
         return null;
       }),
     });
@@ -944,15 +950,16 @@ function archiveMetaOnly(id: string): Promise<void> {
  * Unlike restoreDocs this fails: on a cold instance, "could not fetch the
  * transcript" read as "there is no transcript" pays for a new one.
  */
+const SAVED_WORK_UNAVAILABLE =
+  'The saved work for this meeting could not be loaded from storage, so nothing was run.';
+
 async function restoreStrict(id: string): Promise<void> {
   if (!gcs.enabled()) return;
   try {
     await gcs.restoreMeeting(id, store.meetingDir(id));
   } catch (err) {
     console.error(`[archive] restore failed for ${id}:`, err);
-    throw new Error(
-      'The saved work for this meeting could not be loaded from storage, so nothing was run.',
-    );
+    throw new Error(SAVED_WORK_UNAVAILABLE);
   }
 }
 
@@ -1017,19 +1024,51 @@ async function retryOffer(meta: MeetingMeta): Promise<RetryOffer | null> {
   const plan = await retryPlan(meta);
   if (!plan.possible) return null;
   const seconds = await recordingSeconds(meta);
+  const saved = { transcript: plan.transcript, speakers: plan.speakers };
+  return { from: plan.from, ...(await priceRun(meta, plan.from, seconds, saved)) };
+}
+
+/**
+ * Redrafting finished minutes from the saved transcript and names: offered on a
+ * complete meeting, priced for drafting alone.
+ */
+async function redraftOffer(meta: MeetingMeta): Promise<RedraftOffer | null> {
+  if (meta.status !== 'complete') return null;
+  const transcript = await store.readSavedTranscript(meta.id).catch(() => null);
+  if (!transcript?.length) return null;
+  const speakers = await store.readSpeakers(meta.id);
+  return priceRun(meta, 'drafting', 0, { transcript, speakers });
+}
+
+/**
+ * The ceiling for a run, and whether a limit leaves no room to start it.
+ *
+ * The ceiling is capped by the meeting and month limits only. Today's is not a
+ * cap on a run: one started before 00:00 UTC is checked against the next day's
+ * allowance after it. It decides only whether the first call fits now.
+ */
+async function priceRun(
+  meta: MeetingMeta,
+  from: FailedStage,
+  seconds: number | null,
+  saved: { transcript: Awaited<ReturnType<typeof store.readTranscript>>; speakers: SpeakerIdentification[] },
+): Promise<{ maxUsd: number; blockedBy: SpendBlock | null }> {
+  const at = ledger().now();
   const worst =
-    seconds === null && plan.from === 'transcribing'
+    seconds === null && from === 'transcribing'
       ? Number.POSITIVE_INFINITY
-      : worstCaseToFinish(
-          plan.from,
-          meta,
-          seconds ?? 0,
-          { transcript: plan.transcript, speakers: plan.speakers },
-          ledger().now(),
-        );
-  const left = await remainingNano(meta.id).catch(() => null);
-  const cap = left ?? Math.round(config.spend.meetingUsd * 1e9);
-  return { from: plan.from, maxUsd: toUsd(Math.min(worst, cap)) };
+      : worstCaseToFinish(from, meta, seconds ?? 0, saved, at);
+  // An unknown length is priced as none here: this only decides whether to offer
+  // the run, and the run reserves the real length before its first call.
+  const first = firstCallCeiling(from, meta, seconds ?? 0, saved, at);
+  const left = await remainingByLimit(meta.id).catch(() => null);
+  if (!left) {
+    // Unreadable ledger: the run would be refused at its first call anyway.
+    return { maxUsd: toUsd(Math.min(worst, Math.round(config.spend.meetingUsd * 1e9))), blockedBy: null };
+  }
+  const blockedBy: SpendBlock | null =
+    left.month < first ? 'month' : left.day < first ? 'day' : left.meeting < first ? 'meeting' : null;
+  return { maxUsd: toUsd(Math.min(worst, left.meeting, left.month)), blockedBy };
 }
 
 // Says nothing about what to do next: a failed meeting shows a Try again
@@ -1054,14 +1093,38 @@ async function resumeIfStalled(seen: MeetingMeta): Promise<void> {
     // Read again under the claim and the slot: the copy passed in can predate a
     // run that has finished since.
     const meta = await store.readMeta(id);
-    const stage = STAGE_OF_STATUS[meta.status];
-    if (!stage) return;
+    if (!STAGE_OF_STATUS[meta.status]) return;
 
+    // The stage comes from the decision, not from this copy: with a bucket it is
+    // the archived one, which may be further on.
     const decision = await resumeDecision(meta);
-    if (decision === 'leave') return;
-    if (decision === 'give-up') {
+    if (decision.action === 'leave') return;
+    const { stage } = decision;
+
+    // The archived run's documents, over whatever older copies are here. If
+    // they cannot be fetched, the older copies are removed rather than left to
+    // be used, or archived back over the newer ones; a resume then stops at
+    // this stage, where Try again carries on from the saved work.
+    let fetchFailed: unknown;
+    if (decision.adopted) {
+      const names = STAGE_DOCUMENTS[stage];
+      try {
+        await gcs.replaceFromBucket(id, store.meetingDir(id), names);
+      } catch (err) {
+        fetchFailed = err;
+        console.error(`[pipeline] could not fetch the saved work for ${id}:`, err);
+        await store.discardDocuments(id, names);
+      }
+    }
+
+    if (decision.action === 'give-up') {
       console.warn(`[pipeline] ${id} was interrupted again while ${stage}; not resuming`);
       await recordFailure(id, stage, new Error(INTERRUPTED_TWICE), 'interrupted');
+      return;
+    }
+
+    if (fetchFailed !== undefined) {
+      await recordFailure(id, stage, new Error(SAVED_WORK_UNAVAILABLE));
       return;
     }
 
@@ -1079,32 +1142,53 @@ async function resumeIfStalled(seen: MeetingMeta): Promise<void> {
   }
 }
 
+/** What each stage reads that an earlier stage made. */
+const STAGE_DOCUMENTS: Record<FailedStage, readonly string[]> = {
+  transcribing: ['usage.jsonl'],
+  identifying: ['usage.jsonl', 'transcript.json'],
+  drafting: ['usage.jsonl', 'transcript.json', 'speakers.json', 'minutes.json', 'minutes.md'],
+};
+
+type ResumeDecision =
+  | { action: 'leave' }
+  | {
+      action: 'resume' | 'give-up';
+      stage: FailedStage;
+      /** The archived copy was taken over, so its documents must be too. */
+      adopted: boolean;
+    };
+
 /**
  * Whether to resume, give up, or leave a stalled-looking meeting alone, and if
  * resuming, count it where the next instance will see it before any model call.
  *
  * With a bucket the archived meta.json decides, because this instance's copy of
- * a meeting it did not run is never refreshed:
+ * a meeting it did not run is never refreshed -- it can say "transcribing"
+ * while the run elsewhere got to "drafting" with corrected names:
  *  - moved on (finished or failed elsewhere): take that copy, leave it;
  *  - heartbeat recent, from another process: it is running there, leave it;
- *  - already resumed once for this run (either copy): give up;
- *  - otherwise count the resume with a write guarded by the generation just
- *    read, so two instances cannot both win it, and take a fresh lease.
+ *  - otherwise the archived copy is taken over: its stage, its count, and the
+ *    documents that stage reads, fetched over anything older here;
+ *  - already resumed once for that run: give up;
+ *  - else count the resume with a write built from the archived copy and
+ *    guarded by the generation just read, so two instances cannot both win it
+ *    and nothing older is written back over it.
  * Any failure on the way leaves it for the next look.
  */
-async function resumeDecision(meta: MeetingMeta): Promise<'resume' | 'give-up' | 'leave'> {
+async function resumeDecision(meta: MeetingMeta): Promise<ResumeDecision> {
   const id = meta.id;
   // Written as "not under one" so that a malformed count stops too.
   const usedUp = (n: number | undefined) => !((n ?? 0) < 1);
   try {
     if (!gcs.enabled()) {
-      if (usedUp(meta.autoResumes)) return 'give-up';
+      const stage = STAGE_OF_STATUS[meta.status]!;
+      if (usedUp(meta.autoResumes)) return { action: 'give-up', stage, adopted: false };
       await store.patchMeta(id, {
         autoResumes: (meta.autoResumes ?? 0) + 1,
         heartbeatAt: new Date().toISOString(),
         runOwner: RUN_OWNER,
       });
-      return 'resume';
+      return { action: 'resume', stage, adopted: false };
     }
 
     const name = `meetings/${id}/meta.json`;
@@ -1114,41 +1198,41 @@ async function resumeDecision(meta: MeetingMeta): Promise<'resume' | 'give-up' |
       console.warn(
         `[pipeline] not resuming ${id}: the archived copy is "${theirs.status}"; using that`,
       );
-      await store.patchMeta(id, {
-        progress: undefined,
-        error: undefined,
-        failedStage: undefined,
-        failedReason: undefined,
-        ...theirs,
-        id,
-      });
-      return 'leave';
+      await store.replaceMeta({ ...theirs, id });
+      return { action: 'leave' };
     }
     if (theirs && leaseHeld(theirs)) {
       console.warn(`[pipeline] not resuming ${id}: ${theirs.runOwner} is still running it`);
-      return 'leave';
+      return { action: 'leave' };
     }
-    const used = Math.max(meta.autoResumes ?? 0, theirs?.autoResumes ?? 0);
+
+    // Nothing archived yet: this copy is the only one.
+    const base: MeetingMeta = theirs ? { ...theirs, id } : meta;
+    const stage = STAGE_OF_STATUS[base.status]!;
+    // A count in this copy belongs to the run it came from; the archived run
+    // may be another.
+    const used =
+      theirs && theirs.runId !== meta.runId
+        ? (theirs.autoResumes ?? 0)
+        : Math.max(meta.autoResumes ?? 0, theirs?.autoResumes ?? 0);
+    const adopted = theirs !== null;
+
     if (usedUp(used)) {
-      if (used !== (meta.autoResumes ?? 0)) await store.patchMeta(id, { autoResumes: used });
-      return 'give-up';
+      await store.replaceMeta({ ...base, autoResumes: used });
+      return { action: 'give-up', stage, adopted };
     }
     const next: MeetingMeta = {
-      ...meta,
+      ...base,
       autoResumes: used + 1,
       heartbeatAt: new Date().toISOString(),
       runOwner: RUN_OWNER,
     };
     await gcs.writeVersioned(name, JSON.stringify(next, null, 2), stored?.version ?? null);
-    await store.patchMeta(id, {
-      autoResumes: next.autoResumes,
-      heartbeatAt: next.heartbeatAt,
-      runOwner: RUN_OWNER,
-    });
-    return 'resume';
+    await store.replaceMeta(next);
+    return { action: 'resume', stage, adopted };
   } catch (err) {
     console.error(`[pipeline] not resuming ${id}: the attempt could not be recorded first:`, err);
-    return 'leave';
+    return { action: 'leave' };
   }
 }
 
@@ -1260,16 +1344,31 @@ async function runTranscription(
   }
 }
 
+const UNREADABLE_TRANSCRIPT_FOR_DRAFT =
+  'The saved transcript could not be read, so the minutes were not drafted and nothing was spent. ' +
+  'Re-processing the recording makes a new transcript.';
+const UNREADABLE_SPEAKERS_FOR_DRAFT =
+  'The saved speaker names could not be read, so the minutes were not drafted and nothing was spent.';
+
 async function runDrafting(id: string): Promise<void> {
   try {
     // A redraft on a cold instance has only the meeting index on disk.
     await restoreStrict(id);
     const meta = await store.readMeta(id);
-    const speakers = await store.readSpeakers(id);
-    const raw = await store.readTranscript(id);
-    const named = applySpeakerNames(raw, speakers);
+    // Unreadable is not empty: read leniently, a damaged transcript drafted
+    // minutes from nothing, and damaged names drafted them without names --
+    // both paid for. Neither is retried here; the error says what to do.
+    const raw = await store.readSavedTranscript(id).catch((err) => {
+      console.error(`[pipeline] the saved transcript for ${id} is unreadable:`, err);
+      throw new Error(UNREADABLE_TRANSCRIPT_FOR_DRAFT);
+    });
+    const speakers = await store.readSavedSpeakers(id).catch((err) => {
+      console.error(`[pipeline] the saved speaker names for ${id} are unreadable:`, err);
+      throw new Error(UNREADABLE_SPEAKERS_FOR_DRAFT);
+    });
+    const named = applySpeakerNames(raw ?? [], speakers ?? []);
 
-    const minutes = await draftMinutes(meta, named, speakers);
+    const minutes = await draftMinutes(meta, named, speakers ?? []);
     await store.writeMinutes(id, minutes, renderMarkdown(minutes));
 
     // What happens to the recording is a promise made to the room, so the code
@@ -1370,19 +1469,22 @@ wss.on('connection', (ws: WebSocket, req) => {
     const overrun = nowSeconds >= config.rollCall.maxSeconds;
     if (!overrun && rollCallText.length === 0) return;
 
-    const meta = await store.readMeta(meetingId).catch(() => null);
-    // A transient read failure is not evidence the roll call ended, and neither
-    // is a pause. Latching on either would disable auto-detection for the rest
-    // of the meeting and leave rollCallEndedAt unset.
-    if (!meta) return;
-    if (meta.status === 'paused') return;
-    if (meta.status !== 'roll_call') {
-      rollCallDone = true;
-      return;
-    }
-
+    // Taken before the first await. Set after it, two frames a second apart
+    // could both pass the check above while the meta read was out, and the roll
+    // call would end twice, the second time moving rollCallEndedAt.
     rollCallChecking = true;
     try {
+      const meta = await store.readMeta(meetingId).catch(() => null);
+      // A transient read failure is not evidence the roll call ended, and
+      // neither is a pause. Latching on either would disable auto-detection for
+      // the rest of the meeting and leave rollCallEndedAt unset.
+      if (!meta) return;
+      if (meta.status === 'paused') return;
+      if (meta.status !== 'roll_call') {
+        rollCallDone = true;
+        return;
+      }
+
       const verdict = overrun
         ? { finished: true, namesHeard: [], reason: 'time limit reached' }
         : await checkRollCall(rollCallText.join('\n'), meta.expectedAttendees, meetingId);
@@ -1471,6 +1573,12 @@ wss.on('connection', (ws: WebSocket, req) => {
    * was never a meeting.
    */
   let confirmed = false;
+  /**
+   * Set when the socket closes. Held frames can still be written after that --
+   * the audio is kept -- but nobody is there to read live text, so none is paid
+   * for.
+   */
+  let socketClosed = false;
   let early: Buffer[] = [];
   let earlyBytes = 0;
   /** A minute of reconnect backlog is ~2 MB; the check takes milliseconds. */
@@ -1507,6 +1615,7 @@ wss.on('connection', (ws: WebSocket, req) => {
     void (async () => {
       try {
         await store.appendPcm(meetingId, data);
+        if (socketClosed) return;
         pending.push(data);
         pendingBytes += data.length;
 
@@ -1553,6 +1662,7 @@ wss.on('connection', (ws: WebSocket, req) => {
   }
 
   ws.on('close', () => {
+    socketClosed = true;
     // Nothing to salvage from the audio: every frame was written to disk the
     // moment it arrived. `pending` only buffers toward the next live
     // transcription, which is disposable -- the real transcript comes from the

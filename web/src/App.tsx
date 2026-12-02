@@ -9,7 +9,7 @@ import Recording, { type Phase, type SpendLimitNotice } from './screens/Recordin
 import Speakers from './screens/Speakers';
 import MinutesView from './screens/MinutesView';
 import AiCost from './components/AiCost';
-import { ceilingUsd, retryFromText, usd } from './lib/spend';
+import { retryFromText, runBlocked, runCostText, usd } from './lib/spend';
 import type {
   DigestBlock,
   LiveLine,
@@ -440,6 +440,22 @@ export default function App() {
     }
   };
 
+  /** Redraft from the saved transcript and names; the names a person corrected stay. */
+  const redraft = async () => {
+    if (!meta) return;
+    setBusy(true);
+    setError(null);
+    try {
+      await api.regenerate(meta.id);
+      await loadSnapshot(meta.id);
+    } catch (err) {
+      setError(message(err));
+      await loadSnapshot(meta.id, true);
+    } finally {
+      setBusy(false);
+    }
+  };
+
   const reset = () => {
     setMeta(null);
     setSnapshot(null);
@@ -515,6 +531,7 @@ export default function App() {
           error={error}
           onConfirmSpeakers={confirmSpeakers}
           onRetry={retry}
+          onRedraft={redraft}
           onRetranscribe={retranscribe}
           onNew={reset}
         />
@@ -612,6 +629,7 @@ interface ReviewProps {
   error: string | null;
   onConfirmSpeakers: (speakers: SpeakerIdentification[]) => void;
   onRetry: () => void;
+  onRedraft: () => void;
   onRetranscribe: () => void;
   onNew: () => void;
 }
@@ -643,6 +661,7 @@ function ReviewBody({
   busy,
   onConfirmSpeakers,
   onRetry,
+  onRedraft,
   onRetranscribe,
   onNew,
 }: ReviewProps) {
@@ -678,14 +697,13 @@ function ReviewBody({
             <button
               className="btn-primary"
               onClick={onRetry}
-              // Nothing left to spend: it would only stop again at the first call.
-              disabled={busy || retry.maxUsd <= 0}
+              // No room for the first call: it would only stop again at once.
+              disabled={busy || runBlocked(retry)}
             >
               {busy ? 'Starting…' : 'Try again'}
             </button>
             <p className="retry-note">
-              {retryFromText(retry.from)}{' '}
-              {retryCostText(retry.maxUsd)}
+              {retryFromText(retry.from)} {runCostText(retry)}
             </p>
           </div>
         )}
@@ -734,6 +752,9 @@ function ReviewBody({
         redraftError={meta.error}
         failedStage={meta.failedStage}
         failedReason={meta.failedReason}
+        redraft={snapshot.redraft ?? null}
+        busy={busy}
+        onRedraft={onRedraft}
         onRetranscribe={onRetranscribe}
         onNew={onNew}
       />
@@ -768,14 +789,6 @@ function ReviewBody({
  * The server's figure is a true ceiling, retries included, so it is worded as
  * one. Zero means the limits leave nothing to spend.
  */
-function retryCostText(maxUsd: number): string {
-  if (typeof maxUsd !== 'number' || !Number.isFinite(maxUsd)) return '';
-  if (maxUsd <= 0) {
-    return 'The AI spending limit has been reached, so this would stop again straight away.';
-  }
-  return `AI cost: at most ${ceilingUsd(maxUsd)} (estimated).`;
-}
-
 /** How much a spending-limit notice says: the monthly limit outranks the rest. */
 const SCOPE_RANK: Record<SpendScope, number> = { live: 0, meeting: 1, day: 2, month: 3 };
 

@@ -289,6 +289,38 @@ async function download(
 }
 
 /**
+ * Make this instance's copies of `names` match the bucket exactly: fetched over
+ * whatever is here, and removed where the bucket has none.
+ *
+ * For taking over a run another instance left: documents already on disk are
+ * never fetched again by restoreMeeting, so a copy from before that instance's
+ * work would otherwise be used -- an old transcript, or names from before a
+ * person corrected them. Throws on any failure; the caller then does nothing.
+ */
+export async function replaceFromBucket(
+  meetingId: string,
+  dir: string,
+  names: readonly string[],
+): Promise<void> {
+  if (!config.gcsBucket) return;
+  const bucket = client().bucket(config.gcsBucket);
+  await fsp.mkdir(dir, { recursive: true });
+  for (const name of names) {
+    const dest = path.join(dir, name);
+    const file = bucket.file(`meetings/${meetingId}/${name}`);
+    const [exists] = await file.exists();
+    if (!exists) {
+      await fsp.rm(dest, { force: true });
+      continue;
+    }
+    const [contents] = await file.download();
+    const tmp = `${dest}.${process.pid}.${Math.random().toString(16).slice(2)}.replace`;
+    await fsp.writeFile(tmp, contents);
+    await fsp.rename(tmp, dest);
+  }
+}
+
+/**
  * Restore just the meeting index at boot -- one small meta.json per meeting.
  *
  * Cloud Run scales to zero, so the disk is empty on every cold start and this

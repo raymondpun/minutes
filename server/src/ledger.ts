@@ -481,6 +481,19 @@ export class Ledger {
 
   /** The most the limits still allow this meeting, with everything in progress counted. */
   async remaining(meetingId: string): Promise<number> {
+    const left = await this.remainingByLimit(meetingId);
+    return Math.min(left.meeting, left.month, left.day);
+  }
+
+  /**
+   * What each limit still allows this meeting, separately. A run that starts
+   * before midnight UTC is checked against the next day's limit after it, so a
+   * ceiling for a whole run can use only the meeting and month figures; today's
+   * says whether the first call can go now.
+   */
+  async remainingByLimit(
+    meetingId: string,
+  ): Promise<{ meeting: number; month: number; day: number }> {
     const current = monthOf(this.now());
     const docs = await Promise.all(monthsFor(meetingId, current).map((m) => this.view(m)));
     const limits = this.limitsNano();
@@ -488,10 +501,11 @@ export class Ledger {
     const doc = docs.find((d) => d.month === current)!;
     const month = committed(doc, () => true);
     const day = committedOn(doc, dayOf(this.now()));
-    return Math.max(
-      0,
-      Math.min(limits.meeting - meeting, limits.month - month, limits.day - day),
-    );
+    return {
+      meeting: Math.max(0, limits.meeting - meeting),
+      month: Math.max(0, limits.month - month),
+      day: Math.max(0, limits.day - day),
+    };
   }
 
   /* ------------------------------------------------------------ worker --- */

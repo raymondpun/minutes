@@ -74,8 +74,17 @@ export interface MeetingUsage {
  */
 export interface RetryOffer {
   from: FailedStage;
+  /** Capped by the meeting and month limits; not by today's, which resets mid-run. */
   maxUsd: number;
+  /** The limit that leaves no room to start now, or null. 'day' clears at 00:00 UTC. */
+  blockedBy: SpendBlock | null;
 }
+
+/** Which limit leaves no room to start a run now. */
+export type SpendBlock = 'month' | 'day' | 'meeting';
+
+/** Redrafting finished minutes from the saved transcript and names. */
+export type RedraftOffer = Omit<RetryOffer, 'from'>;
 
 /** GET /api/usage */
 export interface MonthUsage {
@@ -203,6 +212,8 @@ export interface MeetingSnapshot {
   audioAvailable: boolean;
   usage: MeetingUsage;
   retry: RetryOffer | null;
+  /** Offered on complete meetings that have a saved transcript. */
+  redraft?: RedraftOffer | null;
 }
 
 /** Server -> client over the websocket during recording. */

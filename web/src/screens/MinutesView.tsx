@@ -1,11 +1,13 @@
 import { useRef, useState } from 'react';
 import { api } from '../lib/api';
 import AiCost from '../components/AiCost';
+import { runBlocked, runCostText } from '../lib/spend';
 import type {
   Evidence,
   FailedReason,
   FailedStage,
   MeetingUsage,
+  RedraftOffer,
   MinuteItem,
   Minutes,
   Motion,
@@ -23,6 +25,10 @@ interface Props {
   redraftError?: string;
   failedStage?: FailedStage;
   failedReason?: FailedReason;
+  /** Redrafting from the saved transcript and names, priced; null if not possible. */
+  redraft: RedraftOffer | null;
+  busy: boolean;
+  onRedraft: () => void;
   onRetranscribe: () => void;
   onNew: () => void;
 }
@@ -37,6 +43,9 @@ export default function MinutesView({
   redraftError,
   failedStage,
   failedReason,
+  redraft,
+  busy,
+  onRedraft,
   onRetranscribe,
   onNew,
 }: Props) {
@@ -75,8 +84,20 @@ export default function MinutesView({
       {redraftError && (
         <div className="banner error">
           <strong>{keptMinutesHeadline(failedStage, failedReason)}</strong> {redraftError}
-          {audioAvailable && failedStage === 'drafting' && (
-            <> To make new minutes, use “Re-process from the recording” below.</>
+          {/* Not after a spending limit: the limit, not the work, is what stopped it. */}
+          {redraft && failedStage === 'drafting' && failedReason !== 'spend_limit' && (
+            <div className="stack">
+              <button
+                className="btn-primary"
+                onClick={onRedraft}
+                disabled={busy || runBlocked(redraft)}
+              >
+                {busy ? 'Starting…' : 'Redraft the minutes'}
+              </button>
+              <p className="retry-note">
+                Uses the saved transcript and speaker names. {runCostText(redraft)}
+              </p>
+            </div>
           )}
         </div>
       )}

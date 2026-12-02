@@ -103,8 +103,25 @@ export interface MeetingUsage {
 /** Offered on a failed meeting: where a retry continues from, and the most it can cost. */
 export interface RetryOffer {
   from: FailedStage;
+  /**
+   * The most the run can cost, capped by what the meeting and month limits
+   * allow. Not by today's: a run started before midnight UTC carries on into
+   * the next day's allowance.
+   */
   maxUsd: number;
+  /**
+   * The limit that leaves no room for the first call right now, or null. While
+   * it is set the run would stop at once, so it is not offered. 'day' clears at
+   * 00:00 UTC.
+   */
+  blockedBy: SpendBlock | null;
 }
+
+/** Which limit leaves no room to start a run now. Checked month, day, meeting. */
+export type SpendBlock = 'month' | 'day' | 'meeting';
+
+/** Redrafting finished minutes again from the saved transcript and names. */
+export type RedraftOffer = Omit<RetryOffer, 'from'>;
 
 /** GET /api/usage */
 export interface MonthUsage {
