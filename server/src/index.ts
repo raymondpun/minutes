@@ -515,7 +515,7 @@ app.post(
       await store.closePcm(id);
       const plan = await retryPlan(meta);
       if (!plan.possible) {
-        res.status(409).json({ error: NO_RECORDING });
+        res.status(409).json({ error: plan.reason ?? NO_RECORDING });
         return undefined;
       }
       const updated = await store.patchMeta(id, {
@@ -813,6 +813,9 @@ async function underLease<T>(id: string, work: () => Promise<T>): Promise<T> {
 const NO_RECORDING =
   'The recording is no longer available, so this meeting cannot be re-processed.';
 
+const UNREADABLE_TRANSCRIPT =
+  'The saved transcript could not be read, so Try again would have to pay to transcribe the meeting again. Re-process the recording to do that deliberately.';
+
 /**
  * Start a run a person asked for.
  *
@@ -976,21 +979,32 @@ async function recordingSeconds(meta: MeetingMeta): Promise<number | null> {
 async function retryPlan(meta: MeetingMeta): Promise<{
   from: FailedStage;
   possible: boolean;
+  /** Why it is not possible, when it is not. */
+  reason?: string;
   transcript: Awaited<ReturnType<typeof store.readTranscript>>;
   speakers: SpeakerIdentification[];
 }> {
-  const [transcript, speakers] = await Promise.all([
-    store.readTranscript(meta.id),
+  // "Could not read" is not "none saved": taking an unreadable transcript for a
+  // missing one would quietly pay to transcribe the meeting again.
+  const [saved, speakers] = await Promise.all([
+    store.readSavedTranscript(meta.id).then(
+      (segments) => ({ segments: segments ?? [], unreadable: false }),
+      () => ({ segments: [], unreadable: true }),
+    ),
     store.readSpeakers(meta.id),
   ]);
+  const transcript = saved.segments;
   let from: FailedStage =
     meta.failedStage === 'identifying' || meta.failedStage === 'drafting'
       ? meta.failedStage
       : 'transcribing';
+  if (saved.unreadable) {
+    return { from, possible: false, reason: UNREADABLE_TRANSCRIPT, transcript, speakers };
+  }
   if (from === 'drafting' && speakers.length === 0) from = 'identifying';
   if (transcript.length === 0) from = 'transcribing';
   const possible = from !== 'transcribing' || (await hasAudio(meta.id));
-  return { from, possible, transcript, speakers };
+  return { from, possible, reason: possible ? undefined : NO_RECORDING, transcript, speakers };
 }
 
 /**
