@@ -3,12 +3,32 @@ export type MeetingStatus =
   | 'roll_call'
   | 'recording'
   | 'paused'
+  /** File received and checked, waiting for the user to confirm. */
+  | 'uploaded'
+  /** The uploaded file is being converted to the microphone's format. */
+  | 'converting'
+  /** The live steps are running over the converted audio. */
+  | 'replaying'
   | 'transcribing'
   | 'identifying'
   | 'awaiting_speakers'
   | 'drafting'
   | 'complete'
   | 'failed';
+
+export type MeetingSource = 'microphone' | 'upload';
+
+export interface UploadInfo {
+  /** As the browser reported it. Display only. */
+  fileName: string;
+  /** Declared by the first upload request. */
+  totalBytes: number;
+  receivedBytes: number;
+  /** Set by finish, from ffprobe. */
+  durationSeconds?: number;
+  /** How far the live steps have got through the converted audio. */
+  replayedSeconds?: number;
+}
 
 export interface MeetingMeta {
   id: string;
@@ -43,9 +63,14 @@ export interface MeetingMeta {
   failedReason?: FailedReason;
   durationSeconds?: number;
   createdAt: string;
+  /** Absent on meetings from before uploads existed: treat as 'microphone'. */
+  source?: MeetingSource;
+  upload?: UploadInfo;
+  /** Set when live text stopped at a spending limit during a replay. Transcript and minutes still run. */
+  liveLimit?: SpendScope;
 }
 
-export type FailedStage = 'transcribing' | 'identifying' | 'drafting';
+export type FailedStage = 'converting' | 'transcribing' | 'identifying' | 'drafting';
 
 /** Where AI spending is attributed. Roll call and digest count as live. */
 export type SpendStage = 'live' | 'rollcall' | 'digest' | 'transcribe' | 'identify' | 'minutes';
@@ -82,6 +107,13 @@ export interface RetryOffer {
 
 /** Which limit leaves no room to start a run now. */
 export type SpendBlock = 'month' | 'day' | 'meeting';
+
+/** POST /upload/finish and GET /upload/offer: what processing an upload can cost. */
+export interface UploadOffer {
+  meta: MeetingMeta;
+  maxUsd: number;
+  blockedBy: SpendBlock | null;
+}
 
 /** Redrafting finished minutes from the saved transcript and names. */
 export type RedraftOffer = Omit<RetryOffer, 'from'>;
