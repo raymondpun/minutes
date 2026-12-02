@@ -17,6 +17,12 @@ FROM node:22-slim AS runtime
 ENV NODE_ENV=production
 WORKDIR /app
 
+# ffmpeg turns an uploaded recording into the 16 kHz mono audio the microphone
+# sends. Without recommends: those pull in X11 and fonts a server never uses.
+RUN apt-get update \
+  && apt-get install -y --no-install-recommends ffmpeg \
+  && rm -rf /var/lib/apt/lists/*
+
 COPY package.json package-lock.json* ./
 COPY server/package.json ./server/
 COPY web/package.json ./web/
