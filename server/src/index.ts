@@ -15,18 +15,11 @@ import { applySpeakerNames, identifySpeakers } from './pipeline/identify.js';
 import { draftMinutes, renderMarkdown } from './pipeline/minutes.js';
 import { renderDocx } from './pipeline/docx.js';
 import { pcmDurationSeconds, pcmToWav, secondsToByteOffset } from './wav.js';
-import { firstCallCeiling, worstCaseToFinish } from './estimate.js';
-import { BadInput, Busy, requireStatus, TooManyRuns, wrap } from './http-errors.js';
+import { priceRun } from './estimate.js';
+import { BadInput, Busy, HttpError, requireStatus, TooManyRuns, wrap } from './http-errors.js';
 import { createLiveSession } from './live-session.js';
-import { toUsd } from './pricing.js';
-import {
-  flushLedger,
-  ledger,
-  meetingUsage,
-  monthUsage,
-  remainingByLimit,
-  SpendLimitError,
-} from './spend.js';
+import { flushLedger, meetingUsage, monthUsage, SpendLimitError } from './spend.js';
+import { registerUploadRoutes, UPLOAD_GONE } from './upload.js';
 import type {
   FailedReason,
   FailedStage,
@@ -34,7 +27,6 @@ import type {
   MeetingStatus,
   RedraftOffer,
   RetryOffer,
-  SpendBlock,
   ServerEvent,
   SpeakerIdentification,
 } from './types.js';
@@ -141,7 +133,13 @@ app.post(
   '/api/meetings',
   wrap(async (req, res) => {
     const b = req.body ?? {};
+    // An upload starts in setup like any meeting; its file comes next.
+    const source = b.source ?? 'microphone';
+    if (source !== 'microphone' && source !== 'upload') {
+      throw new BadInput("source must be 'microphone' or 'upload'.");
+    }
     const meta = await store.createMeeting({
+      source,
       title: field(b.title, 'The title') || 'Meeting',
       body: field(b.body, 'The body') ?? '',
       location: field(b.location, 'The location') ?? '',
@@ -213,7 +211,13 @@ app.get(
 app.post(
   '/api/meetings/:id/start',
   wrap(async (req, res) => {
-    requireStatus(await store.readMeta(req.params.id!), 'start', ['setup']);
+    const current = await store.readMeta(req.params.id!);
+    // Its audio is the uploaded file. Recording into it as well would splice
+    // the room onto the end of someone else's recording.
+    if (current.source === 'upload') {
+      throw new HttpError(409, 'This meeting uses a recording, so it cannot record from the microphone.');
+    }
+    requireStatus(current, 'start', ['setup']);
     store.reopenRecording(req.params.id!);
     const meta = await store.patchMeta(req.params.id!, {
       status: 'roll_call',
@@ -456,6 +460,7 @@ app.post(
         ...userRun(),
         status: plan.from,
         progress: {
+          converting: 'Converting the recording again',
           transcribing: 'Transcribing the recording again',
           identifying: 'Identifying who said what',
           drafting: 'Drafting minutes',
@@ -463,9 +468,13 @@ app.post(
       });
       await archive(id);
       res.json(updated);
+      // A conversion tried again goes straight on to transcription: reading it
+      // through the live steps again would pay for live text twice.
       return plan.from === 'drafting'
         ? () => runDrafting(id)
-        : () => runTranscription(id, { reuseTranscript: plan.from === 'identifying' });
+        : plan.from === 'converting'
+          ? () => uploads.run(id, { replay: false })
+          : () => runTranscription(id, { reuseTranscript: plan.from === 'identifying' });
     });
   }),
 );
@@ -614,6 +623,18 @@ app.delete(
     res.json({ ok: true });
   }),
 );
+
+/**
+ * Using a recording instead of the microphone: the file in pieces, checked,
+ * priced, confirmed, then converted and run through the same steps.
+ */
+const uploads = registerUploadRoutes(app, {
+  startRun,
+  userRun,
+  archive,
+  runTranscription: (id) => runTranscription(id),
+  recordFailure: (id, stage, err) => recordFailure(id, stage, err),
+});
 
 /* ------------------------------------------------------------ pipeline --- */
 
@@ -796,6 +817,10 @@ async function startRun(
 }
 
 const STAGE_OF_STATUS: Partial<Record<MeetingStatus, FailedStage>> = {
+  converting: 'converting',
+  // A replay cut off is not started again: it would pay for live text twice,
+  // and the transcript does not need it.
+  replaying: 'transcribing',
   transcribing: 'transcribing',
   identifying: 'identifying',
   drafting: 'drafting',
@@ -919,6 +944,17 @@ async function retryPlan(meta: MeetingMeta): Promise<{
   transcript: Awaited<ReturnType<typeof store.readTranscript>>;
   speakers: SpeakerIdentification[];
 }> {
+  // A file that never became audio: converting again needs the file.
+  if (meta.failedStage === 'converting') {
+    const possible = await uploads.sourceExists(meta.id);
+    return {
+      from: 'converting',
+      possible,
+      reason: possible ? undefined : UPLOAD_GONE,
+      transcript: [],
+      speakers: [],
+    };
+  }
   // "Could not read" is not "none saved": taking an unreadable transcript for a
   // missing one would quietly pay to transcribe the meeting again.
   const [saved, speakers] = await Promise.all([
@@ -951,7 +987,9 @@ async function retryOffer(meta: MeetingMeta): Promise<RetryOffer | null> {
   if (meta.status !== 'failed') return null;
   const plan = await retryPlan(meta);
   if (!plan.possible) return null;
-  const seconds = await recordingSeconds(meta);
+  // Not converted yet, so the length is ffprobe's.
+  const seconds =
+    plan.from === 'converting' ? (meta.upload?.durationSeconds ?? null) : await recordingSeconds(meta);
   const saved = { transcript: plan.transcript, speakers: plan.speakers };
   return { from: plan.from, ...(await priceRun(meta, plan.from, seconds, saved)) };
 }
@@ -966,37 +1004,6 @@ async function redraftOffer(meta: MeetingMeta): Promise<RedraftOffer | null> {
   if (!transcript?.length) return null;
   const speakers = await store.readSpeakers(meta.id);
   return priceRun(meta, 'drafting', 0, { transcript, speakers });
-}
-
-/**
- * The ceiling for a run, and whether a limit leaves no room to start it.
- *
- * The ceiling is capped by the meeting and month limits only. Today's is not a
- * cap on a run: one started before 00:00 UTC is checked against the next day's
- * allowance after it. It decides only whether the first call fits now.
- */
-async function priceRun(
-  meta: MeetingMeta,
-  from: FailedStage,
-  seconds: number | null,
-  saved: { transcript: Awaited<ReturnType<typeof store.readTranscript>>; speakers: SpeakerIdentification[] },
-): Promise<{ maxUsd: number; blockedBy: SpendBlock | null }> {
-  const at = ledger().now();
-  const worst =
-    seconds === null && from === 'transcribing'
-      ? Number.POSITIVE_INFINITY
-      : worstCaseToFinish(from, meta, seconds ?? 0, saved, at);
-  // An unknown length is priced as none here: this only decides whether to offer
-  // the run, and the run reserves the real length before its first call.
-  const first = firstCallCeiling(from, meta, seconds ?? 0, saved, at);
-  const left = await remainingByLimit(meta.id).catch(() => null);
-  if (!left) {
-    // Unreadable ledger: the run would be refused at its first call anyway.
-    return { maxUsd: toUsd(Math.min(worst, Math.round(config.spend.meetingUsd * 1e9))), blockedBy: null };
-  }
-  const blockedBy: SpendBlock | null =
-    left.month < first ? 'month' : left.day < first ? 'day' : left.meeting < first ? 'meeting' : null;
-  return { maxUsd: toUsd(Math.min(worst, left.meeting, left.month)), blockedBy };
 }
 
 // Says nothing about what to do next: a failed meeting shows a Try again
@@ -1060,7 +1067,9 @@ async function resumeIfStalled(seen: MeetingMeta): Promise<void> {
     await underLease(id, () =>
       stage === 'drafting'
         ? runDrafting(id)
-        : runTranscription(id, { reuseTranscript: stage === 'identifying' }),
+        : stage === 'converting'
+          ? uploads.run(id, { replay: false })
+          : runTranscription(id, { reuseTranscript: stage === 'identifying' }),
     );
   } catch (err) {
     console.error(`[pipeline] could not resume ${id}:`, err);
@@ -1072,6 +1081,7 @@ async function resumeIfStalled(seen: MeetingMeta): Promise<void> {
 
 /** What each stage reads that an earlier stage made. */
 const STAGE_DOCUMENTS: Record<FailedStage, readonly string[]> = {
+  converting: ['usage.jsonl'],
   transcribing: ['usage.jsonl'],
   identifying: ['usage.jsonl', 'transcript.json'],
   drafting: ['usage.jsonl', 'transcript.json', 'speakers.json', 'minutes.json', 'minutes.md'],

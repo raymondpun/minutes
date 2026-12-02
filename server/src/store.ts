@@ -53,6 +53,11 @@ const paths = {
   minutesJson: (id: string) => path.join(dir(id), 'minutes.json'),
   minutesMd: (id: string) => path.join(dir(id), 'minutes.md'),
   usage: (id: string) => path.join(dir(id), 'usage.jsonl'),
+  /**
+   * An uploaded recording as it arrived, until it is converted. Always this
+   * name: the one the browser reported is for display only.
+   */
+  upload: (id: string) => path.join(dir(id), 'upload.src'),
 };
 
 export async function createMeeting(
@@ -290,6 +295,43 @@ export async function readPcmRange(
   }
 }
 
+/* --------------------------------------------------------------- upload --- */
+
+export const uploadPath = paths.upload;
+
+export async function uploadSize(id: string): Promise<number> {
+  try {
+    return (await fsp.stat(paths.upload(id))).size;
+  } catch {
+    return 0;
+  }
+}
+
+/**
+ * Write one piece of an upload at its offset, and cut the file there.
+ *
+ * At the offset rather than appended: a piece whose write landed but whose
+ * receivedBytes did not (a restart between the two) is simply sent and written
+ * again, over the same bytes, and nothing beyond it survives.
+ */
+export async function writeUploadPiece(id: string, offset: number, data: Buffer): Promise<void> {
+  const handle = await fsp.open(paths.upload(id), offset === 0 ? 'w' : 'r+');
+  try {
+    let done = 0;
+    while (done < data.length) {
+      const { bytesWritten } = await handle.write(data, done, data.length - done, offset + done);
+      done += bytesWritten;
+    }
+    await handle.truncate(offset + data.length);
+  } finally {
+    await handle.close();
+  }
+}
+
+export async function deleteUpload(id: string): Promise<void> {
+  await fsp.rm(paths.upload(id), { force: true });
+}
+
 export const pcmPath = paths.pcm;
 export const wavPath = paths.wav;
 export const meetingDir = dir;
@@ -457,6 +499,8 @@ export async function deleteAudio(id: string): Promise<void> {
   await Promise.allSettled([
     fsp.rm(paths.pcm(id), { force: true }),
     fsp.rm(paths.wav(id), { force: true }),
+    // An uploaded file not yet converted is the same recording.
+    fsp.rm(paths.upload(id), { force: true }),
   ]);
 }
 
@@ -471,5 +515,8 @@ export async function discardDocuments(id: string, names: readonly string[]): Pr
 
 export async function deleteMeeting(id: string): Promise<void> {
   await closePcm(id);
+  // By name first, so the recording goes even if the folder cannot (a file
+  // still held open elsewhere on some filesystems).
+  await fsp.rm(paths.upload(id), { force: true });
   await fsp.rm(dir(id), { recursive: true, force: true });
 }

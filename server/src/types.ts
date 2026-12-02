@@ -3,12 +3,33 @@ export type MeetingStatus =
   | 'roll_call'
   | 'recording'
   | 'paused'
+  /** An uploaded file was received and checked; waiting for the user to confirm. */
+  | 'uploaded'
+  /** ffmpeg is turning the uploaded file into the microphone's format. */
+  | 'converting'
+  /** The live steps are running over the converted audio. */
+  | 'replaying'
   | 'transcribing'
   | 'identifying'
   | 'awaiting_speakers'
   | 'drafting'
   | 'complete'
   | 'failed';
+
+/** Where the audio came from: the phone's microphone, or a file someone uploaded. */
+export type MeetingSource = 'microphone' | 'upload';
+
+export interface UploadInfo {
+  /** As the browser reported it. Display only: never used to build a path. Max 200 chars, control chars removed. */
+  fileName: string;
+  /** Declared by the first upload request. */
+  totalBytes: number;
+  receivedBytes: number;
+  /** Set by finish, from ffprobe. */
+  durationSeconds?: number;
+  /** How far the live steps have got through the converted audio. */
+  replayedSeconds?: number;
+}
 
 export interface MeetingMeta {
   id: string;
@@ -74,9 +95,18 @@ export interface MeetingMeta {
   failedReason?: FailedReason;
   durationSeconds?: number;
   createdAt: string;
+  /** Absent on meetings from before uploads existed: treat as 'microphone'. */
+  source?: MeetingSource;
+  upload?: UploadInfo;
+  /**
+   * Set when live text stopped at a spending limit during a replay. Not a
+   * failure: the transcript and minutes still run.
+   */
+  liveLimit?: SpendScope;
 }
 
-export type FailedStage = 'transcribing' | 'identifying' | 'drafting';
+/** 'converting' is an uploaded file that could not be turned into audio. */
+export type FailedStage = 'converting' | 'transcribing' | 'identifying' | 'drafting';
 
 /** Where AI spending is attributed. Roll call and digest count as live. */
 export type SpendStage = 'live' | 'rollcall' | 'digest' | 'transcribe' | 'identify' | 'minutes';

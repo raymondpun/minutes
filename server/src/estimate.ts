@@ -1,21 +1,26 @@
-import { config } from './config.js';
+import { bytesPerSecond, config, liveChunkBytes } from './config.js';
 import { MAX_ATTEMPTS } from './gemini.js';
 import { applySpeakerNames, IDENTIFY_MAX_OUTPUT_TOKENS } from './pipeline/identify.js';
 import { MINUTES_MAX_OUTPUT_TOKENS } from './pipeline/minutes.js';
 import { TRANSCRIBE_MAX_OUTPUT_TOKENS, transcriptionCalls } from './pipeline/transcribe.js';
 import {
+  DIGEST_SCHEMA,
   diarizedTranscriptPrompt,
+  digestPrompt,
   identifySpeakersPrompt,
+  liveTranscriptPrompt,
   MINUTES_SCHEMA,
   minutesPrompt,
   SPEAKERS_SCHEMA,
   TRANSCRIPT_SCHEMA,
 } from './prompts.js';
-import { AUDIO_TOKENS_PER_SECOND, worstCaseNano } from './spend.js';
+import { toUsd } from './pricing.js';
+import { AUDIO_TOKENS_PER_SECOND, ledger, remainingByLimit, worstCaseNano } from './spend.js';
 import type {
   FailedStage,
   MeetingMeta,
   SpeakerIdentification,
+  SpendBlock,
   TranscriptSegment,
 } from './types.js';
 
@@ -68,12 +73,14 @@ export function firstCallCeiling(
 
 /** Per remaining stage: one attempt of all its calls, and one attempt of its first call. */
 function stageCeilings(
-  from: FailedStage,
+  stage: FailedStage,
   meta: MeetingMeta,
   audioSeconds: number,
   saved: { transcript: TranscriptSegment[] | null; speakers: SpeakerIdentification[] },
   at: number,
 ): Array<{ total: number; firstCall: number }> {
+  // Converting costs nothing, and a run that converts goes on to transcribe.
+  const from: Exclude<FailedStage, 'converting'> = stage === 'converting' ? 'transcribing' : stage;
   const stages: Array<{ total: number; firstCall: number }> = [];
   const { models } = config;
   const transcriptKnown = Boolean(saved.transcript?.length) && from !== 'transcribing';
@@ -160,4 +167,106 @@ function stageCeilings(
   );
   stages.push({ total, firstCall: total });
   return stages;
+}
+
+/** The live prompt is sent with up to 240 characters of the last chunk's text. */
+const LIVE_TAIL = '字'.repeat(240);
+
+/** Room for the three earlier headings a summary is sent with. */
+const DIGEST_HEADINGS_BYTES = 3 * 200;
+
+/**
+ * The most the live steps can cost over a whole recording, in nano-dollars,
+ * and one attempt of the first call: live text in the chunk sizes a live
+ * meeting uses, with the last part of a chunk sent too, and a summary block for
+ * every summary window plus a final one. No roll call -- a replay has none.
+ *
+ * Capped at live text's share of the meeting limit, which refuses any live
+ * call beyond it whatever this says.
+ */
+export function liveReplayCeiling(
+  audioSeconds: number,
+  at: number,
+): { total: number; firstCall: number } {
+  const { models } = config;
+  const liveText = bytes(liveTranscriptPrompt(LIVE_TAIL));
+  const liveCall = (seconds: number) =>
+    worstCaseNano(
+      models.live,
+      { text: liveText, audio: Math.ceil(seconds * AUDIO_TOKENS_PER_SECOND), output: 4_096 },
+      at,
+    );
+
+  // The chunk boundaries the replay will make, a second of audio at a time.
+  let total = 0;
+  let firstCall = 0;
+  let held = 0;
+  const whole = Math.ceil(audioSeconds);
+  for (let second = 1; second <= whole; second++) {
+    held += bytesPerSecond;
+    if (held < liveChunkBytes(second) && second < whole) continue;
+    const cost = liveCall(held / bytesPerSecond);
+    if (firstCall === 0) firstCall = cost;
+    total += cost;
+    held = 0;
+  }
+
+  // The live text of a window is not known yet; at the rate a transcript is
+  // estimated at, as plain text.
+  const window = config.digestIntervalSeconds;
+  const blocks = Math.floor(audioSeconds / window) + 1;
+  const digest = worstCaseNano(
+    models.digest,
+    {
+      text:
+        bytes(digestPrompt({ text: '', recentHeadings: [], fromSeconds: 0, toSeconds: window })) +
+        DIGEST_HEADINGS_BYTES +
+        schemaBytes(DIGEST_SCHEMA) +
+        window * TRANSCRIPT_BYTES_PER_SECOND,
+      audio: 0,
+      output: 4_096,
+    },
+    at,
+  );
+  total += blocks * digest;
+
+  const liveShare = Math.floor(Math.round(config.spend.meetingUsd * 1e9) / 2);
+  return { total: Math.min(total * MAX_ATTEMPTS, liveShare), firstCall };
+}
+
+/**
+ * The ceiling for a run, and whether a limit leaves no room to start it.
+ *
+ * The ceiling is capped by the meeting and month limits only. Today's is not a
+ * cap on a run: one started before 00:00 UTC is checked against the next day's
+ * allowance after it. It decides only whether the first call fits now.
+ *
+ * `before` is work the run does ahead of `from`, already priced -- the live
+ * steps of an uploaded recording. Whether the run can start is decided by the
+ * larger of the two first calls, in practice the transcript's: a run that
+ * cannot afford live text skips it and still makes its transcript.
+ */
+export async function priceRun(
+  meta: MeetingMeta,
+  from: FailedStage,
+  seconds: number | null,
+  saved: { transcript: TranscriptSegment[] | null; speakers: SpeakerIdentification[] },
+  before: { total: number; firstCall: number } = { total: 0, firstCall: 0 },
+): Promise<{ maxUsd: number; blockedBy: SpendBlock | null }> {
+  const at = ledger().now();
+  const worst =
+    seconds === null && (from === 'transcribing' || from === 'converting')
+      ? Number.POSITIVE_INFINITY
+      : worstCaseToFinish(from, meta, seconds ?? 0, saved, at) + before.total;
+  // An unknown length is priced as none here: this only decides whether to offer
+  // the run, and the run reserves the real length before its first call.
+  const first = Math.max(firstCallCeiling(from, meta, seconds ?? 0, saved, at), before.firstCall);
+  const left = await remainingByLimit(meta.id).catch(() => null);
+  if (!left) {
+    // Unreadable ledger: the run would be refused at its first call anyway.
+    return { maxUsd: toUsd(Math.min(worst, Math.round(config.spend.meetingUsd * 1e9))), blockedBy: null };
+  }
+  const blockedBy: SpendBlock | null =
+    left.month < first ? 'month' : left.day < first ? 'day' : left.meeting < first ? 'meeting' : null;
+  return { maxUsd: toUsd(Math.min(worst, left.meeting, left.month)), blockedBy };
 }

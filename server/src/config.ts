@@ -214,6 +214,22 @@ export const config = {
     /** Give up waiting for introductions to end and start the meeting anyway. */
     maxSeconds: Number(process.env.ROLL_CALL_MAX_SECONDS ?? 240),
   },
+
+  /**
+   * Using a recording instead of the microphone. The file is sent in pieces
+   * small enough to retry on a phone connection, kept on this instance's disk
+   * until ffmpeg has turned it into the microphone's format, then deleted.
+   */
+  upload: {
+    /** Largest file accepted. 500 MB is a three hour video call at a high bitrate. */
+    maxBytes: Math.floor(positiveNumber(process.env.UPLOAD_MAX_BYTES, 500_000_000)),
+    /** Longest recording accepted, which also bounds what it can cost. */
+    maxSeconds: positiveNumber(process.env.UPLOAD_MAX_SECONDS, 10_800),
+    /** One upload request. Fixed: the web app sends pieces of exactly this size. */
+    chunkBytes: 8 * 1024 * 1024,
+    ffmpegPath: process.env.FFMPEG_PATH || 'ffmpeg',
+    ffprobePath: process.env.FFPROBE_PATH || 'ffprobe',
+  },
 } as const;
 
 export type Config = typeof config;

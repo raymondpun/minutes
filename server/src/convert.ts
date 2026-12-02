@@ -1,0 +1,288 @@
+import { spawn } from 'node:child_process';
+import crypto from 'node:crypto';
+import fs from 'node:fs';
+import fsp from 'node:fs/promises';
+import path from 'node:path';
+import { Transform } from 'node:stream';
+import { pipeline } from 'node:stream/promises';
+import { AUDIO, bytesPerSecond, config } from './config.js';
+
+/**
+ * ffprobe and ffmpeg, for recordings people upload.
+ *
+ * An uploaded file is the one input here that is entirely someone else's
+ * bytes, handed to a large C program that understands hundreds of formats --
+ * including several that exist to point at other files or URLs (playlists,
+ * concat lists). So the programs are run without a shell, with an argument
+ * list built here; may read only local files; may use only the demuxers of the
+ * ordinary audio and video containers below, named explicitly rather than
+ * guessed again; never read stdin; and are killed if they run too long or
+ * write too much. The uploaded file's name never reaches them: the file is
+ * always upload.src in the meeting's folder.
+ */
+
+export const FFMPEG_MISSING =
+  'ffmpeg is not installed on the server, so recordings cannot be converted.';
+
+/** ffprobe or ffmpeg is not on this server. */
+export class FfmpegMissing extends Error {
+  constructor() {
+    super(FFMPEG_MISSING);
+  }
+}
+
+/** A file that is not a recording this app takes. The message is for the person who sent it. */
+export class UnsupportedRecording extends Error {}
+
+/**
+ * The containers accepted, as ffprobe names them, and the demuxer ffmpeg is
+ * then told to use. Anything else is refused, playlists and concat lists among
+ * them.
+ */
+const ACCEPTED: Record<string, string> = {
+  'mov,mp4,m4a,3gp,3g2,mj2': 'mov',
+  mp3: 'mp3',
+  wav: 'wav',
+  ogg: 'ogg',
+  'matroska,webm': 'matroska',
+  flac: 'flac',
+  aac: 'aac',
+};
+
+/**
+ * Handed to both programs as -format_whitelist, so a file that probes as
+ * anything else (an HLS playlist that would open the files it lists, say) is
+ * refused before its demuxer runs, not after.
+ */
+const DEMUXERS = [...new Set(Object.values(ACCEPTED))].join(',');
+
+const NOT_ACCEPTED =
+  'This file is not a recording the app can use. Use an audio or video file: ' +
+  'm4a, mp4, mp3, wav, aac, ogg, webm or flac.';
+
+/** ffprobe reads only the start of the file and its index. */
+const PROBE_TIMEOUT_MS = 30_000;
+
+/** ffprobe's JSON for one file is a few kilobytes; anything near this is not. */
+const PROBE_OUTPUT_LIMIT = 1024 * 1024;
+
+/** Kept for the server log only: it names paths, so it never reaches a client. */
+const STDERR_KEPT = 4_096;
+
+/** Names a file in this folder, never a protocol or another file. */
+const fileUrl = (file: string) => `file:${path.resolve(file)}`;
+
+interface Finished {
+  code: number | null;
+  signal: NodeJS.Signals | null;
+  stderr: string;
+}
+
+/**
+ * Run a program with an argument list, stdin closed, killed after `timeoutMs`.
+ * stdout goes to `stdout`, which may fail the run by throwing.
+ */
+function run(
+  bin: string,
+  args: string[],
+  timeoutMs: number,
+  stdout: (child: ReturnType<typeof spawn>) => Promise<void>,
+): Promise<Finished & { timedOut: boolean }> {
+  return new Promise((resolve, reject) => {
+    let child: ReturnType<typeof spawn>;
+    try {
+      child = spawn(bin, args, { stdio: ['ignore', 'pipe', 'pipe'], shell: false });
+    } catch (err) {
+      reject((err as NodeJS.ErrnoException).code === 'ENOENT' ? new FfmpegMissing() : err);
+      return;
+    }
+    let stderr = '';
+    let timedOut = false;
+    let failed: unknown;
+    child.stderr!.on('data', (d: Buffer) => {
+      stderr = (stderr + d.toString('utf8')).slice(-STDERR_KEPT);
+    });
+    const timer = setTimeout(() => {
+      timedOut = true;
+      child.kill('SIGKILL');
+    }, timeoutMs);
+    const output = stdout(child).catch((err) => {
+      failed = err;
+      child.kill('SIGKILL');
+    });
+    child.on('error', (err: NodeJS.ErrnoException) => {
+      clearTimeout(timer);
+      // After the output has settled, so a caller removing a half-written file
+      // does not race the stream still creating it.
+      void output.then(() => reject(err.code === 'ENOENT' ? new FfmpegMissing() : err));
+    });
+    child.on('close', (code, signal) => {
+      clearTimeout(timer);
+      void output.then(() => {
+        if (failed !== undefined) reject(failed);
+        else resolve({ code, signal, stderr, timedOut });
+      });
+    });
+  });
+}
+
+export interface Probe {
+  /** The demuxer to name with -f. */
+  demuxer: string;
+  durationSeconds: number;
+}
+
+/**
+ * Check an uploaded file before anything is spent on it: an accepted container,
+ * at least one audio stream, and a length from a second to UPLOAD_MAX_SECONDS.
+ * Throws UnsupportedRecording with a reason for the person, or FfmpegMissing.
+ */
+export async function probe(file: string): Promise<Probe> {
+  let json = '';
+  const result = await run(
+    config.upload.ffprobePath,
+    [
+      '-v', 'error',
+      '-protocol_whitelist', 'file',
+      '-format_whitelist', DEMUXERS,
+      '-show_entries', 'format=format_name,duration:stream=codec_type,duration',
+      '-of', 'json',
+      fileUrl(file),
+    ],
+    PROBE_TIMEOUT_MS,
+    async (child) => {
+      for await (const chunk of child.stdout!) {
+        json += (chunk as Buffer).toString('utf8');
+        if (json.length > PROBE_OUTPUT_LIMIT) throw new UnsupportedRecording(NOT_ACCEPTED);
+      }
+    },
+  );
+  if (result.timedOut || result.code !== 0) {
+    console.warn(
+      `[upload] ffprobe refused a file (${result.timedOut ? 'timed out' : `exit ${result.code}`}): ` +
+        result.stderr.trim(),
+    );
+    throw new UnsupportedRecording(NOT_ACCEPTED);
+  }
+
+  let parsed: {
+    format?: { format_name?: unknown; duration?: unknown };
+    streams?: Array<{ codec_type?: unknown; duration?: unknown }>;
+  };
+  try {
+    parsed = JSON.parse(json);
+  } catch {
+    throw new UnsupportedRecording(NOT_ACCEPTED);
+  }
+
+  const formatName = String(parsed.format?.format_name ?? '');
+  const demuxer = Object.hasOwn(ACCEPTED, formatName) ? ACCEPTED[formatName] : undefined;
+  if (!demuxer) throw new UnsupportedRecording(NOT_ACCEPTED);
+
+  const audio = (parsed.streams ?? []).filter((s) => s.codec_type === 'audio');
+  if (audio.length === 0) {
+    throw new UnsupportedRecording('This file has no sound in it, so there is nothing to transcribe.');
+  }
+
+  // The container's length, or failing that the longest audio stream's.
+  const lengths = [parsed.format?.duration, ...audio.map((s) => s.duration)]
+    .map((d) => Number(d))
+    .filter((d) => Number.isFinite(d) && d > 0);
+  const durationSeconds = lengths[0];
+  if (durationSeconds === undefined) {
+    throw new UnsupportedRecording('The length of this recording could not be read, so it cannot be used.');
+  }
+  if (durationSeconds < 1) {
+    throw new UnsupportedRecording('This recording is shorter than a second.');
+  }
+  if (durationSeconds > config.upload.maxSeconds) {
+    throw new UnsupportedRecording(
+      `This recording is ${formatLength(durationSeconds)} long. The most the app takes is ` +
+        `${formatLength(config.upload.maxSeconds)}.`,
+    );
+  }
+  return { demuxer, durationSeconds };
+}
+
+/**
+ * Convert an uploaded file into the microphone's format -- raw 16 kHz mono
+ * s16le -- at `dest`, through a temporary file renamed into place, so `dest`
+ * is either absent, the old file, or complete.
+ *
+ * The time limit grows with the recording; the size cap is the longest
+ * recording accepted, so a file that decodes to more than it claimed is cut off
+ * rather than filling the disk.
+ */
+export async function toPcm(
+  file: string,
+  found: Probe,
+  dest: string,
+  onProgress?: (seconds: number) => void,
+): Promise<{ bytes: number }> {
+  // Checked again here: the demuxer is passed to ffmpeg as an argument.
+  if (!Object.values(ACCEPTED).includes(found.demuxer)) throw new UnsupportedRecording(NOT_ACCEPTED);
+  const maxBytes = Math.ceil(config.upload.maxSeconds) * bytesPerSecond;
+  // Decoding runs at many times real time; this allows for a slow, shared CPU.
+  const timeoutMs = 120_000 + found.durationSeconds * 100;
+  const tmp = `${dest}.${process.pid}.${crypto.randomBytes(4).toString('hex')}.tmp`;
+
+  let written = 0;
+  try {
+    const result = await run(
+      config.upload.ffmpegPath,
+      [
+        '-nostdin',
+        '-hide_banner',
+        '-loglevel', 'error',
+        // Input options: local files only, these demuxers only, this one.
+        '-protocol_whitelist', 'file',
+        '-format_whitelist', DEMUXERS,
+        '-f', found.demuxer,
+        '-i', fileUrl(file),
+        // Output: the first audio stream, as the microphone sends it.
+        '-map', '0:a:0',
+        '-vn', '-sn', '-dn',
+        '-ac', String(AUDIO.channels),
+        '-ar', String(AUDIO.sampleRate),
+        '-c:a', 'pcm_s16le',
+        '-t', String(config.upload.maxSeconds),
+        '-f', 's16le',
+        'pipe:1',
+      ],
+      timeoutMs,
+      (child) =>
+        pipeline(
+          child.stdout!,
+          new Transform({
+            transform(chunk: Buffer, _enc, done) {
+              written += chunk.length;
+              if (written > maxBytes) {
+                done(new Error(`ffmpeg wrote more than ${maxBytes} bytes`));
+                return;
+              }
+              onProgress?.(written / bytesPerSecond);
+              done(null, chunk);
+            },
+          }),
+          fs.createWriteStream(tmp),
+        ),
+    );
+    if (result.timedOut) throw new Error(`ffmpeg did not finish within ${Math.round(timeoutMs / 1000)}s`);
+    if (result.code !== 0) {
+      throw new Error(`ffmpeg failed (exit ${result.code ?? result.signal}): ${result.stderr.trim()}`);
+    }
+    if (written < bytesPerSecond) throw new Error('ffmpeg produced less than a second of audio');
+    await fsp.rename(tmp, dest);
+    return { bytes: written };
+  } catch (err) {
+    await fsp.rm(tmp, { force: true }).catch(() => {});
+    throw err;
+  }
+}
+
+function formatLength(seconds: number): string {
+  const h = Math.floor(seconds / 3600);
+  const m = Math.round((seconds % 3600) / 60);
+  if (h === 0) return `${m} min`;
+  return m === 0 ? `${h} h` : `${h} h ${m} min`;
+}
