@@ -575,6 +575,16 @@ export async function discardDocuments(id: string, names: readonly string[]): Pr
   );
 }
 
+/** Whether the meeting is still there: false once it has been deleted. */
+export async function meetingExists(id: string): Promise<boolean> {
+  try {
+    await fsp.access(paths.meta(id));
+    return true;
+  } catch {
+    return false;
+  }
+}
+
 export async function deleteMeeting(id: string): Promise<void> {
   await closePcm(id);
   // By name first, so the recording goes even if the folder cannot (a file

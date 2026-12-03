@@ -579,7 +579,10 @@ export function registerUploadRoutes(app: Express, deps: UploadDeps): Uploads {
           .uploadAudioFromFile(id, store.pcmPath(id), await store.pcmSize(id))
           .catch((err) => console.warn(`[upload] could not archive the audio of ${id}:`, err));
       }
-      await replayLive(id);
+      if ((await replayLive(id)) === 'deleted') {
+        console.warn(`[upload] ${id} was deleted while it was being read through; stopped`);
+        return;
+      }
     } catch (err) {
       // Live text is a convenience; the transcript is made from the file, or
       // from the bucket's copy if fetching it is what failed.
@@ -699,7 +702,7 @@ async function checked<T>(work: () => Promise<T>): Promise<T> {
  * answers would only queue calls. No roll call: introductions in a recording
  * made elsewhere were not marked by anyone.
  */
-async function replayLive(id: string): Promise<void> {
+async function replayLive(id: string): Promise<'done' | 'deleted'> {
   const meta = await store.readMeta(id);
   const totalBytes = await store.pcmSize(id);
   const duration = pcmDurationSeconds(totalBytes);
@@ -747,16 +750,18 @@ async function replayLive(id: string): Promise<void> {
   const timer = setInterval(() => void writeProgress(), PROGRESS_EVERY_MS);
   timer.unref();
 
+  /** Set when the meeting is deleted meanwhile: nothing more is paid for. */
+  let deleted = false;
   const handle = await fsp.open(store.pcmPath(id), 'r');
   try {
     let offset = 0;
-    while (offset < totalBytes && limit === undefined) {
+    while (offset < totalBytes && limit === undefined && !deleted) {
       // A frame at a time from a buffer of thirty, so a long recording is never
       // held in memory.
       const block = Buffer.alloc(Math.min(FRAME_BYTES * 30, totalBytes - offset));
       const { bytesRead } = await handle.read(block, 0, block.length, offset);
       if (bytesRead === 0) break;
-      for (let at = 0; at < bytesRead && limit === undefined; at += FRAME_BYTES) {
+      for (let at = 0; at < bytesRead && limit === undefined && !deleted; at += FRAME_BYTES) {
         const frame = block.subarray(at, Math.min(at + FRAME_BYTES, bytesRead));
         offset += frame.length;
         const before = live.chunkIndex;
@@ -765,11 +770,16 @@ async function replayLive(id: string): Promise<void> {
         live.reached(seconds, { final: offset >= totalBytes });
         if (live.chunkIndex === before) continue;
         await live.idle();
+        // Before the next chunk is queued, the only point a paid call starts.
+        if (!(await store.meetingExists(id))) {
+          deleted = true;
+          break;
+        }
         replayed = seconds;
         await writeProgress();
       }
     }
-    if (limit === undefined) {
+    if (limit === undefined && !deleted) {
       // The last stretch, as a meeting's websocket does when it closes.
       await live.flushDigest(duration);
       replayed = duration;
@@ -780,10 +790,12 @@ async function replayLive(id: string): Promise<void> {
     clearInterval(timer);
     await handle.close();
   }
+  if (deleted) return 'deleted';
 
   // A limit is not a failure: the transcript and minutes have their own share.
   await store.patchMeta(id, {
     upload: { ...upload, replayedSeconds: replayed },
     ...(limit !== undefined ? { liveLimit: limit } : {}),
   });
+  return 'done';
 }

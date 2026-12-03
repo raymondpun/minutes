@@ -719,6 +719,11 @@ app.delete(
     const id = req.params.id!;
     await store.deleteMeeting(id);
     await gcs.deleteAudio(id).catch(() => {});
+    // A long recording's pieces, here and in the bucket: parts of the
+    // recording and of its transcript, which must not outlive the meeting.
+    await discardTranscriptPieces(id).catch((err) =>
+      console.warn(`[pipeline] could not discard the transcript's pieces for deleted ${id}:`, err),
+    );
     res.json({ ok: true });
   }),
 );
