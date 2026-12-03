@@ -16,7 +16,7 @@ import path from 'node:path';
 import { fileURLToPath, pathToFileURL } from 'node:url';
 
 const here = path.dirname(fileURLToPath(import.meta.url));
-const SCRIPTS = ['units.mjs', 'pipeline.mjs', 'spend.mjs', 'smoke.mjs'];
+const SCRIPTS = ['units.mjs', 'pipeline.mjs', 'spend.mjs', 'upload.mjs', 'smoke.mjs'];
 
 const blocker = pathToFileURL(path.join(here, 'no-network.mjs')).href;
 const logDir = fs.mkdtempSync(path.join(os.tmpdir(), 'minutes-network-'));
