@@ -1,14 +1,15 @@
 import { useEffect, useRef, useState } from 'react';
-import { api } from '../lib/api';
+import { api, ApiError } from '../lib/api';
 import { AUDIO_ACCEPT, finishUpload, formatMb, sendFile } from '../lib/upload';
 import { ScreenLockGuard } from '../lib/wakeLock';
-import type { MeetingMeta, UploadOffer } from '../types';
+import type { MeetingMeta } from '../types';
 
 interface Props {
   meta: MeetingMeta;
   /** The file chosen on the setup screen. Null after a reload: it is asked for again. */
   initialFile: File | null;
-  onUploaded: (offer: UploadOffer) => void;
+  /** Finish was accepted: the meeting as the server now has it, normally `converting`. */
+  onFinished: (meta: MeetingMeta) => void;
   /** Back to the list. A part-sent upload carries on when the meeting is opened again. */
   onLeave: () => void;
 }
@@ -29,7 +30,7 @@ type Phase =
  * server keeps what it has received, so a reload or a dropped connection only
  * costs choosing the same file again.
  */
-export default function Upload({ meta, initialFile, onUploaded, onLeave }: Props) {
+export default function Upload({ meta, initialFile, onFinished, onLeave }: Props) {
   const known = meta.upload;
   const allIn = Boolean(known && known.totalBytes > 0 && known.receivedBytes >= known.totalBytes);
 
@@ -38,14 +39,18 @@ export default function Upload({ meta, initialFile, onUploaded, onLeave }: Props
     allIn ? 'checking' : initialFile ? 'sending' : 'needFile',
   );
   const [sent, setSent] = useState(known?.receivedBytes ?? 0);
-  const [error, setError] = useState<string | null>(null);
+  // A meeting sent back to setup says why on itself: the server restarted
+  // before the recording was ready, and the file has to be chosen again.
+  const [error, setError] = useState<string | null>(meta.error ?? null);
   const [deleting, setDeleting] = useState(false);
   /** Bumped to run the current phase again (Try again). */
   const [attempt, setAttempt] = useState(0);
 
   const sentRef = useRef(sent);
-  const onUploadedRef = useRef(onUploaded);
-  onUploadedRef.current = onUploaded;
+  const fileRef = useRef(file);
+  fileRef.current = file;
+  const onFinishedRef = useRef(onFinished);
+  onFinishedRef.current = onFinished;
 
   const total = known?.totalBytes || file?.size || 0;
 
@@ -84,11 +89,19 @@ export default function Upload({ meta, initialFile, onUploaded, onLeave }: Props
     if (phase !== 'checking') return;
     let cancelled = false;
     void finishUpload(meta.id).then(
-      (offer) => {
-        if (!cancelled) onUploadedRef.current(offer);
+      (next) => {
+        if (!cancelled) onFinishedRef.current(next);
       },
       (err: unknown) => {
         if (cancelled) return;
+        // The server is missing part of the file: send the rest, or ask for
+        // the file again if it is not in hand.
+        if (err instanceof ApiError && err.status === 409 && err.receivedBytes !== undefined) {
+          sentRef.current = err.receivedBytes;
+          setSent(err.receivedBytes);
+          setPhase(fileRef.current ? 'sending' : 'needFile');
+          return;
+        }
         setError(message(err));
         setPhase('rejected');
       },
@@ -163,7 +176,9 @@ export default function Upload({ meta, initialFile, onUploaded, onLeave }: Props
             <p className="sub">
               {known && known.receivedBytes > 0
                 ? `${formatMb(known.receivedBytes)} of ${formatMb(known.totalBytes)} was sent before the upload stopped. Choose the same file again to carry on.`
-                : 'Choose the recording to upload.'}
+                : known && known.totalBytes > 0
+                  ? 'Choose the same file again to upload it.'
+                  : 'Choose the recording to upload.'}
             </p>
             <input
               id="resume-file"
