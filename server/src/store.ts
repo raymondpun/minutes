@@ -409,6 +409,49 @@ export async function readSavedTranscript(id: string): Promise<TranscriptSegment
   return segments as TranscriptSegment[];
 }
 
+/* ----------------------------------------------------- transcript pieces --- */
+
+/**
+ * The finished pieces of a transcript made in several requests, one file each,
+ * so that a run resumed or tried again does not pay for them twice. Only there
+ * while a transcript is being made: discarded once it is saved, and when the
+ * meeting is re-processed from scratch.
+ */
+export const transcriptPiecesDir = (id: string) => path.join(dir(id), 'transcript-pieces');
+
+/** A piece's file name without its extension: its number, zero-padded. */
+const PIECE_KEY = /^\d{2,4}$/;
+
+function piecePath(id: string, key: string): string {
+  if (!PIECE_KEY.test(key)) throw new Error(`Not a transcript piece: ${key}`);
+  return path.join(transcriptPiecesDir(id), `${key}.json`);
+}
+
+export async function writeTranscriptPiece(id: string, key: string, text: string): Promise<void> {
+  const file = piecePath(id, key);
+  await fsp.mkdir(path.dirname(file), { recursive: true });
+  const tmp = `${file}.${process.pid}.${crypto.randomBytes(4).toString('hex')}.tmp`;
+  await fsp.writeFile(tmp, text);
+  await fsp.rename(tmp, file);
+}
+
+/**
+ * A saved piece, or null if there is none or it cannot be read. Unreadable is
+ * treated as missing here, unlike the transcript: the cost is one piece made
+ * again, never the meeting.
+ */
+export async function readTranscriptPiece(id: string, key: string): Promise<unknown> {
+  try {
+    return JSON.parse(await fsp.readFile(piecePath(id, key), 'utf8')) as unknown;
+  } catch {
+    return null;
+  }
+}
+
+export async function discardTranscriptPieces(id: string): Promise<void> {
+  await fsp.rm(transcriptPiecesDir(id), { recursive: true, force: true });
+}
+
 /**
  * One line per model call. The meeting folder must already exist: a call that
  * finishes after the meeting was deleted must not bring the folder back.

@@ -10,7 +10,7 @@ import { WebSocketServer, type WebSocket } from 'ws';
 import { config } from './config.js';
 import * as store from './store.js';
 import * as gcs from './gcs.js';
-import { buildTranscript } from './pipeline/transcribe.js';
+import { buildTranscript, discardTranscriptPieces } from './pipeline/transcribe.js';
 import { applySpeakerNames, identifySpeakers } from './pipeline/identify.js';
 import { draftMinutes, renderMarkdown } from './pipeline/minutes.js';
 import { renderDocx } from './pipeline/docx.js';
@@ -420,6 +420,14 @@ app.post(
         res.status(409).json({ error: NO_RECORDING });
         return undefined;
       }
+      // From scratch means from scratch: pieces finished by an earlier run
+      // would otherwise be reused, here or by whichever instance resumes it.
+      try {
+        await discardTranscriptPieces(id);
+      } catch (err) {
+        console.error(`[pipeline] could not discard the transcript's pieces for ${id}:`, err);
+        throw new HttpError(503, PIECES_NOT_DISCARDED);
+      }
       const updated = await store.patchMeta(id, {
         ...userRun(),
         status: 'transcribing',
@@ -819,6 +827,9 @@ async function underLease<T>(id: string, work: () => Promise<T>): Promise<T> {
 
 const NO_RECORDING =
   'The recording is no longer available, so this meeting cannot be re-processed.';
+
+const PIECES_NOT_DISCARDED =
+  'The parts of the earlier transcript could not be cleared from storage, so nothing was re-processed. Try again in a moment.';
 
 const UNREADABLE_TRANSCRIPT =
   'The saved transcript could not be read, so Try again would have to pay to transcribe the meeting again. Re-process the recording to do that deliberately.';
@@ -1285,6 +1296,13 @@ async function runTranscription(
       // Into the bucket before identification starts, so an interruption from
       // here on resumes with this transcript instead of paying for another.
       await archive(id);
+      // Only now that the transcript is kept are the pieces it was made from
+      // finished with: the saved parts, and the recording's pieces in the
+      // bucket. Not fatal -- what is left behind is never used for this
+      // transcript again.
+      await discardTranscriptPieces(id).catch((err) =>
+        console.warn(`[pipeline] could not discard the transcript's pieces for ${id}:`, err),
+      );
     }
 
     const speakers = await identifySpeakers(
