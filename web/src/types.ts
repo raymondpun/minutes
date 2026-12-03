@@ -66,6 +66,8 @@ export interface MeetingMeta {
   /** Absent on meetings from before uploads existed: treat as 'microphone'. */
   source?: MeetingSource;
   upload?: UploadInfo;
+  /** When someone confirmed that everyone recorded agreed to an uploaded recording being processed. */
+  consentedAt?: string;
   /** Set when live text stopped at a spending limit during a replay. Transcript and minutes still run. */
   liveLimit?: SpendScope;
 }
