@@ -328,6 +328,25 @@ export async function writeUploadPiece(id: string, offset: number, data: Buffer)
   }
 }
 
+/**
+ * Remove audio.pcm.*.tmp files: a conversion writes into one and renames it,
+ * so one still here was left by a process killed in the middle. Only called
+ * under the meeting's claim, when no conversion of it is running.
+ */
+export async function removeStaleTemps(id: string): Promise<void> {
+  let names: string[];
+  try {
+    names = await fsp.readdir(dir(id));
+  } catch {
+    return;
+  }
+  await Promise.all(
+    names
+      .filter((name) => /^audio\.pcm\..+\.tmp$/.test(name))
+      .map((name) => fsp.rm(path.join(dir(id), name), { force: true })),
+  );
+}
+
 export async function deleteUpload(id: string): Promise<void> {
   await fsp.rm(paths.upload(id), { force: true });
 }

@@ -444,6 +444,9 @@ app.post(
   '/api/meetings/:id/retry',
   wrap(async (req, res) => {
     const id = req.params.id!;
+    // Converting an uploaded file again calls no model, so it needs no run
+    // slot. Read before the claim, so only the slot can be wrong, never what runs.
+    const free = (await store.readMeta(id).catch(() => null))?.failedStage === 'converting';
     await startRun(id, async () => {
       // Deciding what is already done needs everything that was done.
       await restoreStrict(id);
@@ -468,14 +471,14 @@ app.post(
       });
       await archive(id);
       res.json(updated);
-      // A conversion tried again goes straight on to transcription: reading it
-      // through the live steps again would pay for live text twice.
+      // A conversion tried again ends at `uploaded`, priced on what it made,
+      // waiting for consent again: it never starts a paid step.
       return plan.from === 'drafting'
         ? () => runDrafting(id)
         : plan.from === 'converting'
-          ? () => uploads.run(id, { replay: false })
+          ? () => uploads.convert(id)
           : () => runTranscription(id, { reuseTranscript: plan.from === 'identifying' });
-    });
+    }, { free });
   }),
 );
 
@@ -833,15 +836,17 @@ const UNREADABLE_TRANSCRIPT =
  *
  * Over the process-wide cap of concurrent runs it is a 409 too, before anything
  * changes -- unless `queue` is set (ending a recording), when the job waits.
+ * A `free` job (converting an upload: no model call) takes no slot at all; it
+ * still holds the claim and the lease.
  */
 async function startRun(
   id: string,
   prepare: () => Promise<(() => Promise<void>) | undefined>,
-  { queue = false }: { queue?: boolean } = {},
+  { queue = false, free = false }: { queue?: boolean; free?: boolean } = {},
 ): Promise<void> {
   if (!claim(id)) throw new Busy();
-  const slot = !queue && tryTakeSlot();
-  if (!queue && !slot) {
+  const slot = !queue && !free && tryTakeSlot();
+  if (!queue && !free && !slot) {
     running.delete(id);
     throw new TooManyRuns();
   }
@@ -857,6 +862,7 @@ async function startRun(
   if (!job) return;
   const run = job;
   void underLease(id, async () => {
+    if (free) return run();
     if (!slot) await takeSlot();
     try {
       await run();
@@ -1039,9 +1045,10 @@ async function retryOffer(meta: MeetingMeta): Promise<RetryOffer | null> {
   if (meta.status !== 'failed') return null;
   const plan = await retryPlan(meta);
   if (!plan.possible) return null;
-  // Not converted yet, so the length is ffprobe's.
-  const seconds =
-    plan.from === 'converting' ? (meta.upload?.durationSeconds ?? null) : await recordingSeconds(meta);
+  // Converting again is free and stops at `uploaded`, where the recording is
+  // priced on what was converted before anything is spent.
+  if (plan.from === 'converting') return { from: 'converting', maxUsd: 0, blockedBy: null };
+  const seconds = await recordingSeconds(meta);
   const saved = { transcript: plan.transcript, speakers: plan.speakers };
   return { from: plan.from, ...(await priceRun(meta, plan.from, seconds, saved)) };
 }
@@ -1075,8 +1082,12 @@ async function resumeIfStalled(seen: MeetingMeta): Promise<void> {
   const id = seen.id;
   let slot = false;
   try {
-    await takeSlot();
-    slot = true;
+    // Converting an upload calls no model and needs no slot; it should not
+    // wait behind two long transcriptions to be ready.
+    if (seen.status !== 'converting') {
+      await takeSlot();
+      slot = true;
+    }
     // Read again under the claim and the slot: the copy passed in can predate a
     // run that has finished since.
     const meta = await store.readMeta(id);
@@ -1087,6 +1098,11 @@ async function resumeIfStalled(seen: MeetingMeta): Promise<void> {
     const decision = await resumeDecision(meta);
     if (decision.action === 'leave') return;
     const { stage } = decision;
+    // The archived copy can be at a paid stage where this one said converting.
+    if (stage !== 'converting' && !slot) {
+      await takeSlot();
+      slot = true;
+    }
 
     // The archived run's documents, over whatever older copies are here. If
     // they cannot be fetched, the older copies are removed rather than left to
@@ -1120,7 +1136,7 @@ async function resumeIfStalled(seen: MeetingMeta): Promise<void> {
       stage === 'drafting'
         ? runDrafting(id)
         : stage === 'converting'
-          ? uploads.run(id, { replay: false })
+          ? uploads.convert(id)
           : runTranscription(id, { reuseTranscript: stage === 'identifying' }),
     );
   } catch (err) {

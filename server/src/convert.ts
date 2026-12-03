@@ -35,6 +35,19 @@ export class FfmpegMissing extends Error {
 export class UnsupportedRecording extends Error {}
 
 /**
+ * ffmpeg decoded more audio than UPLOAD_MAX_SECONDS. Refused, never cut: a
+ * recording silently missing its end would be minuted as if that were all.
+ */
+export class RecordingTooLong extends Error {}
+
+/** What the person who uploaded a recording that is too long is told. */
+export const tooLongMessage = (seconds?: number): string =>
+  (seconds === undefined
+    ? 'This recording is longer than '
+    : `This recording is ${formatLength(seconds)} long, longer than `) +
+  `${formatLength(config.upload.maxSeconds)}, the most the app takes.`;
+
+/**
  * The containers accepted, as ffprobe names them, and the demuxer ffmpeg is
  * then told to use. Anything else is refused, playlists and concat lists among
  * them.
@@ -62,6 +75,16 @@ const NOT_ACCEPTED =
 
 /** ffprobe reads only the start of the file and its index. */
 const PROBE_TIMEOUT_MS = 30_000;
+
+/** Reading every packet of a large file without decoding it is seconds, not minutes. */
+const SCAN_TIMEOUT_MS = 120_000;
+
+/**
+ * Printed by ffprobe when a container has no length of its own and it guessed
+ * one from the bitrate -- a VBR mp3 without a Xing header, or raw AAC. Such a
+ * guess was a third of the real length in testing.
+ */
+const GUESSED_LENGTH = /Estimating duration from bitrate/i;
 
 /** ffprobe's JSON for one file is a few kilobytes; anything near this is not. */
 const PROBE_OUTPUT_LIMIT = 1024 * 1024;
@@ -129,12 +152,21 @@ function run(
 export interface Probe {
   /** The demuxer to name with -f. */
   demuxer: string;
-  durationSeconds: number;
+  /**
+   * The length, when it can be read without decoding: from the container, or
+   * from its packets when the container has none or only guessed one. Not what
+   * anything is priced on -- that is the converted audio's length -- but enough
+   * to refuse a file that is clearly too long before converting it, and to
+   * show how far a conversion has got.
+   */
+  durationSeconds?: number;
 }
 
 /**
  * Check an uploaded file before anything is spent on it: an accepted container,
- * at least one audio stream, and a length from a second to UPLOAD_MAX_SECONDS.
+ * at least one audio stream, and, where its length can be read, a second to
+ * UPLOAD_MAX_SECONDS. A length that cannot be read is not a refusal: a webm
+ * recorded in a browser has none until it is decoded.
  * Throws UnsupportedRecording with a reason for the person, or FfmpegMissing.
  */
 export async function probe(file: string): Promise<Probe> {
@@ -142,7 +174,8 @@ export async function probe(file: string): Promise<Probe> {
   const result = await run(
     config.upload.ffprobePath,
     [
-      '-v', 'error',
+      // Warnings, for the one that says the length was guessed.
+      '-v', 'warning',
       '-protocol_whitelist', 'file',
       '-format_whitelist', DEMUXERS,
       '-show_entries', 'format=format_name,duration:stream=codec_type,duration',
@@ -184,24 +217,68 @@ export async function probe(file: string): Promise<Probe> {
     throw new UnsupportedRecording('This file has no sound in it, so there is nothing to transcribe.');
   }
 
-  // The container's length, or failing that the longest audio stream's.
-  const lengths = [parsed.format?.duration, ...audio.map((s) => s.duration)]
+  // The container's length, or failing that the longest audio stream's --
+  // unless there is none, or it was guessed, when the packets say.
+  const stated = [parsed.format?.duration, ...audio.map((s) => s.duration)]
     .map((d) => Number(d))
-    .filter((d) => Number.isFinite(d) && d > 0);
-  const durationSeconds = lengths[0];
-  if (durationSeconds === undefined) {
-    throw new UnsupportedRecording('The length of this recording could not be read, so it cannot be used.');
-  }
-  if (durationSeconds < 1) {
+    .find((d) => Number.isFinite(d) && d > 0);
+  const durationSeconds =
+    stated === undefined || GUESSED_LENGTH.test(result.stderr) ? await packetLength(file, demuxer) : stated;
+
+  if (durationSeconds !== undefined && durationSeconds < 1) {
     throw new UnsupportedRecording('This recording is shorter than a second.');
   }
-  if (durationSeconds > config.upload.maxSeconds) {
-    throw new UnsupportedRecording(
-      `This recording is ${formatLength(durationSeconds)} long. The most the app takes is ` +
-        `${formatLength(config.upload.maxSeconds)}.`,
-    );
+  if (durationSeconds !== undefined && durationSeconds > config.upload.maxSeconds) {
+    throw new UnsupportedRecording(tooLongMessage(durationSeconds));
   }
   return { demuxer, durationSeconds };
+}
+
+/**
+ * The length of the first audio stream from the timestamps of its packets:
+ * the whole file is read, but nothing is decoded. Undefined if that does not
+ * give one; the conversion measures it anyway.
+ */
+async function packetLength(file: string, demuxer: string): Promise<number | undefined> {
+  let end = 0;
+  let partial = '';
+  const take = (line: string) => {
+    // "pts_time,duration_time", either of which can be N/A.
+    const [pts, duration] = line.split(',').map(Number);
+    if (pts === undefined || !Number.isFinite(pts)) return;
+    end = Math.max(end, pts + (duration !== undefined && Number.isFinite(duration) ? duration : 0));
+  };
+  try {
+    const result = await run(
+      config.upload.ffprobePath,
+      [
+        '-v', 'error',
+        '-protocol_whitelist', 'file',
+        '-format_whitelist', DEMUXERS,
+        '-f', demuxer,
+        '-select_streams', 'a:0',
+        '-show_entries', 'packet=pts_time,duration_time',
+        '-of', 'csv=p=0',
+        fileUrl(file),
+      ],
+      SCAN_TIMEOUT_MS,
+      async (child) => {
+        // A line at a time: a long recording has hundreds of thousands.
+        for await (const chunk of child.stdout!) {
+          const lines = (partial + (chunk as Buffer).toString('utf8')).split('\n');
+          partial = lines.pop() ?? '';
+          if (partial.length > 4_096) throw new Error('ffprobe printed a line with no end');
+          lines.forEach(take);
+        }
+        take(partial);
+      },
+    );
+    if (result.timedOut || result.code !== 0) return undefined;
+  } catch (err) {
+    if (err instanceof FfmpegMissing) throw err;
+    return undefined;
+  }
+  return end > 0 ? end : undefined;
 }
 
 /**
@@ -210,8 +287,8 @@ export async function probe(file: string): Promise<Probe> {
  * is either absent, the old file, or complete.
  *
  * The time limit grows with the recording; the size cap is the longest
- * recording accepted, so a file that decodes to more than it claimed is cut off
- * rather than filling the disk.
+ * recording accepted, so a file that decodes to more than that is refused
+ * (RecordingTooLong) rather than filling the disk -- or being cut short.
  */
 export async function toPcm(
   file: string,
@@ -223,7 +300,8 @@ export async function toPcm(
   if (!Object.values(ACCEPTED).includes(found.demuxer)) throw new UnsupportedRecording(NOT_ACCEPTED);
   const maxBytes = Math.ceil(config.upload.maxSeconds) * bytesPerSecond;
   // Decoding runs at many times real time; this allows for a slow, shared CPU.
-  const timeoutMs = 120_000 + found.durationSeconds * 100;
+  // A length not known yet is taken as the longest accepted.
+  const timeoutMs = 120_000 + (found.durationSeconds ?? config.upload.maxSeconds) * 100;
   const tmp = `${dest}.${process.pid}.${crypto.randomBytes(4).toString('hex')}.tmp`;
 
   let written = 0;
@@ -245,7 +323,7 @@ export async function toPcm(
         '-ac', String(AUDIO.channels),
         '-ar', String(AUDIO.sampleRate),
         '-c:a', 'pcm_s16le',
-        '-t', String(config.upload.maxSeconds),
+        // No -t: a recording longer than the limit is refused below, not cut.
         '-f', 's16le',
         'pipe:1',
       ],
@@ -257,7 +335,7 @@ export async function toPcm(
             transform(chunk: Buffer, _enc, done) {
               written += chunk.length;
               if (written > maxBytes) {
-                done(new Error(`ffmpeg wrote more than ${maxBytes} bytes`));
+                done(new RecordingTooLong(`ffmpeg wrote more than ${maxBytes} bytes`));
                 return;
               }
               onProgress?.(written / bytesPerSecond);
@@ -271,7 +349,9 @@ export async function toPcm(
     if (result.code !== 0) {
       throw new Error(`ffmpeg failed (exit ${result.code ?? result.signal}): ${result.stderr.trim()}`);
     }
-    if (written < bytesPerSecond) throw new Error('ffmpeg produced less than a second of audio');
+    if (written < bytesPerSecond) {
+      throw new UnsupportedRecording('This recording has less than a second of sound in it.');
+    }
     await fsp.rename(tmp, dest);
     return { bytes: written };
   } catch (err) {
@@ -281,6 +361,7 @@ export async function toPcm(
 }
 
 function formatLength(seconds: number): string {
+  if (seconds < 60) return `${Math.round(seconds)} s`;
   const h = Math.floor(seconds / 3600);
   const m = Math.round((seconds % 3600) / 60);
   if (h === 0) return `${m} min`;

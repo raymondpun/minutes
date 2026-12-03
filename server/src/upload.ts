@@ -13,11 +13,14 @@ import type { FailedStage, MeetingMeta, SpendBlock, SpendScope, UploadInfo } fro
 /**
  * Using a recording made elsewhere instead of the microphone.
  *
- * The file arrives in pieces, is checked with ffprobe, priced, and waits for
- * the person to confirm. Then one run converts it with ffmpeg into the same
- * audio.pcm the microphone writes, reads it through the live steps so the live
- * text and summaries exist as for a recorded meeting, and hands over to the
- * transcription a meeting gets after Stop.
+ * The file arrives in pieces. Finish checks the container with ffprobe and
+ * converts it with ffmpeg into the same audio.pcm the microphone writes -- in
+ * the background, and free: no model is called. Only then is it priced, on the
+ * length of the converted audio: a container's own idea of its length can be
+ * missing (a webm recorded in a browser) or a guess a third of the truth (a VBR
+ * mp3 without a Xing header). Once the person confirms, the live steps read the
+ * audio through, so the live text and summaries exist as for a recorded
+ * meeting, and the transcription a meeting gets after Stop follows.
  */
 
 /** What these routes need from the pipeline in index.ts. */
@@ -25,6 +28,7 @@ export interface UploadDeps {
   startRun: (
     id: string,
     prepare: () => Promise<(() => Promise<void>) | undefined>,
+    opts?: { free?: boolean },
   ) => Promise<void>;
   /** Fields every run a person starts sets. */
   userRun: () => Partial<MeetingMeta>;
@@ -35,18 +39,27 @@ export interface UploadDeps {
 
 export interface Uploads {
   /**
-   * Convert the uploaded file, then -- with `replay` -- read it through the
-   * live steps, then transcribe. Never throws: a failure is recorded on the
-   * meeting.
+   * Convert the uploaded file into audio.pcm and leave the meeting `uploaded`,
+   * priced on what was converted. For finish, Try again and a resume. Never a
+   * paid step, and never throws: a failure is recorded on the meeting.
    */
-  run: (id: string, opts: { replay: boolean }) => Promise<void>;
+  convert: (id: string, found?: convert.Probe) => Promise<void>;
   /** Whether the uploaded file is still on this instance's disk. */
   sourceExists: (id: string) => Promise<boolean>;
 }
 
-/** Why a conversion cannot be tried again, for Try again and for a resume. */
+/** Why a conversion cannot be tried again. */
 export const UPLOAD_GONE =
   'The uploaded file is no longer on the server, so it cannot be converted. Upload the recording again.';
+
+/**
+ * The file kept until conversion, and the converted audio, are on this
+ * instance's disk only. Cloud Run replaces instances (a deploy, scaling to
+ * zero), and with them the disk; the meeting record survives in the bucket.
+ */
+const LOST_ON_RESTART =
+  'The server restarted before the recording was ready, and the file it had was lost with it. ' +
+  'Choose the same file again to upload it.';
 
 const NO_CONSENT = 'Confirm that everyone recorded agreed to it.';
 
@@ -109,7 +122,11 @@ function requireUploadSetup(meta: MeetingMeta, action: string): void {
   requireStatus(meta, action, ['setup']);
 }
 
-/** The most processing the uploaded recording can cost, and whether a limit stops it now. */
+/**
+ * The most processing the uploaded recording can cost, and whether a limit
+ * stops it now -- on the converted audio's length, set when it became
+ * `uploaded`.
+ */
 function priceUpload(meta: MeetingMeta) {
   const seconds = meta.upload?.durationSeconds ?? 0;
   return priceRun(
@@ -119,6 +136,29 @@ function priceUpload(meta: MeetingMeta) {
     { transcript: null, speakers: [] },
     liveReplayCeiling(seconds, ledger().now()),
   );
+}
+
+/**
+ * Back to setup with nothing received, where the web app asks for the same
+ * file again, saying why. For a file or converted audio this instance no
+ * longer has.
+ */
+async function startAgain(id: string): Promise<MeetingMeta> {
+  const meta = await store.readMeta(id);
+  await store.deleteUpload(id);
+  return store.patchMeta(id, {
+    status: 'setup',
+    progress: undefined,
+    error: LOST_ON_RESTART,
+    failedStage: undefined,
+    failedReason: undefined,
+    upload: meta.upload && {
+      ...meta.upload,
+      receivedBytes: 0,
+      durationSeconds: undefined,
+      replayedSeconds: undefined,
+    },
+  });
 }
 
 const minutes = (seconds: number) => Math.floor(seconds / 60);
@@ -185,42 +225,52 @@ export function registerUploadRoutes(app: Express, deps: UploadDeps): Uploads {
     }),
   );
 
-  /** All of it is here: check it is a recording, and price it. */
+  /**
+   * All of it is here: check the container, then convert it in the background
+   * and answer 202 at once. The meeting is `converting` until the audio is
+   * ready and priced, then `uploaded`; the web app polls it.
+   *
+   * Under the meeting's claim, so a second finish or a resume cannot convert
+   * it at the same time, but without a run slot: nothing here is paid for.
+   */
   app.post(
     '/api/meetings/:id/upload/finish',
     wrap(async (req, res) => {
       const id = req.params.id!;
-      await oneAtATime(id, async () => {
-        const meta = await store.readMeta(id);
-        requireUploadSetup(meta, 'finish the upload of');
-        const upload = meta.upload;
-        const onDisk = await store.uploadSize(id);
-        if (!upload || upload.totalBytes <= 0 || upload.receivedBytes !== upload.totalBytes || onDisk !== upload.totalBytes) {
-          const have = Math.min(upload?.receivedBytes ?? 0, onDisk);
-          throw new HttpError(409, 'The whole file has not arrived yet.', { receivedBytes: have });
-        }
+      await oneAtATime(id, () =>
+        deps.startRun(
+          id,
+          async () => {
+            const meta = await store.readMeta(id);
+            requireUploadSetup(meta, 'finish the upload of');
+            const upload = meta.upload;
+            const onDisk = await store.uploadSize(id);
+            if (!upload || upload.totalBytes <= 0 || upload.receivedBytes !== upload.totalBytes || onDisk !== upload.totalBytes) {
+              const have = Math.min(upload?.receivedBytes ?? 0, onDisk);
+              throw new HttpError(409, 'The whole file has not arrived yet.', { receivedBytes: have });
+            }
 
-        const found = await checked(() => convert.probe(store.uploadPath(id)));
-        const next: MeetingMeta = {
-          ...meta,
-          status: 'uploaded',
-          upload: { ...upload, durationSeconds: found.durationSeconds },
-        };
-        // Priced before the status changes, so a failure here leaves the
-        // meeting where finish can simply be asked again.
-        const offer = await priceUpload(next);
-        const updated = await store.patchMeta(id, {
-          status: 'uploaded',
-          upload: next.upload,
-          progress: undefined,
-          error: undefined,
-        });
-        res.json({ meta: updated, ...offer });
-      });
+            const found = await checked(() => convert.probe(store.uploadPath(id)));
+            const updated = await store.patchMeta(id, {
+              ...deps.userRun(),
+              status: 'converting',
+              progress: 'Converting the recording',
+              upload: { ...upload, durationSeconds: undefined, replayedSeconds: undefined },
+            });
+            // In the bucket from here on, so that an instance lost while
+            // converting leaves a meeting the next one finds and explains,
+            // rather than one that has vanished.
+            await deps.archive(id);
+            res.status(202).json(updated);
+            return () => convertToUploaded(id, found);
+          },
+          { free: true },
+        ),
+      );
     }),
   );
 
-  /** The confirm screen again, after a page reload. */
+  /** The confirm screen, and again after a page reload. */
   app.get(
     '/api/meetings/:id/upload/offer',
     wrap(async (req, res) => {
@@ -230,7 +280,7 @@ export function registerUploadRoutes(app: Express, deps: UploadDeps): Uploads {
     }),
   );
 
-  /** Confirmed, with the room's consent: convert, read through, transcribe. */
+  /** Confirmed, with the room's consent: read through the live steps, then transcribe. */
   app.post(
     '/api/meetings/:id/upload/process',
     wrap(async (req, res) => {
@@ -240,36 +290,32 @@ export function registerUploadRoutes(app: Express, deps: UploadDeps): Uploads {
         await deps.startRun(id, async () => {
           const meta = await store.readMeta(id);
           requireStatus(meta, 'process the recording of', ['uploaded']);
-          // Cloud Run may have replaced this instance since the file arrived,
-          // and its disk with it. Back to setup, where the same file can be
-          // chosen again, rather than a run that fails at once.
-          if (!(await sourceExists(id))) {
-            await store.patchMeta(id, {
-              status: 'setup',
-              upload: meta.upload && { ...meta.upload, receivedBytes: 0, durationSeconds: undefined },
-            });
-            throw new HttpError(
-              409,
-              'The uploaded file is no longer on the server (it may have restarted). Choose the file again.',
-              { receivedBytes: 0 },
-            );
+          // The converted audio is on this instance's disk only. If Cloud Run
+          // has replaced the instance since, it is gone: back to setup, where
+          // the same file can be chosen again, rather than a paid run that
+          // fails at its first step.
+          if ((await store.pcmSize(id)) === 0) {
+            await startAgain(id);
+            throw new HttpError(409, LOST_ON_RESTART, { receivedBytes: 0 });
           }
           const { blockedBy } = await priceUpload(meta);
           if (blockedBy) throw new HttpError(409, BLOCKED[blockedBy]);
           // Nothing else writes this meeting's audio now: a websocket opened
           // on it by mistake must not append to the converted file.
           await store.closePcm(id);
+          // Left only if the instance stopped between `uploaded` and deleting it.
+          await store.deleteUpload(id);
           const updated = await store.patchMeta(id, {
             ...deps.userRun(),
-            status: 'converting',
-            progress: 'Converting the recording',
+            status: 'replaying',
+            progress: 'Reading through the recording',
             liveLimit: undefined,
           });
           // Archived before the long job, as Stop does: an instance lost from
           // here on leaves a status the next one resumes from.
           await deps.archive(id);
           res.json(updated);
-          return () => run(id, { replay: true });
+          return () => replayThenTranscribe(id);
         });
       } catch (err) {
         // The cap on runs at once, which for this request is a 429: nothing is
@@ -280,36 +326,66 @@ export function registerUploadRoutes(app: Express, deps: UploadDeps): Uploads {
     }),
   );
 
-  async function run(id: string, { replay }: { replay: boolean }): Promise<void> {
+  /**
+   * ffmpeg into audio.pcm; the real length, from the audio, priced as
+   * `uploaded`; and only then is the uploaded file deleted, so that there is
+   * no moment when neither is complete.
+   */
+  async function convertToUploaded(id: string, given?: convert.Probe): Promise<void> {
     try {
-      await convertUpload(id);
+      await store.setStatus(id, 'converting', 'Converting the recording');
+      await store.closePcm(id);
+      // Left by a conversion this process was killed in the middle of.
+      await store.removeStaleTemps(id);
+      if ((await store.uploadSize(id)) === 0) {
+        // Only a restart loses it: nothing to try again, so not a failure.
+        console.warn(`[upload] ${id} was converting, but its file is gone; back to setup`);
+        await startAgain(id);
+        await deps.archive(id);
+        return;
+      }
+
+      const src = store.uploadPath(id);
+      const found = given ?? (await convert.probe(src));
+      let lastWrite = 0;
+      await convert.toPcm(src, found, store.pcmPath(id), (seconds) => {
+        if (Date.now() - lastWrite < 2_000) return;
+        lastWrite = Date.now();
+        void store
+          .patchMeta(id, {
+            progress:
+              found.durationSeconds === undefined
+                ? `Converting the recording: ${minutes(seconds)} min so far`
+                : `Converting the recording: ${minutes(seconds)} of ${ofMinutes(found.durationSeconds)} min`,
+          })
+          .catch(() => {});
+      });
+
+      const seconds = await store.recordedSeconds(id);
+      const meta = await store.readMeta(id);
+      await store.patchMeta(id, {
+        status: 'uploaded',
+        progress: undefined,
+        durationSeconds: seconds,
+        upload: meta.upload && { ...meta.upload, durationSeconds: seconds, replayedSeconds: undefined },
+      });
+      await store.deleteUpload(id);
+      await deps.archive(id);
     } catch (err) {
-      await deps.recordFailure(
-        id,
-        'converting',
-        err instanceof convert.UnsupportedRecording || err instanceof convert.FfmpegMissing
-          ? err
-          : new Error(
-              err instanceof Error && err.message === UPLOAD_GONE
-                ? UPLOAD_GONE
-                : 'The recording could not be converted. Try again, or upload it in another format.',
-            ),
-      );
       if (!(err instanceof convert.UnsupportedRecording)) {
         console.error(`[upload] converting ${id} failed:`, err);
       }
-      return;
+      await deps.recordFailure(id, 'converting', forThePerson(err));
     }
+  }
 
-    if (replay) {
-      try {
-        await replayLive(id);
-      } catch (err) {
-        // Live text is a convenience; the transcript is made from the file.
-        console.error(`[upload] reading ${id} through the live steps failed; transcribing anyway:`, err);
-      }
+  async function replayThenTranscribe(id: string): Promise<void> {
+    try {
+      await replayLive(id);
+    } catch (err) {
+      // Live text is a convenience; the transcript is made from the file.
+      console.error(`[upload] reading ${id} through the live steps failed; transcribing anyway:`, err);
     }
-
     try {
       await store.patchMeta(id, { status: 'transcribing', progress: 'Preparing recording' });
       await deps.archive(id);
@@ -320,10 +396,21 @@ export function registerUploadRoutes(app: Express, deps: UploadDeps): Uploads {
     await deps.runTranscription(id);
   }
 
-  return { run, sourceExists };
+  return { convert: convertToUploaded, sourceExists };
 }
 
-/** Map what ffprobe and ffmpeg throw onto answers for the person who uploaded the file. */
+/**
+ * What a failed conversion says on the meeting: the reason when it is the
+ * file's, the not-installed message, or a plain sentence -- never ffmpeg's own
+ * output, which names paths.
+ */
+function forThePerson(err: unknown): Error {
+  if (err instanceof convert.UnsupportedRecording || err instanceof convert.FfmpegMissing) return err;
+  if (err instanceof convert.RecordingTooLong) return new Error(convert.tooLongMessage());
+  return new Error('The recording could not be converted. Try again, or upload it in another format.');
+}
+
+/** Map what ffprobe throws onto answers for the person who uploaded the file. */
 async function checked<T>(work: () => Promise<T>): Promise<T> {
   try {
     return await work();
@@ -334,38 +421,6 @@ async function checked<T>(work: () => Promise<T>): Promise<T> {
     console.error('[upload] could not check a file:', err);
     throw new HttpError(500, 'The file could not be checked just now. Try again.');
   }
-}
-
-/**
- * ffmpeg into audio.pcm, then the uploaded file is deleted: from here on the
- * meeting's recording is that file, kept and deleted as a recorded one is.
- */
-async function convertUpload(id: string): Promise<void> {
-  await store.setStatus(id, 'converting', 'Converting the recording');
-  await store.closePcm(id);
-  if ((await store.uploadSize(id)) === 0) throw new Error(UPLOAD_GONE);
-
-  const src = store.uploadPath(id);
-  const found = await convert.probe(src);
-  const total = found.durationSeconds;
-  let lastWrite = 0;
-  await convert.toPcm(src, found, store.pcmPath(id), (seconds) => {
-    if (Date.now() - lastWrite < 2_000) return;
-    lastWrite = Date.now();
-    void store
-      .patchMeta(id, {
-        progress: `Converting the recording: ${minutes(seconds)} of ${ofMinutes(total)} min`,
-      })
-      .catch(() => {});
-  });
-  await store.deleteUpload(id);
-
-  const seconds = await store.recordedSeconds(id);
-  const meta = await store.readMeta(id);
-  await store.patchMeta(id, {
-    durationSeconds: seconds,
-    upload: meta.upload && { ...meta.upload, durationSeconds: seconds, replayedSeconds: 0 },
-  });
 }
 
 /**
