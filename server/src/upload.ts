@@ -74,6 +74,88 @@ const BLOCKED: Record<SpendBlock, string> = {
   meeting: 'The AI spending limit for a meeting leaves no room to process this recording.',
 };
 
+/**
+ * ffprobe and ffmpeg one at a time on this server, separately from the run
+ * slots (which are for paid work). Each can take a CPU and up to
+ * FFMPEG_MEMORY_LIMIT_MB, and on Cloud Run the disk a conversion writes to is
+ * memory too -- shared with any meeting being recorded.
+ */
+let conversionBusy = false;
+const conversionWaiters: Array<() => void> = [];
+
+/** How long finish waits for its turn to check a file before answering 503. */
+const CHECK_WAIT_MS = 20_000;
+
+const CONVERTER_BUSY =
+  'Another recording is being converted on the server just now. Try again in a minute.';
+
+/**
+ * Wait for the turn to run ffprobe or ffmpeg, and resolve with the function
+ * that gives it up. With `waitMs`, give up waiting after that long (503).
+ */
+function conversionTurn(waitMs?: number): Promise<() => void> {
+  return new Promise((resolve, reject) => {
+    const grant = () => {
+      conversionBusy = true;
+      let released = false;
+      resolve(() => {
+        if (released) return;
+        released = true;
+        const next = conversionWaiters.shift();
+        // Handed straight on, so a waiter cannot be overtaken.
+        if (next) next();
+        else conversionBusy = false;
+      });
+    };
+    if (!conversionBusy) return grant();
+    let timer: NodeJS.Timeout | undefined;
+    const waiter = () => {
+      clearTimeout(timer);
+      grant();
+    };
+    conversionWaiters.push(waiter);
+    if (waitMs !== undefined) {
+      timer = setTimeout(() => {
+        const at = conversionWaiters.indexOf(waiter);
+        if (at !== -1) conversionWaiters.splice(at, 1);
+        reject(new HttpError(503, CONVERTER_BUSY));
+      }, waitMs);
+    }
+  });
+}
+
+/**
+ * Refuse a step that would leave less than UPLOAD_MIN_FREE_BYTES free where
+ * the meetings are kept. On Cloud Run that "disk" is the instance's memory, so
+ * filling it would stop a meeting being recorded on the same instance.
+ */
+async function requireFreeSpace(neededBytes: number, message: string): Promise<void> {
+  let free: number;
+  try {
+    const stats = await fsp.statfs(config.dataDir);
+    free = stats.bavail * stats.bsize;
+  } catch (err) {
+    // A filesystem that cannot say: nothing to check against.
+    console.warn('[upload] could not read the free space of the data folder:', err);
+    return;
+  }
+  if (free < neededBytes + config.upload.minFreeBytes) {
+    console.warn(
+      `[upload] refused a step needing ${neededBytes} bytes: ${free} free, ${config.upload.minFreeBytes} kept in reserve`,
+    );
+    throw new HttpError(507, message);
+  }
+}
+
+const NO_ROOM_TO_UPLOAD =
+  'The server does not have enough free space for the rest of this file just now. Try again later.';
+const NO_ROOM_TO_CONVERT =
+  'The server does not have enough free space to convert this recording just now. Try again later.';
+
+/** What converting can write: the probed length as 16 kHz mono, or the most accepted if unknown. */
+const conversionBytes = (found: convert.Probe) =>
+  Math.ceil(found.durationSeconds ?? config.upload.maxSeconds) * bytesPerSecond;
+
 /** At least this often while the live steps read through a recording. */
 const PROGRESS_EVERY_MS = 10_000;
 
@@ -235,6 +317,7 @@ export function registerUploadRoutes(app: Express, deps: UploadDeps): Uploads {
         if (offset + body.length > total) {
           throw new HttpError(413, 'This piece goes past the end of the file.');
         }
+        await requireFreeSpace(total - offset, NO_ROOM_TO_UPLOAD);
         await store.writeUploadPiece(id, offset, body);
         const updated: UploadInfo = { ...upload, receivedBytes: offset + body.length };
         await store.patchMeta(id, { upload: updated });
@@ -268,7 +351,14 @@ export function registerUploadRoutes(app: Express, deps: UploadDeps): Uploads {
               throw new HttpError(409, 'The whole file has not arrived yet.', { receivedBytes: have });
             }
 
-            const found = await checked(() => convert.probe(store.uploadPath(id)));
+            const release = await conversionTurn(CHECK_WAIT_MS);
+            let found: convert.Probe;
+            try {
+              found = await checked(() => convert.probe(store.uploadPath(id)));
+            } finally {
+              release();
+            }
+            await requireFreeSpace(conversionBytes(found), NO_ROOM_TO_CONVERT);
             const updated = await store.patchMeta(id, {
               ...deps.userRun(),
               status: 'converting',
@@ -351,8 +441,15 @@ export function registerUploadRoutes(app: Express, deps: UploadDeps): Uploads {
    * no moment when neither is complete.
    */
   async function convertToUploaded(id: string, given?: convert.Probe): Promise<void> {
+    let release: (() => void) | undefined;
     try {
-      await store.setStatus(id, 'converting', 'Converting the recording');
+      await store.setStatus(
+        id,
+        'converting',
+        conversionBusy ? 'Waiting for another recording to finish converting' : 'Converting the recording',
+      );
+      release = await conversionTurn();
+      await store.patchMeta(id, { progress: 'Converting the recording' });
       await store.closePcm(id);
       // Left by a conversion this process was killed in the middle of.
       await store.removeStaleTemps(id);
@@ -366,6 +463,8 @@ export function registerUploadRoutes(app: Express, deps: UploadDeps): Uploads {
 
       const src = store.uploadPath(id);
       const found = given ?? (await convert.probe(src));
+      // Again here: it may have waited, or be a Try again or a resume.
+      await requireFreeSpace(conversionBytes(found), NO_ROOM_TO_CONVERT);
       let lastWrite = 0;
       await convert.toPcm(src, found, store.pcmPath(id), (seconds) => {
         if (Date.now() - lastWrite < 2_000) return;
@@ -403,10 +502,12 @@ export function registerUploadRoutes(app: Express, deps: UploadDeps): Uploads {
       await store.deleteUpload(id);
       await deps.archive(id);
     } catch (err) {
-      if (!(err instanceof convert.UnsupportedRecording)) {
+      if (!(err instanceof convert.UnsupportedRecording) && !(err instanceof HttpError)) {
         console.error(`[upload] converting ${id} failed:`, err);
       }
       await deps.recordFailure(id, 'converting', forThePerson(err));
+    } finally {
+      release?.();
     }
   }
 
@@ -459,6 +560,8 @@ async function archivedAudio(id: string): Promise<boolean> {
 function forThePerson(err: unknown): Error {
   if (err instanceof convert.UnsupportedRecording || err instanceof convert.FfmpegMissing) return err;
   if (err instanceof convert.RecordingTooLong) return new Error(convert.tooLongMessage());
+  // Written for the person already: no free space.
+  if (err instanceof HttpError) return new Error(err.message);
   return new Error('The recording could not be converted. Try again, or upload it in another format.');
 }
 

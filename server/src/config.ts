@@ -244,6 +244,13 @@ export const config = {
     maxBytes: Math.floor(positiveNumber(process.env.UPLOAD_MAX_BYTES, 500_000_000)),
     /** Longest recording accepted, which also bounds what it can cost. */
     maxSeconds: positiveNumber(process.env.UPLOAD_MAX_SECONDS, 14_400),
+    /**
+     * Free space kept back where the meetings are stored: an upload piece or a
+     * conversion that would leave less is refused (507). On Cloud Run that
+     * space is the instance's memory, shared with any meeting being recorded;
+     * the default is about four hours of a live meeting's audio.
+     */
+    minFreeBytes: Math.floor(nonNegativeNumber(process.env.UPLOAD_MIN_FREE_BYTES, 500_000_000)),
     /** One upload request. Fixed: the web app sends pieces of exactly this size. */
     chunkBytes: 8 * 1024 * 1024,
     ffmpegPath: process.env.FFMPEG_PATH || 'ffmpeg',
