@@ -1,4 +1,5 @@
 import { ThinkingLevel } from '@google/genai';
+import { alignTranscript, readSpeechActivity } from '../align.js';
 import { bytesPerSecond, config } from '../config.js';
 import { audioPart, generateJson } from '../gemini.js';
 import { audioSeconds as storedAudioSeconds, uploadAudioFromFile } from '../gcs.js';
@@ -27,6 +28,11 @@ interface RawSegments {
  *                Works with zero cloud setup; speaker labels drift a little more
  *                across seams, which the identification step then largely fixes
  *                because it works from names, not labels.
+ *
+ * Whenever the recording is on the local disk, the model's timestamps are then
+ * put back on it (align.ts), from the live text and the speech in the audio:
+ * they drift, and every quote's audio clip is cut by them. The archived-only
+ * route has no local audio to fit to and keeps the model's times.
  */
 export async function buildTranscript(
   meetingId: string,
@@ -107,7 +113,7 @@ export async function buildTranscript(
       // think for minutes and starve the transcript of output tokens.
       thinkingLevel: ThinkingLevel.MINIMAL,
     });
-    return normalise(result.segments ?? [], 0);
+    return alignToAudio(meetingId, normalise(result.segments ?? [], 0), totalSeconds);
   }
 
   if (wholeWavBytes <= config.maxInlineAudioBytes) {
@@ -135,7 +141,7 @@ export async function buildTranscript(
       // think for minutes and starve the transcript of output tokens.
       thinkingLevel: ThinkingLevel.MINIMAL,
     });
-    return normalise(result.segments ?? [], 0);
+    return alignToAudio(meetingId, normalise(result.segments ?? [], 0), totalSeconds);
   }
 
   // Segmented fallback.
@@ -213,7 +219,39 @@ export async function buildTranscript(
   // transcript is read top to bottom by both the model drafting the minutes and
   // the human checking them.
   all.sort((a, b) => a.start - b.start);
-  return dedupe(all, seams);
+  // Aligned once, after the seams are settled, like the other routes. The live
+  // text places every sentence on the recording directly, whichever call
+  // transcribed it, so nothing is gained by aligning call by call -- and
+  // dedupe matches the two copies of a seam sentence by the model's times.
+  return alignToAudio(meetingId, dedupe(all, seams), totalSeconds);
+}
+
+/**
+ * The transcript with its times put back on the local recording, or untouched
+ * if that fails. Timing is a refinement: a transcript with the model's own
+ * times is still a transcript, so nothing here may fail the stage that paid
+ * for it.
+ */
+async function alignToAudio(
+  meetingId: string,
+  segments: TranscriptSegment[],
+  totalSeconds: number,
+): Promise<TranscriptSegment[]> {
+  try {
+    const [speech, live] = await Promise.all([
+      readSpeechActivity(store.pcmPath(meetingId)),
+      store.readLive(meetingId),
+    ]);
+    const result = alignTranscript(segments, speech, live, { start: 0, end: totalSeconds });
+    console.log(
+      `[align] ${meetingId}: ${result.method}` +
+        (result.method === 'live' ? `, ${result.anchored} of ${segments.length} segments matched to live text` : ''),
+    );
+    return result.segments;
+  } catch (err) {
+    console.warn(`[align] kept the model's timings for ${meetingId}:`, err);
+    return segments;
+  }
 }
 
 /**
