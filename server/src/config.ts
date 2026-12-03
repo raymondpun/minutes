@@ -69,6 +69,11 @@ export function parseSpendLimit(raw: string | undefined, fallback: number, name 
   return Number(text);
 }
 
+function nonNegativeNumber(raw: string | undefined, fallback: number): number {
+  const n = Number(raw);
+  return raw !== undefined && raw.trim() !== '' && Number.isFinite(n) && n >= 0 ? n : fallback;
+}
+
 function positiveNumber(raw: string | undefined, fallback: number): number {
   const n = Number(raw);
   return raw !== undefined && raw.trim() !== '' && Number.isFinite(n) && n > 0 ? n : fallback;
@@ -242,6 +247,14 @@ export const config = {
     /** One upload request. Fixed: the web app sends pieces of exactly this size. */
     chunkBytes: 8 * 1024 * 1024,
     ffmpegPath: process.env.FFMPEG_PATH || 'ffmpeg',
+    /**
+     * Address space ffmpeg and ffprobe may use, through prlimit, so a file
+     * built to make a decoder allocate gigabytes is stopped rather than taking
+     * the instance -- and the live meetings on it -- down. Converting audio
+     * needs well under this. 0 turns the cap off: a node script standing in
+     * for ffmpeg in tests needs more than this to start.
+     */
+    memoryLimitBytes: Math.floor(nonNegativeNumber(process.env.FFMPEG_MEMORY_LIMIT_MB, 1024) * 1024 * 1024),
     ffprobePath: process.env.FFPROBE_PATH || 'ffprobe',
   },
 } as const;

@@ -89,6 +89,41 @@ const GUESSED_LENGTH = /Estimating duration from bitrate/i;
 /** ffprobe's JSON for one file is a few kilobytes; anything near this is not. */
 const PROBE_OUTPUT_LIMIT = 1024 * 1024;
 
+/**
+ * Largest picture either program may decode, in pixels: 4096 x 4096. A file
+ * can carry pictures as well as sound -- an mp3's cover art -- and a decoder
+ * allocates for whatever size the file claims. A 1.7 MB mp3 with a
+ * 15000 x 15000 PNG cover took each program to about 1.8 GB. Over this the
+ * picture is refused; the audio still converts.
+ */
+const MAX_PIXELS = String(4096 * 4096);
+
+/**
+ * prlimit, from util-linux, which node:22-slim has: caps the address space of
+ * the program it starts, then becomes that program (same pid, so a kill still
+ * reaches it). Looked up once; without it the programs run uncapped.
+ */
+let prlimitPath: string | null | undefined;
+function prlimit(): string | null {
+  if (prlimitPath !== undefined) return prlimitPath;
+  prlimitPath = null;
+  for (const folder of (process.env.PATH ?? '').split(path.delimiter).filter(Boolean)) {
+    const candidate = path.join(folder, 'prlimit');
+    try {
+      fs.accessSync(candidate, fs.constants.X_OK);
+      prlimitPath = candidate;
+      break;
+    } catch {
+      /* not here */
+    }
+  }
+  if (!prlimitPath) console.warn('[upload] prlimit not found: ffmpeg and ffprobe run without a memory cap');
+  return prlimitPath;
+}
+
+/** prlimit's exit status when it could not start the program it was given. */
+const NOT_STARTED = new Set([126, 127]);
+
 /** Kept for the server log only: it names paths, so it never reaches a client. */
 const STDERR_KEPT = 4_096;
 
@@ -111,10 +146,14 @@ function run(
   timeoutMs: number,
   stdout: (child: ReturnType<typeof spawn>) => Promise<void>,
 ): Promise<Finished & { timedOut: boolean }> {
+  const limit = config.upload.memoryLimitBytes;
+  const capper = limit > 0 ? prlimit() : null;
   return new Promise((resolve, reject) => {
     let child: ReturnType<typeof spawn>;
     try {
-      child = spawn(bin, args, { stdio: ['ignore', 'pipe', 'pipe'], shell: false });
+      child = capper
+        ? spawn(capper, [`--as=${limit}`, '--', bin, ...args], { stdio: ['ignore', 'pipe', 'pipe'], shell: false })
+        : spawn(bin, args, { stdio: ['ignore', 'pipe', 'pipe'], shell: false });
     } catch (err) {
       reject((err as NodeJS.ErrnoException).code === 'ENOENT' ? new FfmpegMissing() : err);
       return;
@@ -143,7 +182,10 @@ function run(
       clearTimeout(timer);
       void output.then(() => {
         if (failed !== undefined) reject(failed);
-        else resolve({ code, signal, stderr, timedOut });
+        // Through prlimit a missing program is an exit status, not ENOENT.
+        else if (capper && code !== null && NOT_STARTED.has(code) && /failed to execute/.test(stderr)) {
+          reject(new FfmpegMissing());
+        } else resolve({ code, signal, stderr, timedOut });
       });
     });
   });
@@ -178,6 +220,7 @@ export async function probe(file: string): Promise<Probe> {
       '-v', 'warning',
       '-protocol_whitelist', 'file',
       '-format_whitelist', DEMUXERS,
+      '-max_pixels', MAX_PIXELS,
       '-show_entries', 'format=format_name,duration:stream=codec_type,duration',
       '-of', 'json',
       fileUrl(file),
@@ -255,6 +298,7 @@ async function packetLength(file: string, demuxer: string): Promise<number | und
         '-v', 'error',
         '-protocol_whitelist', 'file',
         '-format_whitelist', DEMUXERS,
+        '-max_pixels', MAX_PIXELS,
         '-f', demuxer,
         '-select_streams', 'a:0',
         '-show_entries', 'packet=pts_time,duration_time',
@@ -315,6 +359,7 @@ export async function toPcm(
         // Input options: local files only, these demuxers only, this one.
         '-protocol_whitelist', 'file',
         '-format_whitelist', DEMUXERS,
+        '-max_pixels', MAX_PIXELS,
         '-f', found.demuxer,
         '-i', fileUrl(file),
         // Output: the first audio stream, as the microphone sends it.
