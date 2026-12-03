@@ -1439,6 +1439,9 @@ const wss = new WebSocketServer({ server, path: '/ws', maxPayload: MAX_FRAME_BYT
 
 // Chunk sizing lives in config.ts so it can be tested without booting a server.
 
+/** Statuses in which a microphone meeting's socket may write audio. */
+const RECORDING_STATUSES: ReadonlySet<MeetingStatus> = new Set(['setup', 'roll_call', 'recording', 'paused']);
+
 wss.on('connection', (ws: WebSocket, req) => {
   const url = new URL(req.url ?? '/', 'http://localhost');
   const requested = url.searchParams.get('meeting');
@@ -1479,7 +1482,16 @@ wss.on('connection', (ws: WebSocket, req) => {
 
   store
     .readMeta(meetingId)
-    .then(() => {
+    .then((meta) => {
+      // Only a microphone meeting that is being recorded takes audio. An
+      // upload's audio.pcm is the converted file, priced and agreed to as it
+      // is, and a finished meeting's recording is finished. `setup` too: the
+      // web app opens the socket, and starts sending, before it calls /start.
+      if (meta.source === 'upload' || !RECORDING_STATUSES.has(meta.status)) {
+        early = [];
+        ws.close(1008, 'meeting is not recording');
+        return;
+      }
       confirmed = true;
       const backlog = early;
       early = [];

@@ -407,6 +407,17 @@ export function registerUploadRoutes(app: Express, deps: UploadDeps): Uploads {
             await deps.archive(id);
             throw new HttpError(409, LOST_ON_RESTART, { receivedBytes: 0 });
           }
+          // What was priced is what will be processed: the audio must still be
+          // the length the offer was made on.
+          const priced = await audioMatchesOffer(id, meta);
+          if (priced !== true) {
+            const seconds = priced.actualSeconds;
+            const updated = await store.patchMeta(id, {
+              durationSeconds: seconds,
+              upload: meta.upload && { ...meta.upload, durationSeconds: seconds },
+            });
+            throw new HttpError(409, LENGTH_CHANGED, { meta: updated, ...(await priceUpload(updated)) });
+          }
           const { blockedBy } = await priceUpload(meta);
           if (blockedBy) throw new HttpError(409, BLOCKED[blockedBy]);
           // Nothing else writes this meeting's audio now: a websocket opened
@@ -535,6 +546,24 @@ export function registerUploadRoutes(app: Express, deps: UploadDeps): Uploads {
   }
 
   return { convert: convertToUploaded, sourceExists, startAgain };
+}
+
+const LENGTH_CHANGED =
+  'The recording is not the length it was priced on. Check the new price, then confirm again.';
+
+/**
+ * Whether the audio to be processed -- here, or in the bucket when this
+ * instance has none -- is the length the offer priced, to the sample.
+ */
+async function audioMatchesOffer(
+  id: string,
+  meta: MeetingMeta,
+): Promise<true | { actualSeconds: number }> {
+  const local = await store.pcmSize(id);
+  const actualSeconds = local > 0 ? pcmDurationSeconds(local) : await gcs.audioSeconds(id);
+  const priced = meta.upload?.durationSeconds ?? 0;
+  // A sample either way for rounding.
+  return Math.abs(actualSeconds - priced) * bytesPerSecond <= 2 ? true : { actualSeconds };
 }
 
 /**
