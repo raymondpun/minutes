@@ -126,7 +126,7 @@ gcloud storage buckets create gs://ray-minutes-app-recordings \
 ```
 
 Use the same region for the bucket and the service. **Vertex is configured
-separately** — see [Two locations, not one](#two-locations-not-one).
+separately** — see [Two locations, not one](#23-two-locations-not-one).
 
 ---
 

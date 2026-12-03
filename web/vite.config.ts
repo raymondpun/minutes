@@ -4,9 +4,10 @@ import react from '@vitejs/plugin-react';
 export default defineConfig({
   plugins: [react()],
   server: {
-    // Listen on all interfaces so a phone on the same wifi can reach the dev
-    // server. Note that getUserMedia needs a secure context: use a tunnel
-    // (cloudflared / ngrok) or deploy to Cloud Run to test on a real phone.
+    // Listen on all interfaces so a phone can reach the dev server. A phone's
+    // browser only gives the microphone to an HTTPS page, so use a private
+    // tunnel (see "Running locally" in the README). Not a public one: the app
+    // has no login yet, and anyone with the address could spend on it.
     host: true,
     port: 5173,
     proxy: {
