@@ -50,7 +50,7 @@ export function stageName(stage: SpendStage): string {
 export function retryFromText(from: FailedStage): string {
   switch (from) {
     case 'converting':
-      return 'Converts the uploaded file again. Nothing is spent: you will be asked to confirm before anything is processed.';
+      return 'Nothing is spent: you will be asked to confirm before anything is processed.';
     case 'transcribing':
       return 'Starts again from transcription.';
     case 'identifying':

@@ -1,5 +1,5 @@
 import { useCallback, useEffect, useRef, useState } from 'react';
-import { api, type CreateMeetingInput } from './lib/api';
+import { api, ApiError, type CreateMeetingInput } from './lib/api';
 import { startRecorder, type RecorderHandle } from './lib/recorder';
 import { Uplink } from './lib/uplink';
 import { ScreenLockGuard } from './lib/wakeLock';
@@ -12,7 +12,7 @@ import Upload from './screens/Upload';
 import ConfirmUpload from './screens/ConfirmUpload';
 import Processing from './screens/Processing';
 import AiCost from './components/AiCost';
-import { retryFromText, runBlocked, runCostText, usd } from './lib/spend';
+import { liveLimitText, retryFromText, runBlocked, runCostText, usd } from './lib/spend';
 import type {
   DigestBlock,
   LiveLine,
@@ -54,6 +54,8 @@ export default function App() {
   const [uploadFile, setUploadFile] = useState<File | null>(null);
   /** What processing the upload on screen can cost; its meta says which meeting. */
   const [uploadOffer, setUploadOffer] = useState<UploadOffer | null>(null);
+  /** Why the upload screen is asking for the file again, when the meeting itself does not say. */
+  const [uploadNotice, setUploadNotice] = useState<string | null>(null);
 
   const recorderRef = useRef<RecorderHandle | null>(null);
   const uplinkRef = useRef<Uplink | null>(null);
@@ -472,6 +474,7 @@ export default function App() {
   const openMeeting = async (id: string) => {
     setError(null);
     setUploadFile(null);
+    setUploadNotice(null);
     const next = await loadSnapshot(id);
     if (!next) return;
     // An upload that has not finished goes back to the upload, to carry on.
@@ -520,7 +523,13 @@ export default function App() {
       await api.retry(meta.id);
       await loadSnapshot(meta.id);
     } catch (err) {
-      setError(message(err));
+      // Converting again found the uploaded file gone: the server has put the
+      // meeting back to setup, and the upload screen asks for the file.
+      if (err instanceof ApiError && err.status === 409 && err.receivedBytes === 0) {
+        setUploadNotice(err.message);
+      } else {
+        setError(message(err));
+      }
       await loadSnapshot(meta.id, true);
     } finally {
       setBusy(false);
@@ -548,6 +557,7 @@ export default function App() {
     setSnapshot(null);
     setUploadFile(null);
     setUploadOffer(null);
+    setUploadNotice(null);
     setLiveLines([]);
     setDigest([]);
     setElapsed(0);
@@ -587,6 +597,7 @@ export default function App() {
             key={meta.id}
             meta={meta}
             initialFile={uploadFile}
+            notice={uploadNotice}
             onFinished={uploadFinished}
             onLeave={reset}
           />
@@ -812,15 +823,15 @@ function ReviewBody({
         </div>
         <div className="banner error">{meta.error ?? 'Unknown error'}</div>
         <p className="sub">
+          {/* Whether the uploaded file is still there is only known when Try
+              again asks for it, so this is worded to be true either way. */}
           {retry?.from === 'converting'
-            ? 'The uploaded file is still on the server, so this can be tried again.'
-            : !retry && meta.failedStage === 'converting'
-              ? 'The uploaded file is no longer on the server. Start a new meeting and upload the recording again.'
-              : retry && retry.from !== 'transcribing'
-                ? 'The work done so far is saved, so this can carry on from where it stopped.'
-                : retry || snapshot.audioAvailable
-                  ? 'The recording is still on the server, so nothing is lost — this can be retried.'
-                  : 'The recording is no longer available.'}
+            ? 'Try again converts the uploaded file again, if it is still on the server. If it is not, you will be asked to choose the same file again.'
+            : retry && retry.from !== 'transcribing'
+              ? 'The work done so far is saved, so this can carry on from where it stopped.'
+              : retry || snapshot.audioAvailable
+                ? 'The recording is still on the server, so nothing is lost — this can be retried.'
+                : 'The recording is no longer available.'}
         </p>
         {retry && (
           <div className="stack">
@@ -867,6 +878,7 @@ function ReviewBody({
           busy={busy}
           onConfirm={onConfirmSpeakers}
         />
+        {meta.liveLimit && <p className="hint">{liveLimitText(meta.liveLimit)}</p>}
         <AiCost usage={snapshot.usage} />
       </>
     );
@@ -903,6 +915,7 @@ function ReviewBody({
       <p className="sub" style={{ textAlign: 'center' }}>
         {meta.progress ?? 'Working…'}
       </p>
+      {meta.liveLimit && <div className="banner warn">{liveLimitText(meta.liveLimit)}</div>}
       <p className="hint" style={{ textAlign: 'center' }}>
         {meta.durationSeconds
           ? `${Math.round(meta.durationSeconds / 60)} minutes of audio. `
