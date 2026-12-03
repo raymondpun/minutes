@@ -1029,7 +1029,8 @@ async function restoreStrict(id: string): Promise<void> {
     await gcs.restoreMeeting(id, store.meetingDir(id));
   } catch (err) {
     console.error(`[archive] restore failed for ${id}:`, err);
-    throw new Error(SAVED_WORK_UNAVAILABLE);
+    // Written for the person (a 503 from a route, or a failed stage's reason).
+    throw new HttpError(503, SAVED_WORK_UNAVAILABLE);
   }
 }
 

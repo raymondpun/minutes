@@ -78,7 +78,15 @@ export const wrap =
       if (!res.headersSent) {
         res.status(status).json({
           ...(err instanceof HttpError ? err.extra : {}),
-          error: status === 404 ? 'Meeting not found' : message,
+          // Anything unexpected can name paths, buckets or the model's own
+          // words: it stays in the log. Errors written for the person are
+          // thrown with their own status.
+          error:
+            status === 404
+              ? 'Meeting not found'
+              : status === 500 && !(err instanceof HttpError)
+                ? 'Something went wrong on the server. Try again; if it keeps happening, the server log says why.'
+                : message,
         });
       }
     });
