@@ -702,7 +702,13 @@ async function replayLive(id: string): Promise<void> {
     send: () => {},
     rollCall: false,
     onLimit: (err) => {
-      limit ??= err.scope;
+      if (limit !== undefined) return;
+      limit = err.scope;
+      // At once, so the screen can say so while the rest of the replay is
+      // skipped, not only when the transcript starts.
+      void store
+        .patchMeta(id, { liveLimit: err.scope })
+        .catch((e) => console.warn(`[upload] could not record the live limit for ${id}:`, e));
     },
   });
 
