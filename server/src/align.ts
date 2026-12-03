@@ -486,13 +486,19 @@ function boundaryWarp(
   // (a failed chunk), a lone match is ambiguous: the same character said again
   // inside that stretch aligns at exactly the same cost, and a pin there
   // squeezed twenty seconds of transcript into the chunk before it.
-  const pinned = (w: number) => exact[w] === 1 && runLength(w) >= MIN_PIN_RUN;
-  const runLength = (w: number) => {
-    let run = 1;
-    for (let k = w - 1; k >= 0 && exact[k] && partner[k] === partner[k + 1]! - 1; k--) run++;
-    for (let k = w + 1; k < partner.length && exact[k] && partner[k] === partner[k - 1]! + 1; k++) run++;
-    return run;
-  };
+  //
+  // Run lengths in one pass: walking out from every word was quadratic in a
+  // long run, and four hours of the same words repeated blocked the server
+  // for seconds. A run is exact matches whose partners follow on one by one.
+  const runLength = new Int32Array(partner.length);
+  for (let from = 0, k = 1; k <= partner.length; k++) {
+    const continues =
+      k < partner.length && exact[k] === 1 && exact[k - 1] === 1 && partner[k] === partner[k - 1]! + 1;
+    if (continues) continue;
+    runLength.fill(k - from, from, k);
+    from = k;
+  }
+  const pinned = (w: number) => exact[w] === 1 && runLength[w]! >= MIN_PIN_RUN;
   const wordOf = new Int32Array(m).fill(-1);
   partner.forEach((j, w) => {
     if (j >= 0 && pinned(w)) wordOf[j] = w;
