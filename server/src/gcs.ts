@@ -90,6 +90,39 @@ export async function uploadAudioFromFile(
   return `gs://${config.gcsBucket}/${objectName}`;
 }
 
+/**
+ * Bring the archived recording back as the local raw PCM, streamed: the WAV
+ * header is skipped by the range read and the rest goes straight to disk, so a
+ * long recording is never held in memory. Through a temporary file renamed
+ * into place, so `pcmPath` is either absent or complete.
+ */
+export async function downloadAudioToFile(meetingId: string, pcmPath: string): Promise<number> {
+  if (!config.gcsBucket) throw new Error('GCS_BUCKET is not configured');
+  const tmp = `${pcmPath}.${process.pid}.${Date.now().toString(36)}.tmp`;
+  let bytes = 0;
+  try {
+    const source = client()
+      .bucket(config.gcsBucket)
+      .file(`meetings/${meetingId}/audio.wav`)
+      .createReadStream({ start: WAV_HEADER_BYTES });
+    async function* counted(input: AsyncIterable<Buffer>) {
+      for await (const chunk of input) {
+        bytes += chunk.length;
+        yield chunk;
+      }
+    }
+    await pipeline(source, counted, fs.createWriteStream(tmp));
+    // Never end mid-sample: a torn last sample would shift every one after it
+    // if anything were appended.
+    if (bytes % 2 === 1) await fsp.truncate(tmp, bytes - 1);
+    await fsp.rename(tmp, pcmPath);
+    return bytes - (bytes % 2);
+  } catch (err) {
+    await fsp.rm(tmp, { force: true }).catch(() => {});
+    throw err;
+  }
+}
+
 /** Called when retention is off -- the recording should not outlive its purpose. */
 export async function deleteAudio(meetingId: string): Promise<void> {
   if (!config.gcsBucket) return;

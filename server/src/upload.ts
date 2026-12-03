@@ -4,6 +4,7 @@ import { bytesPerSecond, config } from './config.js';
 import * as convert from './convert.js';
 import { liveReplayCeiling, priceRun } from './estimate.js';
 import { HttpError, requireStatus, TooManyRuns, wrap } from './http-errors.js';
+import * as gcs from './gcs.js';
 import { createLiveSession } from './live-session.js';
 import { ledger } from './spend.js';
 import * as store from './store.js';
@@ -46,18 +47,20 @@ export interface Uploads {
   convert: (id: string, found?: convert.Probe) => Promise<void>;
   /** Whether the uploaded file is still on this instance's disk. */
   sourceExists: (id: string) => Promise<boolean>;
+  /** Back to setup with nothing received, saying why; the meeting can be uploaded to again. */
+  startAgain: (id: string, why: string) => Promise<MeetingMeta>;
 }
 
-/** Why a conversion cannot be tried again. */
+/** Try again on a conversion whose file is no longer here. */
 export const UPLOAD_GONE =
-  'The uploaded file is no longer on the server, so it cannot be converted. Upload the recording again.';
+  'The uploaded file is no longer on the server, so it cannot be converted. Choose the same file again to upload it.';
 
 /**
  * The file kept until conversion, and the converted audio, are on this
  * instance's disk only. Cloud Run replaces instances (a deploy, scaling to
  * zero), and with them the disk; the meeting record survives in the bucket.
  */
-const LOST_ON_RESTART =
+export const LOST_ON_RESTART =
   'The server restarted before the recording was ready, and the file it had was lost with it. ' +
   'Choose the same file again to upload it.';
 
@@ -139,17 +142,32 @@ function priceUpload(meta: MeetingMeta) {
 }
 
 /**
- * Back to setup with nothing received, where the web app asks for the same
- * file again, saying why. For a file or converted audio this instance no
- * longer has.
+ * Whether the converted audio goes to the bucket before the person has
+ * agreed to anything, so an `uploaded` meeting survives the instance.
+ *
+ * Not with RETAIN_AUDIO_DAYS=0. That promises the audio is deleted as soon as
+ * the minutes exist, which the app does itself at drafting; deploy.sh sets no
+ * lifecycle rule then, so a recording that is never processed would stay in
+ * the bucket indefinitely. Without it a lost instance means uploading again.
+ * With any other setting the object, named audio.wav, is under the bucket's
+ * lifecycle rule like every recording, processed or not.
  */
-async function startAgain(id: string): Promise<MeetingMeta> {
+const archiveBeforeConsent = () => gcs.enabled() && config.retainAudioDays !== 0;
+
+/**
+ * Back to setup with nothing received, where the web app asks for the same
+ * file again, saying why. For a file or converted audio this server no
+ * longer has. Whatever is left of the old recording goes: a new upload
+ * replaces it.
+ */
+async function startAgain(id: string, why = LOST_ON_RESTART): Promise<MeetingMeta> {
   const meta = await store.readMeta(id);
-  await store.deleteUpload(id);
+  await store.deleteAudio(id);
+  await gcs.deleteAudio(id).catch((err) => console.warn(`[upload] could not delete archived audio of ${id}:`, err));
   return store.patchMeta(id, {
     status: 'setup',
     progress: undefined,
-    error: LOST_ON_RESTART,
+    error: why,
     failedStage: undefined,
     failedReason: undefined,
     upload: meta.upload && {
@@ -290,12 +308,13 @@ export function registerUploadRoutes(app: Express, deps: UploadDeps): Uploads {
         await deps.startRun(id, async () => {
           const meta = await store.readMeta(id);
           requireStatus(meta, 'process the recording of', ['uploaded']);
-          // The converted audio is on this instance's disk only. If Cloud Run
-          // has replaced the instance since, it is gone: back to setup, where
-          // the same file can be chosen again, rather than a paid run that
-          // fails at its first step.
-          if ((await store.pcmSize(id)) === 0) {
+          // If Cloud Run has replaced the instance since conversion, the local
+          // audio is gone. The bucket's copy is fetched by the run; without
+          // one, back to setup, where the same file can be chosen again,
+          // rather than a paid run that fails at its first step.
+          if ((await store.pcmSize(id)) === 0 && !(await archivedAudio(id))) {
             await startAgain(id);
+            await deps.archive(id);
             throw new HttpError(409, LOST_ON_RESTART, { receivedBytes: 0 });
           }
           const { blockedBy } = await priceUpload(meta);
@@ -361,7 +380,19 @@ export function registerUploadRoutes(app: Express, deps: UploadDeps): Uploads {
           .catch(() => {});
       });
 
-      const seconds = await store.recordedSeconds(id);
+      const bytes = await store.pcmSize(id);
+      if (archiveBeforeConsent()) {
+        // Before `uploaded`, so an uploaded meeting always has a copy that
+        // outlives this instance. Replaced, never reused: an object there is
+        // from an earlier file. A failure here is not the recording's fault;
+        // the meeting still works on this instance.
+        await store.patchMeta(id, { progress: 'Saving the recording' });
+        await gcs
+          .uploadAudioFromFile(id, store.pcmPath(id), bytes)
+          .catch((err) => console.warn(`[upload] could not archive the converted audio of ${id}:`, err));
+      }
+
+      const seconds = pcmDurationSeconds(bytes);
       const meta = await store.readMeta(id);
       await store.patchMeta(id, {
         status: 'uploaded',
@@ -381,9 +412,15 @@ export function registerUploadRoutes(app: Express, deps: UploadDeps): Uploads {
 
   async function replayThenTranscribe(id: string): Promise<void> {
     try {
+      if ((await store.pcmSize(id)) === 0) {
+        // Converted on an instance that has gone; the bucket has the audio.
+        await store.patchMeta(id, { progress: 'Fetching the recording' });
+        await gcs.downloadAudioToFile(id, store.pcmPath(id));
+      }
       await replayLive(id);
     } catch (err) {
-      // Live text is a convenience; the transcript is made from the file.
+      // Live text is a convenience; the transcript is made from the file, or
+      // from the bucket's copy if fetching it is what failed.
       console.error(`[upload] reading ${id} through the live steps failed; transcribing anyway:`, err);
     }
     try {
@@ -396,7 +433,22 @@ export function registerUploadRoutes(app: Express, deps: UploadDeps): Uploads {
     await deps.runTranscription(id);
   }
 
-  return { convert: convertToUploaded, sourceExists };
+  return { convert: convertToUploaded, sourceExists, startAgain };
+}
+
+/**
+ * Whether the bucket holds this meeting's audio. A check that fails is not a
+ * no: that would send the meeting back to setup and delete a recording that
+ * is there.
+ */
+async function archivedAudio(id: string): Promise<boolean> {
+  if (!gcs.enabled()) return false;
+  try {
+    return await gcs.audioExists(id);
+  } catch (err) {
+    console.warn(`[upload] could not check the archived audio of ${id}:`, err);
+    throw new HttpError(503, 'The saved recording could not be checked just now. Try again in a moment.');
+  }
 }
 
 /**

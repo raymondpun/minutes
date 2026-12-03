@@ -455,6 +455,14 @@ app.post(
       await notRunningElsewhere(id);
       await store.closePcm(id);
       const plan = await retryPlan(meta);
+      // The file to convert is gone (a restart): not a dead end, but back to
+      // setup, where the same meeting takes the file again.
+      if (plan.from === 'converting' && !(await uploads.sourceExists(id))) {
+        await uploads.startAgain(id, UPLOAD_GONE);
+        await archive(id);
+        res.status(409).json({ error: UPLOAD_GONE, receivedBytes: 0 });
+        return undefined;
+      }
       if (!plan.possible) {
         res.status(409).json({ error: plan.reason ?? NO_RECORDING });
         return undefined;
@@ -1002,16 +1010,10 @@ async function retryPlan(meta: MeetingMeta): Promise<{
   transcript: Awaited<ReturnType<typeof store.readTranscript>>;
   speakers: SpeakerIdentification[];
 }> {
-  // A file that never became audio: converting again needs the file.
+  // A file that never became audio. Always offered: with the file here it is
+  // converted again, and without it the meeting goes back to setup for it.
   if (meta.failedStage === 'converting') {
-    const possible = await uploads.sourceExists(meta.id);
-    return {
-      from: 'converting',
-      possible,
-      reason: possible ? undefined : UPLOAD_GONE,
-      transcript: [],
-      speakers: [],
-    };
+    return { from: 'converting', possible: true, transcript: [], speakers: [] };
   }
   // "Could not read" is not "none saved": taking an unreadable transcript for a
   // missing one would quietly pay to transcribe the meeting again.
