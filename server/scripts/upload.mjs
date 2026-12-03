@@ -20,6 +20,7 @@
 import { spawn, spawnSync } from 'node:child_process';
 import { createHash } from 'node:crypto';
 import fs from 'node:fs';
+import fsp from 'node:fs/promises';
 import net from 'node:net';
 import os from 'node:os';
 import path from 'node:path';
@@ -36,6 +37,10 @@ process.env.GOOGLE_CLOUD_LOCATION = 'global';
 process.env.MINUTES_IGNORE_DOTENV = '1';
 delete process.env.GCS_BUCKET;
 delete process.env.RETAIN_AUDIO_DAYS;
+// The fake ffprobe and ffmpeg are node scripts, which cannot start inside the
+// 1 GiB address-space cap; the real-ffmpeg section puts the default back.
+process.env.FFMPEG_MEMORY_LIMIT_MB = '0';
+delete process.env.UPLOAD_MIN_FREE_BYTES;
 for (const stage of ['LIVE', 'DIGEST', 'TRANSCRIBE', 'IDENTIFY', 'MINUTES']) delete process.env[`MODEL_${stage}`];
 for (const name of ['UPLOAD_MAX_BYTES', 'UPLOAD_MAX_SECONDS', 'SPEND_LIMIT_MEETING_USD', 'SPEND_LIMIT_MONTH_USD', 'SPEND_LIMIT_DAY_USD']) {
   delete process.env[name];
@@ -59,7 +64,7 @@ const FAKE_FFPROBE = `#!${process.execPath}
 const fs = require('node:fs');
 const args = process.argv.slice(2);
 const env = process.env;
-fs.appendFileSync(env.FAKE_LOG, JSON.stringify({ bin: 'ffprobe', pid: process.pid, args }) + '\\n');
+fs.appendFileSync(env.FAKE_LOG, JSON.stringify({ bin: 'ffprobe', pid: process.pid, t: Date.now(), args }) + '\\n');
 const mode = env.FAKE_PROBE_MODE || '';
 if (mode === 'fail') { process.stderr.write('Invalid data found when processing input\\n'); process.exit(1); }
 if (mode === 'hang') { setInterval(() => {}, 1e6); return; }
@@ -95,7 +100,8 @@ const FAKE_FFMPEG = `#!${process.execPath}
 const fs = require('node:fs');
 const args = process.argv.slice(2);
 const env = process.env;
-fs.appendFileSync(env.FAKE_LOG, JSON.stringify({ bin: 'ffmpeg', pid: process.pid, args }) + '\\n');
+fs.appendFileSync(env.FAKE_LOG, JSON.stringify({ bin: 'ffmpeg', pid: process.pid, t: Date.now(), args }) + '\\n');
+process.on('exit', () => fs.appendFileSync(env.FAKE_LOG, JSON.stringify({ bin: 'ffmpeg-exit', pid: process.pid, t: Date.now() }) + '\\n'));
 const mode = env.FAKE_FFMPEG_MODE || '';
 if (mode === 'fail') {
   process.stdout.write(Buffer.alloc(50000, 7), () => {
@@ -115,7 +121,7 @@ if (mode === 'hang') { process.stdout.write(Buffer.alloc(40000, 3)); setInterval
 if (mode === 'short') { process.stdout.write(Buffer.alloc(1000, 3), () => process.exit(0)); return; }
 const file = args[args.indexOf('-i') + 1].replace(/^file:/, '');
 const copy = () => fs.createReadStream(file).pipe(process.stdout);
-if (mode === 'slow') setTimeout(copy, 600);
+if (mode === 'slow') setTimeout(copy, Number(env.FAKE_SLOW_MS || 600));
 else copy();
 `;
 
@@ -145,6 +151,7 @@ const clearFakes = () =>
     FAKE_DURATION: undefined,
     FAKE_PACKETS: undefined,
     FAKE_GUESS: undefined,
+    FAKE_SLOW_MS: undefined,
   });
 const alive = (pid) => {
   try {
@@ -198,6 +205,8 @@ config.location = 'global';
 const LIMITS = { meetingUsd: 3.9, monthUsd: 13, dayUsd: 5 };
 const resetLimits = () => Object.assign(config.spend, LIMITS);
 resetLimits();
+const MIN_FREE_DEFAULT = config.upload.minFreeBytes;
+config.upload.minFreeBytes = 0;
 const UPLOAD_DEFAULTS = { ...config.upload };
 const resetUpload = () => Object.assign(config.upload, UPLOAD_DEFAULTS);
 const DIGEST_DEFAULT = config.digestIntervalSeconds;
@@ -348,6 +357,8 @@ const calls = [];
 let liveAnswer = (opts) => `words for ${opts.audioSeconds}s`;
 /** The transcript the stub returns for a call. */
 let transcriptFor = () => TRANSCRIPT;
+/** A summary call's answer; n counts the meeting's summary calls, this one included. */
+let digestAnswer = () => JSON.stringify(DIGEST);
 let liveInFlight = 0;
 let maxLiveInFlight = 0;
 function stubModel() {
@@ -357,6 +368,7 @@ function stubModel() {
       meta = metaOf(opts.meetingId);
     } catch {}
     const call = { label: opts.label, id: opts.meetingId, audioSeconds: opts.audioSeconds, meta };
+    if (opts.label.startsWith('digest')) call.prompt = (opts.parts ?? []).map((p) => p.text ?? '').join('');
     calls.push(call);
     if (opts.label === 'live-chunk') {
       liveInFlight++;
@@ -367,7 +379,7 @@ function stubModel() {
         liveInFlight--;
       }
     }
-    if (opts.label.startsWith('digest')) return JSON.stringify(DIGEST);
+    if (opts.label.startsWith('digest')) return digestAnswer(opts, calls.filter((c) => c.id === opts.meetingId && c.label.startsWith('digest')).length);
     if (opts.label.startsWith('transcribe')) return JSON.stringify({ segments: transcriptFor(opts) });
     if (opts.label === 'identify-speakers') return JSON.stringify(SPEAKERS_RAW);
     if (opts.label === 'draft-minutes') return JSON.stringify(MINUTES);
@@ -693,6 +705,7 @@ try {
       after('-format_whitelist')?.split(',').sort().join(',') === 'aac,flac,matroska,mov,mp3,ogg,wav',
       after('-format_whitelist'),
     );
+    check('ffprobe decodes no picture over 4096 x 4096 (-max_pixels 16777216)', after('-max_pixels') === '16777216', after('-max_pixels'));
     check('the browser\'s name for the file reaches no argument', !pa.some((a) => /meeting\.m4a/.test(a)));
 
     const offer = await api('GET', `/api/meetings/${id}/upload/offer`);
@@ -846,6 +859,7 @@ try {
       'ffmpeg: -format_whitelist of the accepted demuxers, before -i',
       after('-format_whitelist')?.split(',').sort().join(',') === 'aac,flac,matroska,mov,mp3,ogg,wav' && args.indexOf('-format_whitelist') < iAt,
     );
+    check('ffmpeg: -max_pixels 16777216 before -i', after('-max_pixels') === '16777216' && args.indexOf('-max_pixels') < iAt, after('-max_pixels'));
     check('ffmpeg: the input format named with -f, the one ffprobe found', args[iAt - 2] === '-f' && args[iAt - 1] === 'mov', args.slice(iAt - 2, iAt).join(' '));
     check('ffmpeg: the input is upload.src as one argument, file: protocol', args[iAt + 1] === `file:${srcOf(id)}`, args[iAt + 1]);
     check(
@@ -1401,6 +1415,19 @@ try {
     const noFfprobe = await within(convert.probe(input), 5_000);
     resetUpload();
     check('ffmpeg not found is FfmpegMissing', noFfmpeg.error instanceof convert.FfmpegMissing && tmpLeft().length === 0, String(noFfmpeg.error));
+    if (spawnSync('prlimit', ['--version'], { stdio: 'ignore' }).status === 0) {
+      // Through prlimit a missing program is its exit status 127, not ENOENT.
+      config.upload.memoryLimitBytes = 1024 * 1024 * 1024;
+      config.upload.ffmpegPath = path.join(dir, 'missing-ffmpeg');
+      config.upload.ffprobePath = path.join(dir, 'missing-ffprobe');
+      const capped = await within(convert.toPcm(input, found, dest), 5_000);
+      const cappedProbe = await within(convert.probe(input), 5_000);
+      resetUpload();
+      check('with the memory cap on, ffmpeg not found (prlimit exit 127) is FfmpegMissing', capped.error instanceof convert.FfmpegMissing, String(capped.error));
+      check('and so is ffprobe', cappedProbe.error instanceof convert.FfmpegMissing, String(cappedProbe.error));
+    } else {
+      out('  SKIPPED (prlimit not installed): the memory cap\'s missing-program check');
+    }
     check('ffprobe not found is FfmpegMissing', noFfprobe.error instanceof convert.FfmpegMissing, String(noFfprobe.error));
 
     shorten = { from: 30_000, to: 300 };
@@ -1459,6 +1486,7 @@ try {
       scan[scan.indexOf('-protocol_whitelist') + 1] === 'file' &&
         scan[scan.indexOf('-format_whitelist') + 1]?.split(',').sort().join(',') === 'aac,flac,matroska,mov,mp3,ogg,wav' &&
         scan[scan.indexOf('-f') + 1] === 'mov' &&
+        scan[scan.indexOf('-max_pixels') + 1] === '16777216' &&
         scan.at(-1) === `file:${input}`,
       scan.join(' '),
     );
@@ -1492,6 +1520,8 @@ try {
     } else {
       config.upload.ffmpegPath = 'ffmpeg';
       config.upload.ffprobePath = 'ffprobe';
+      // The default cap: these all run through prlimit, as in production.
+      config.upload.memoryLimitBytes = 1024 * 1024 * 1024;
       const dir = path.join(TMP, 'real');
       fs.mkdirSync(dir);
       const ff = (args) =>
@@ -1512,9 +1542,9 @@ try {
         ['ogg (opus)', 'a.ogg', [...SINE, '-c:a', 'libopus', 'a.ogg']],
         ['ogg (vorbis)', 'v.ogg', [...SINE, '-c:a', 'libvorbis', 'v.ogg']],
         ['webm (opus)', 'a.webm', [...SINE, '-c:a', 'libopus', 'a.webm']],
-        ['flac', 'a.flac', [...SINE, 'a.flac']],
         ['mp4 video with an audio track', 'v.mp4', [...VIDEO, ...SINE, '-c:v', 'mpeg4', '-c:a', 'aac', '-shortest', 'v.mp4']],
-        ['mkv video with an audio track', 'v.mkv', [...VIDEO, ...SINE, '-c:v', 'mpeg4', '-c:a', 'flac', '-shortest', 'v.mkv']],
+        // FLAC is checked on its own below (BUG-4).
+        ['mkv video with an audio track', 'v.mkv', [...VIDEO, ...SINE, '-c:v', 'mpeg4', '-c:a', 'libopus', '-shortest', 'v.mkv']],
       ];
       const asUpload = (name) => {
         const sub = fs.mkdtempSync(path.join(dir, 'm-'));
@@ -1606,6 +1636,68 @@ try {
           `ffprobe ${p.value?.durationSeconds?.toFixed(1)} s, converted ${decoded.toFixed(1)} s${c.error ? `, ${c.error.message}` : ''}`,
         );
       }
+
+      // BUG-4. Under the 1 GiB address-space cap, on a machine with many
+      // cores, ffmpeg's frame-threaded FLAC decoder can fail to allocate,
+      // drop frames and still exit 0: a recording silently cut short. Ten
+      // conversions of each must all be the whole 3 s.
+      {
+        const made = (await ff([...SINE, 'b.flac'])) ?? (await ff([...SINE, '-c:a', 'flac', 'b.mka']));
+        if (made) {
+          out(`  SKIPPED  FLAC under the cap: this ffmpeg could not make the files (${made.split('\n').at(-1)})`);
+        } else {
+          const sizes = [];
+          for (const name of ['b.flac', 'b.mka']) {
+            const src = asUpload(name);
+            const found = await within(convert.probe(src), 30_000);
+            for (let k = 0; k < 10 && found.value; k++) {
+              const dest = path.join(path.dirname(src), `audio${k}.pcm`);
+              const c = await within(convert.toPcm(src, found.value, dest), 60_000);
+              sizes.push(c.error ? `error: ${c.error.message.slice(0, 60)}` : fs.statSync(dest).size);
+            }
+            if (!found.value) sizes.push(`probe: ${String(found.error)}`);
+          }
+          const counts = {};
+          for (const size of sizes) counts[size] = (counts[size] ?? 0) + 1;
+          check(
+            `BUG-4 (FLAC cut short under the memory cap): 20 conversions of FLAC and FLAC-in-mkv are all the whole 3 s (${os.cpus().length} cores here)`,
+            sizes.length === 20 && sizes.every((size) => size === 96_000),
+            JSON.stringify(counts),
+          );
+        }
+      }
+
+      // The cap is really applied: too small for ffprobe even to start.
+      if (spawnSync('prlimit', ['--version'], { stdio: 'ignore' }).status === 0) {
+        config.upload.memoryLimitBytes = 8 * 1024 * 1024;
+        const starved = await within(convert.probe(asUpload('a.wav')), 30_000);
+        config.upload.memoryLimitBytes = 1024 * 1024 * 1024;
+        check('an 8 MiB cap stops ffprobe: the cap reaches the program', starved.error !== undefined, starved.value ? `accepted ${JSON.stringify(starved.value)}` : String(starved.error));
+      }
+
+      // A cover-art bomb: 3 s of sound with an 8000 x 8000 PNG cover.
+      // The picture first: -frames:v on the mp3 itself would end the whole file.
+      const bomb =
+        (await ff(['-f', 'lavfi', '-i', 'color=c=red:s=8000x8000', '-frames:v', '1', 'cover.png'])) ??
+        (await ff([
+          '-f', 'lavfi', '-i', 'sine=frequency=440:duration=3', '-i', 'cover.png',
+          '-map', '0:a', '-map', '1:v', '-c:a', 'libmp3lame', '-c:v', 'copy',
+          '-disposition:v', 'attached_pic', '-id3v2_version', '3', 'cover.mp3',
+        ]));
+      if (bomb) {
+        out(`  SKIPPED  cover-art bomb: this ffmpeg could not make one (${bomb.split('\n').at(-1)})`);
+      } else {
+        const src = asUpload('cover.mp3');
+        const p = await within(convert.probe(src), 30_000);
+        const dest = path.join(path.dirname(src), 'audio.pcm');
+        const c = p.value ? await within(convert.toPcm(src, p.value, dest), 60_000) : {};
+        const bytes = fs.existsSync(dest) ? fs.statSync(dest).size : 0;
+        check(
+          'an mp3 with an 8000 x 8000 cover is accepted and converts under the 1 GiB cap',
+          p.value?.demuxer === 'mp3' && !c.error && !c.timedOut && Math.abs(bytes - 96_000) <= 3_200,
+          p.value ? `${bytes} bytes${c.error ? `, ${c.error.message}` : ''}` : String(p.error),
+        );
+      }
       resetUpload();
     }
   }
@@ -1655,6 +1747,7 @@ try {
     await expect('at 1.5 s from any segment: ±6 s instead', 'at=16', 10, 22);
     await expect('at rounded to the second before a segment starting at .4', 'at=100', 99.4, 104);
     await expect('a 60 s segment is capped at 30 s from the clip start', 'at=20', 19, 49);
+    await expect('a quote late in a long segment: the clip starts just before it, so contains it', 'at=70', 69, 81);
     await expect('a segment near 0 starts the clip at 0, not before', 'at=0', 0, 4);
     await expect('two overlapping segments: the one starting nearest at', 'at=151.2', 150, 157);
     await expect('containing beats nearby', 'at=150', 149, 153);
@@ -1725,6 +1818,505 @@ try {
     );
   }
 
+  /* ---------------------------------------------------- review fixes --- */
+
+  section('18. One conversion at a time, free space, sockets, Try again\'s slot, consent, summaries');
+  {
+    const seedMeta = (sid, meta, files = {}) => {
+      fs.mkdirSync(meetingDir(sid), { recursive: true });
+      fs.writeFileSync(
+        path.join(meetingDir(sid), 'meta.json'),
+        JSON.stringify({
+          id: sid, title: 'Seeded', body: '', location: '', date: '2026-12-02', expectedAttendees: [], apologies: [], agenda: [], pauses: [],
+          createdAt: '2026-12-02T09:00:00.000Z',
+          ...meta,
+        }),
+      );
+      for (const [name, contents] of Object.entries(files)) fs.writeFileSync(path.join(meetingDir(sid), name), contents);
+    };
+    const finish = (id) => api('POST', `/api/meetings/${id}/upload/finish`);
+    const ready = async (bytes) => {
+      const id = await createUpload();
+      await sendAll(id, bytes);
+      return id;
+    };
+    /** A meeting whose conversion failed, with its file still here. */
+    const failedConversion = async (bytes) => {
+      const id = await ready(bytes);
+      setFake({ FAKE_FFMPEG_MODE: 'fail' });
+      await finish(id);
+      await converted(id);
+      clearFakes();
+      return id;
+    };
+    /** ffmpeg runs since `mark`: when each started and exited. */
+    const ffmpegRuns = (mark) => {
+      const since = fakeCalls().slice(mark);
+      return since
+        .filter((c) => c.bin === 'ffmpeg')
+        .map((c) => ({ start: c.t, end: since.find((e) => e.bin === 'ffmpeg-exit' && e.pid === c.pid)?.t, input: c.args[c.args.indexOf('-i') + 1] }));
+    };
+    const ranFor = (mark, id) => fakeCalls().slice(mark).some((c) => c.bin === 'ffmpeg' && c.args.includes(`file:${srcOf(id)}`));
+
+    // --- Conversions never overlap.
+    {
+      const a = await ready(audioBytes(3));
+      const b = await ready(audioBytes(3));
+      setFake({ FAKE_FFMPEG_MODE: 'slow', FAKE_SLOW_MS: '700' });
+      const mark = fakeMark();
+      const [fa, fb] = await Promise.all([finish(a), finish(b)]);
+      await converted(a);
+      await converted(b);
+      clearFakes();
+      const runs = ffmpegRuns(mark).sort((x, y) => x.start - y.start);
+      check('two finishes at once: both 202, both converted', fa.status === 202 && fb.status === 202 && metaOf(a).status === 'uploaded' && metaOf(b).status === 'uploaded', `${fa.status} ${fb.status}`);
+      check(
+        'and the two ffmpeg runs never overlap',
+        runs.length === 2 && runs[0].end !== undefined && runs[1].start >= runs[0].end,
+        JSON.stringify(runs.map((r) => [r.start - runs[0].start, (r.end ?? NaN) - runs[0].start])),
+      );
+      const probes = fakeCalls().slice(mark).filter((c) => c.bin === 'ffprobe');
+      check(
+        'nor does ffprobe run while ffmpeg does',
+        probes.every((p) => !runs.some((r) => r.end !== undefined && p.t > r.start && p.t < r.end)),
+        JSON.stringify(probes.map((p) => p.t - runs[0].start)),
+      );
+    }
+
+    // --- A conversion waiting for its turn says so.
+    {
+      const waiting = await failedConversion(audioBytes(3));
+      const busy = await ready(audioBytes(3));
+      setFake({ FAKE_FFMPEG_MODE: 'slow', FAKE_SLOW_MS: '1500' });
+      const mark = fakeMark();
+      await finish(busy);
+      await until(() => ranFor(mark, busy), 5_000);
+      const r = await api('POST', `/api/meetings/${waiting}/retry`);
+      const said = await until(() => metaOf(waiting).progress === 'Waiting for another recording to finish converting', 1_000);
+      await converted(busy);
+      await converted(waiting);
+      clearFakes();
+      const runs = ffmpegRuns(mark);
+      const first = runs.find((x) => x.input === `file:${srcOf(busy)}`);
+      const second = runs.find((x) => x.input === `file:${srcOf(waiting)}`);
+      check('Try again while another converts: 200, and its progress says it is waiting', r.status === 200 && said, `${r.status} ${metaOf(waiting).progress ?? metaOf(waiting).status}`);
+      check('it converts once the other has finished', metaOf(waiting).status === 'uploaded' && first?.end !== undefined && second?.start >= first.end, JSON.stringify({ first, second }));
+    }
+
+    // --- finish waits its turn for up to 20 s (shortened here), then 503.
+    {
+      const busy = await ready(audioBytes(3));
+      const late = await ready(audioBytes(3));
+      setFake({ FAKE_FFMPEG_MODE: 'slow', FAKE_SLOW_MS: '3000' });
+      const mark = fakeMark();
+      await finish(busy);
+      await until(() => ranFor(mark, busy), 5_000);
+      shorten = { from: 20_000, to: 300 };
+      const started = Date.now();
+      const r = await finish(late);
+      shorten = null;
+      check(
+        'finish while another conversion holds the turn past the wait: 503, saying so',
+        r.status === 503 && /Another recording is being converted/.test(r.body?.error) && Date.now() - started < 3_000,
+        `${short(r)} after ${Date.now() - started} ms`,
+      );
+      check('and that meeting is untouched, still in setup with its file', metaOf(late).status === 'setup' && fs.existsSync(srcOf(late)));
+      await converted(busy);
+      clearFakes();
+      const again = await finish(late);
+      await converted(late);
+      check('finish again afterwards converts it', again.status === 202 && metaOf(late).status === 'uploaded', `${again.status} ${metaOf(late).status}`);
+    }
+
+    // --- Free space kept back (UPLOAD_MIN_FREE_BYTES).
+    {
+      check('UPLOAD_MIN_FREE_BYTES defaults to 500 MB', MIN_FREE_DEFAULT === 500_000_000, String(MIN_FREE_DEFAULT));
+      const stats = fs.statfsSync(DATA);
+      const tooMuch = stats.bavail * stats.bsize + 1e12;
+      const id = await createUpload();
+      config.upload.minFreeBytes = tooMuch;
+      const p = await put(id, 0, 64_000, audioBytes(2));
+      config.upload.minFreeBytes = 0;
+      check('a piece that would leave less free than kept back: 507, saying so', p.status === 507 && /free space/.test(p.body?.error), short(p));
+      check('and nothing was written', !fs.existsSync(srcOf(id)) && metaOf(id).upload === undefined);
+      await sendAll(id, audioBytes(2));
+      config.upload.minFreeBytes = tooMuch;
+      const mark = fakeMark();
+      const f = await finish(id);
+      config.upload.minFreeBytes = 0;
+      check('finish with no room to convert: 507, saying so', f.status === 507 && /free space to convert/.test(f.body?.error), short(f));
+      check('and no ffmpeg run, the meeting still in setup with its file', fakeSince(mark, 'ffmpeg').length === 0 && metaOf(id).status === 'setup' && fs.existsSync(srcOf(id)));
+
+      const ran = await failedConversion(audioBytes(3));
+      config.upload.minFreeBytes = tooMuch;
+      const mark2 = fakeMark();
+      const r = await api('POST', `/api/meetings/${ran}/retry`);
+      await converted(ran);
+      config.upload.minFreeBytes = 0;
+      const m = metaOf(ran);
+      check(
+        'space run out at the start of a conversion: failed at converting with the 507\'s words',
+        r.status === 200 && m.status === 'failed' && m.failedStage === 'converting' && /free space to convert/.test(m.error) && fakeSince(mark2, 'ffmpeg').length === 0,
+        `${r.status} ${m.status} ${m.failedStage} ${m.error}`,
+      );
+      const offer = (await api('GET', `/api/meetings/${ran}`)).body.retry;
+      check('Try again is still free', offer?.from === 'converting' && offer.maxUsd === 0, JSON.stringify(offer));
+      const again = await api('POST', `/api/meetings/${ran}/retry`);
+      await converted(ran);
+      check('and with room again it converts', again.status === 200 && metaOf(ran).status === 'uploaded' && callsOf(ran).length === 0, `${again.status} ${metaOf(ran).status}`);
+    }
+
+    // --- A piece is judged from its headers, before its body is read.
+    {
+      const { id } = { id: await createUpload() };
+      await put(id, 0, 64_000, audioBytes(1));
+      /** Send only a request's headers, and read the answer. */
+      const headersOnly = (target, headers) =>
+        new Promise((resolve) => {
+          const sock = net.connect(config.port, '127.0.0.1');
+          let text = '';
+          const done = (result) => {
+            sock.destroy();
+            resolve(result);
+          };
+          const timer = realSetTimeout(() => done({ timedOut: true }), 3_000);
+          sock.on('data', (d) => {
+            text += d.toString('latin1');
+            const end = text.indexOf('\r\n\r\n');
+            if (end === -1) return;
+            clearTimeout(timer);
+            const [statusLine, ...lines] = text.slice(0, end).split('\r\n');
+            const h = Object.fromEntries(lines.map((l) => [l.slice(0, l.indexOf(':')).toLowerCase(), l.slice(l.indexOf(':') + 1).trim()]));
+            done({ status: Number(statusLine.split(' ')[1]), headers: h });
+          });
+          sock.on('error', () => done({ error: true }));
+          sock.write(
+            `PUT ${target} HTTP/1.1\r\nHost: 127.0.0.1\r\nContent-Type: application/octet-stream\r\n` +
+              Object.entries(headers).map(([k, v]) => `${k}: ${v}\r\n`).join('') +
+              '\r\n',
+          );
+        });
+      const target = (offset) => `/api/meetings/${id}/upload?offset=${offset}&total=64000&name=x`;
+      const noLength = await headersOnly(target(32_000), { 'Transfer-Encoding': 'chunked' });
+      check('no Content-Length: 411 before the body is sent, closing the connection', noLength.status === 411 && noLength.headers?.connection === 'close', JSON.stringify(noLength));
+      const tooBig = await headersOnly(target(32_000), { 'Content-Length': String(8 * 1024 * 1024 + 1) });
+      check('a declared 8 MiB + 1: 413 before the body is sent, closing the connection', tooBig.status === 413 && tooBig.headers?.connection === 'close', JSON.stringify(tooBig));
+      const wrong = await headersOnly(target(0), { 'Content-Length': '32000' });
+      check('a wrong offset: 409 before the body is sent, closing the connection', wrong.status === 409 && wrong.headers?.connection === 'close', JSON.stringify(wrong));
+      const okPiece = await put(id, 32_000, 64_000, audioBytes(1));
+      check('and the right piece afterwards is still taken', okPiece.status === 200 && okPiece.body.receivedBytes === 64_000, short(okPiece));
+    }
+
+    // --- The microphone socket: only a microphone meeting being recorded.
+    {
+      const { WebSocket } = await import('ws');
+      const trySocket = async (sid) => {
+        const ws = new WebSocket(`ws://127.0.0.1:${config.port}/ws?meeting=${sid}`);
+        const events = [];
+        let closed = null;
+        ws.on('message', (d) => events.push(JSON.parse(d.toString())));
+        ws.on('close', (code) => (closed = code));
+        ws.on('error', () => {});
+        await until(() => ws.readyState !== WebSocket.CONNECTING, 3_000);
+        if (ws.readyState === WebSocket.OPEN) ws.send(Buffer.alloc(32_000, 5));
+        await until(() => closed !== null || events.some((e) => e.type === 'chunk_ack'), 3_000);
+        ws.close();
+        return { closed, events };
+      };
+      const upload = await createUpload();
+      const u = await trySocket(upload);
+      check('an upload meeting\'s socket is closed 1008, and nothing is written', u.closed === 1008 && !fs.existsSync(pcmOf(upload)), `${u.closed} ${u.events.map((e) => e.type)}`);
+      for (const status of ['complete', 'failed', 'transcribing', 'awaiting_speakers']) {
+        const sid = `2026-12-02-ws${status.slice(0, 5)}`;
+        seedMeta(sid, { status, source: 'microphone' }, { 'audio.pcm': audioBytes(1) });
+        const r = await trySocket(sid);
+        check(`a microphone meeting that is ${status}: closed 1008, its recording untouched`, r.closed === 1008 && fs.statSync(pcmOf(sid)).size === 32_000, `${r.closed} ${fs.statSync(pcmOf(sid)).size}`);
+      }
+      const mic = (await api('POST', '/api/meetings', {})).body.id;
+      const m = await trySocket(mic);
+      check('a microphone meeting in setup still takes audio: acked and written', m.events.some((e) => e.type === 'chunk_ack') && m.closed !== 1008 && fs.statSync(pcmOf(mic)).size === 32_000, `${m.closed} ${m.events.map((e) => e.type)}`);
+    }
+
+    // --- process: what was priced is what is processed.
+    {
+      const { id } = await uploaded(audioBytes(10));
+      fs.appendFileSync(pcmOf(id), audioBytes(1));
+      const r = await api('POST', `/api/meetings/${id}/upload/process`, { consent: true });
+      check(
+        'the audio no longer the offer\'s length: 409 with the new meta and price',
+        r.status === 409 && /not the length it was priced on/.test(r.body?.error) && r.body.meta?.upload?.durationSeconds === 11 && r.body.maxUsd > 0 && r.body.blockedBy === null,
+        short(r),
+      );
+      check('nothing started: still uploaded, no model call', metaOf(id).status === 'uploaded' && callsOf(id).length === 0);
+      const again = await api('POST', `/api/meetings/${id}/upload/process`, { consent: true });
+      await settledRun(id);
+      check('confirmed again on the new price, it runs', again.status === 200 && metaOf(id).status === 'complete', `${short(again)} ${metaOf(id).status}`);
+    }
+
+    // --- consentedAt.
+    {
+      const { id } = await uploaded(audioBytes(5));
+      const before = Date.now();
+      const p = await api('POST', `/api/meetings/${id}/upload/process`, { consent: true });
+      await settledRun(id);
+      check('process records when consent was given', p.status === 200 && Date.parse(p.body.consentedAt) >= before - 1_000 && metaOf(id).consentedAt === p.body.consentedAt, String(p.body?.consentedAt));
+      const re = await api('POST', `/api/meetings/${id}/retranscribe`);
+      await settledRun(id);
+      check('a consented upload can be re-processed', re.status === 200, short(re));
+
+      const fin = 'audio.pcm';
+      void fin;
+      const S = '2026-12-02-consent1';
+      seedMeta(S, { status: 'setup', source: 'upload', consentedAt: '2026-12-01T00:00:00.000Z', upload: { fileName: 'a', totalBytes: 96_000, receivedBytes: 96_000 } }, { 'upload.src': audioBytes(3) });
+      const f = await finish(S);
+      await converted(S);
+      check('finish of a new file clears an earlier consent', f.status === 202 && f.body.consentedAt === undefined && metaOf(S).consentedAt === undefined, JSON.stringify(f.body?.consentedAt));
+
+      const R = '2026-12-02-consent2';
+      seedMeta(R, { status: 'uploaded', source: 'upload', consentedAt: '2026-12-01T00:00:00.000Z', upload: { fileName: 'a', totalBytes: 96_000, receivedBytes: 96_000, durationSeconds: 3 } });
+      const lost = await api('POST', `/api/meetings/${R}/upload/process`, { consent: true });
+      check('a reset to setup clears it too', lost.status === 409 && metaOf(R).status === 'setup' && metaOf(R).consentedAt === undefined, `${lost.status} ${metaOf(R).status} ${metaOf(R).consentedAt}`);
+
+      const U = '2026-12-02-consent3';
+      seedMeta(U, { status: 'complete', source: 'upload', upload: { fileName: 'a', totalBytes: 96_000, receivedBytes: 96_000, durationSeconds: 3 } }, { 'audio.pcm': audioBytes(3) });
+      const ru = await api('POST', `/api/meetings/${U}/retranscribe`);
+      check('re-processing an upload nobody confirmed: 409, nothing paid', ru.status === 409 && /not been confirmed/.test(ru.body?.error) && callsOf(U).length === 0, short(ru));
+      const failed = await failedConversion(audioBytes(3));
+      fs.writeFileSync(pcmOf(failed), audioBytes(3));
+      const rf = await api('POST', `/api/meetings/${failed}/retranscribe`);
+      check('re-processing a failed conversion: 409, nothing paid', rf.status === 409 && /not been confirmed/.test(rf.body?.error) && callsOf(failed).length === 0 && metaOf(failed).status === 'failed', short(rf));
+    }
+
+    // --- Try again takes its slot from its plan.
+    {
+      const hold = deferred();
+      liveAnswer = async () => {
+        await hold.promise;
+        return 'held';
+      };
+      const a = await uploaded(audioBytes(25));
+      const b = await uploaded(audioBytes(25));
+      await api('POST', `/api/meetings/${a.id}/upload/process`, { consent: true });
+      await api('POST', `/api/meetings/${b.id}/upload/process`, { consent: true });
+      await until(() => callsOf(a.id, 'live-chunk').length > 0 && callsOf(b.id, 'live-chunk').length > 0);
+      const F = '2026-12-02-slots001';
+      seedMeta(F, { status: 'failed', failedStage: 'transcribing', error: 'model said no' }, { 'audio.pcm': audioBytes(2) });
+      const r = await api('POST', `/api/meetings/${F}/retry`);
+      check(
+        'Try again at a paid stage while both slots are held: 409, the cap named, nothing started',
+        r.status === 409 && /already being processed on this server/.test(r.body?.error) && metaOf(F).status === 'failed' && callsOf(F).length === 0,
+        short(r),
+      );
+      const C = await failedConversion(audioBytes(3));
+      const rc = await api('POST', `/api/meetings/${C}/retry`);
+      await converted(C);
+      check('Try again of a conversion meanwhile takes no slot: converted', rc.status === 200 && metaOf(C).status === 'uploaded', `${rc.status} ${metaOf(C).status}`);
+      hold.resolve();
+      await settledRun(a.id);
+      await settledRun(b.id);
+      liveAnswer = (opts) => `words for ${opts.audioSeconds}s`;
+
+      // Every early answer gives back what it took.
+      const N = '2026-12-02-slots002';
+      seedMeta(N, { status: 'failed', failedStage: 'transcribing', error: 'gone' });
+      const W = '2026-12-02-slots003';
+      seedMeta(W, { status: 'complete' });
+      const G = await failedConversion(audioBytes(3));
+      fs.rmSync(srcOf(G));
+      const early = [];
+      for (let k = 0; k < 3; k++) early.push((await api('POST', `/api/meetings/${N}/retry`)).status);
+      for (let k = 0; k < 2; k++) early.push((await api('POST', `/api/meetings/${W}/retry`)).status);
+      early.push((await api('POST', `/api/meetings/${G}/retry`)).status);
+      const hold2 = deferred();
+      liveAnswer = async () => {
+        await hold2.promise;
+        return 'held';
+      };
+      const c = await uploaded(audioBytes(25));
+      const d = await uploaded(audioBytes(25));
+      const e = await uploaded(audioBytes(25));
+      const pc = await api('POST', `/api/meetings/${c.id}/upload/process`, { consent: true });
+      const pd = await api('POST', `/api/meetings/${d.id}/upload/process`, { consent: true });
+      const pe = await api('POST', `/api/meetings/${e.id}/upload/process`, { consent: true });
+      check(
+        'after six refused Try agains (no recording, wrong status, file gone), both slots are still free',
+        early.every((s) => s === 409) && pc.status === 200 && pd.status === 200 && pe.status === 429,
+        `${early.join(',')}; then ${pc.status} ${pd.status} ${pe.status}`,
+      );
+      hold2.resolve();
+      await settledRun(c.id);
+      await settledRun(d.id);
+      liveAnswer = (opts) => `words for ${opts.audioSeconds}s`;
+    }
+
+    // --- Summaries: bounded in number, input and headings.
+    {
+      // A summary that fails waits a whole interval before trying again.
+      config.digestIntervalSeconds = 60;
+      digestAnswer = () => {
+        throw Object.assign(new Error('summary refused'), { status: 400 });
+      };
+      const SECONDS = 300;
+      const { id } = await uploaded(audioBytes(SECONDS));
+      await api('POST', `/api/meetings/${id}/upload/process`, { consent: true });
+      await settledRun(id);
+      const tries = callsOf(id, /^digest/).length;
+      check(
+        'failing summaries are tried at most once an interval: no more than floor(length / interval) + 1',
+        tries >= 1 && tries <= Math.floor(SECONDS / 60) + 1,
+        `${tries} tries over ${SECONDS} s with 20 s chunks`,
+      );
+      check('and the meeting still completes', metaOf(id).status === 'complete');
+
+      // Live text is cut to 16 KiB a chunk; a summary is sent at most 64 KiB of
+      // it; headings are passed on cut to 200 characters.
+      liveAnswer = (_opts, n) => (n % 2 ? 'x'.repeat(40_000) : '字'.repeat(10_000));
+      let n = 0;
+      digestAnswer = () => {
+        n++;
+        if (n <= 5) throw Object.assign(new Error('summary refused'), { status: 400 });
+        return JSON.stringify({ ...DIGEST, heading: 'H'.repeat(1_000) });
+      };
+      config.digestIntervalSeconds = 20;
+      const { id: big } = await uploaded(audioBytes(240));
+      await api('POST', `/api/meetings/${big}/upload/process`, { consent: true });
+      await settledRun(big);
+      const lines = jsonl(big, 'live.jsonl');
+      check(
+        'live text kept from one chunk is at most 16 KiB, never cut mid-character',
+        lines.length > 0 && lines.every((l) => Buffer.byteLength(l.text) <= 16 * 1024 && !l.text.includes('�')),
+        lines.map((l) => Buffer.byteLength(l.text)).join(','),
+      );
+      const prompts = callsOf(big, /^digest/).map((c) => Buffer.byteLength(c.prompt ?? ''));
+      check(
+        'a summary is sent at most 64 KiB of live text, even after failed ones kept theirs',
+        prompts.length > 6 && Math.max(...prompts) <= 64 * 1024 + 8 * 1024,
+        prompts.join(','),
+      );
+      const headingsSent = callsOf(big, /^digest/)
+        .slice(6)
+        .map((c) => Math.max(0, ...(c.prompt.match(/H+/g) ?? []).map((h) => h.length)));
+      check('a heading is passed on to later summaries cut to 200 characters', headingsSent.length > 0 && headingsSent.every((len) => len > 0 && len <= 200), headingsSent.join(','));
+      liveAnswer = (opts) => `words for ${opts.audioSeconds}s`;
+      digestAnswer = () => JSON.stringify(DIGEST);
+      config.digestIntervalSeconds = DIGEST_DEFAULT;
+    }
+
+    // --- The live limit is written as soon as it is hit.
+    {
+      const { id } = await uploaded(audioBytes(120));
+      const writes = [];
+      const realRename = fsp.rename;
+      const metaFile = path.join(meetingDir(id), 'meta.json');
+      fsp.rename = async function (from, to, ...rest) {
+        if (to === metaFile) {
+          try {
+            writes.push(JSON.parse(fs.readFileSync(from, 'utf8')));
+          } catch {}
+        }
+        return realRename.call(this, from, to, ...rest);
+      };
+      liveAnswer = (opts, n) => {
+        if (n >= 3) throw new SpendLimitError('live', 'SPEND_LIMIT_MEETING_USD', { spent: 1, held: 0, needed: 1, limit: 1 });
+        return `words for ${opts.audioSeconds}s`;
+      };
+      await api('POST', `/api/meetings/${id}/upload/process`, { consent: true });
+      await settledRun(id);
+      fsp.rename = realRename;
+      liveAnswer = (opts) => `words for ${opts.audioSeconds}s`;
+      const first = writes.find((w) => w.liveLimit);
+      check(
+        'liveLimit is saved when the limit is hit, before the replay writes its progress past that chunk',
+        first !== undefined && first.upload?.replayedSeconds === 40,
+        first ? `first saved with replayedSeconds ${first.upload?.replayedSeconds}` : 'never saved',
+      );
+      check('and the meeting still completes with it', metaOf(id).status === 'complete' && metaOf(id).liveLimit === 'live');
+    }
+
+    // --- An unexpected error is answered with a generic message.
+    {
+      const X = '2026-12-02-err50001';
+      fs.mkdirSync(path.join(meetingDir(X), 'meta.json'), { recursive: true });
+      const r = await api('GET', `/api/meetings/${X}`);
+      check(
+        'a 500 says something generic, never a path or the error\'s own words',
+        r.status === 500 && /Something went wrong on the server/.test(r.body?.error) && !r.text.includes(DATA) && !/EISDIR/.test(r.text),
+        short(r),
+      );
+    }
+
+    // --- Alignment of a long run of the same words finishes promptly.
+    {
+      const { alignTranscript } = await import('../dist/align.js');
+      // Eight hours at four words a second: about 0.5 s with run lengths in one pass,
+      // about 11 s walking out from every word as before (measured on 16 cores).
+      const HOURS = 8;
+      const total = HOURS * 3_600;
+      const segments = [];
+      for (let t = 0; t < total; t += 10) segments.push({ start: t, end: t + 10, speaker: 'Speaker 1', text: Array(40).fill('go').join(' ') });
+      const live = [];
+      for (let t = 0; t < total; t += 60) live.push({ start: t, end: t + 60, text: Array(240).fill('go').join(' ') });
+      const started = Date.now();
+      const result = alignTranscript(segments, [{ start: 0, end: total }], live, { start: 0, end: total });
+      const took = Date.now() - started;
+      check(
+        `eight hours of one repeated word aligns in under 4 s`,
+        result.segments.length === segments.length && took < 4_000,
+        `${took} ms, ${result.method}`,
+      );
+    }
+
+    // --- What the live steps reserve stays under liveReplayCeiling when summaries fail.
+    {
+      config.spend.meetingUsd = 1_000;
+      config.spend.monthUsd = 10_000;
+      config.spend.dayUsd = 10_000;
+      config.digestIntervalSeconds = 60;
+      const SECONDS = 420;
+      const { id } = await uploaded(audioBytes(SECONDS));
+      const l = spend.ledger();
+      const reserved = {};
+      const realReserve = l.reserve.bind(l);
+      l.reserve = (op) => {
+        if (op.meetingId === id) reserved[op.stage] = (reserved[op.stage] ?? 0) + op.nano;
+        return realReserve(op);
+      };
+      const attempts = new Map();
+      const ok = (text) => ({ text, candidates: [{ finishReason: 'STOP' }], usageMetadata: { promptTokenCount: 1_000, candidatesTokenCount: 200, totalTokenCount: 1_200 } });
+      __setGeneratorForTests(undefined);
+      ai.models.generateContent = async (req) => {
+        const key = createHash('sha256').update(JSON.stringify([req.contents, req.config.responseSchema ?? null])).digest('hex');
+        const k = (attempts.get(key) ?? 0) + 1;
+        attempts.set(key, k);
+        const schema = JSON.stringify(req.config.responseSchema ?? {});
+        // Every summary fails on every attempt; everything else on all but its last.
+        if (/continuesPrevious/.test(schema) || k < MAX_ATTEMPTS) throw new ApiError({ status: 503, message: 'overloaded' });
+        if (/segments/.test(schema)) return ok(JSON.stringify({ segments: TRANSCRIPT }));
+        if (/speakerId/.test(schema)) return ok(JSON.stringify(SPEAKERS_RAW));
+        if (req.config.responseSchema) return ok(JSON.stringify(MINUTES));
+        // More live text than is ever kept.
+        return ok('字'.repeat(8_000));
+      };
+      const started = await api('POST', `/api/meetings/${id}/upload/process`, { consent: true });
+      await settledRun(id, 30_000);
+      l.reserve = realReserve;
+      ai.models.generateContent = async () => {
+        throw new Error('SDK called outside its section');
+      };
+      stubModel();
+      const liveNano = (reserved.live ?? 0) + (reserved.digest ?? 0);
+      const ceiling = liveReplayCeiling(SECONDS, Date.now()).total;
+      check('summaries were tried and failed, and the run completed', (reserved.digest ?? 0) > 0 && metaOf(id).status === 'complete', `process ${short(started)}; ${JSON.stringify(reserved)} ${metaOf(id).status} ${metaOf(id).failedStage ?? ''} ${metaOf(id).error ?? ''}`);
+      check(
+        'with every summary failing, the live steps still reserve no more than liveReplayCeiling',
+        liveNano <= ceiling,
+        `reserved $${toUsd(liveNano)}, ceiling $${toUsd(ceiling)}`,
+      );
+      resetLimits();
+      config.digestIntervalSeconds = DIGEST_DEFAULT;
+    }
+  }
+
   /* ----------------------------------------------------------- bucket --- */
 
   section('17. With a bucket: the converted audio outlives the instance');
@@ -1741,6 +2333,10 @@ try {
     const rangeReads = [];
     const downloads = [];
     let failExists = false;
+    /** Called on each read of a meta.json's generation; true makes that read fail. */
+    let metaReadFails = null;
+    /** Saves of objects whose name matches throw. */
+    let failSave = null;
     const proto = GcsFile.prototype;
     const realProto = {
       save: proto.save,
@@ -1774,6 +2370,7 @@ try {
       config.retainAudioDays = 30;
       spend.__setLedgerForTests(new Ledger({ storage: fileLedgerStorage(ledgerDir), limits: () => config.spend }));
       proto.save = async function (contents, options) {
+        if (failSave && failSave.test(this.name)) throw Object.assign(new Error('save refused'), { code: 503 });
         const expected = options?.preconditionOpts?.ifGenerationMatch;
         if (expected !== undefined && String(generation(this.name)) !== String(expected)) {
           throw Object.assign(new Error('precondition failed'), { code: 412 });
@@ -1782,6 +2379,9 @@ try {
         this.metadata = { ...(this.metadata ?? {}), generation: String(generation(this.name)) };
       };
       proto.getMetadata = async function () {
+        if (metaReadFails && this.name.endsWith('/meta.json') && metaReadFails(this.name)) {
+          throw Object.assign(new Error('storage unavailable'), { code: 503 });
+        }
         if (!bucket.has(this.name)) throw Object.assign(new Error('not found'), { code: 404 });
         return [{ size: bucket.get(this.name).length, generation: String(generation(this.name)) }];
       };
@@ -1924,6 +2524,112 @@ try {
       fs.writeFileSync(srcOf(L), Buffer.alloc(10)); // a leftover the reset must clear too
       const lostBoth = await api('POST', `/api/meetings/${L}/upload/process`, { consent: true });
       check('no audio here or in the bucket at process: 409, setup, leftovers deleted', lostBoth.status === 409 && metaOf(L).status === 'setup' && !fs.existsSync(srcOf(L)), short(lostBoth));
+
+      // --- process asks the bucket whether the meeting moved on elsewhere.
+      const bucketMeta = (sid) => JSON.parse(bucket.get(metaName(sid)).toString());
+      {
+        const { id: leased } = await uploaded(file);
+        stored(metaName(leased), Buffer.from(JSON.stringify({ ...bucketMeta(leased), status: 'converting', heartbeatAt: new Date().toISOString(), runOwner: 'another-instance/abcd' })));
+        const r = await api('POST', `/api/meetings/${leased}/upload/process`, { consent: true });
+        check('another instance\'s live lease on it: 409, nothing started', r.status === 409 && /another copy of the server/.test(r.body?.error) && metaOf(leased).status === 'uploaded' && callsOf(leased).length === 0, short(r));
+
+        const { id: moved } = await uploaded(file);
+        stored(metaName(moved), Buffer.from(JSON.stringify({ ...bucketMeta(moved), status: 'complete', consentedAt: '2026-12-02T10:00:00.000Z' })));
+        const m = await api('POST', `/api/meetings/${moved}/upload/process`, { consent: true });
+        check('the bucket\'s copy already past uploaded: 409', m.status === 409 && /already been confirmed and processed elsewhere/.test(m.body?.error), short(m));
+        check('and this copy is replaced by the bucket\'s', metaOf(moved).status === 'complete' && metaOf(moved).consentedAt === '2026-12-02T10:00:00.000Z' && callsOf(moved).length === 0, metaOf(moved).status);
+
+        const { id: unread } = await uploaded(file);
+        metaReadFails = () => true;
+        const u = await api('POST', `/api/meetings/${unread}/upload/process`, { consent: true });
+        metaReadFails = null;
+        check(
+          'BUG-3 (409 not 503): the bucket\'s record cannot be read at all: 503, nothing changed',
+          u.status === 503 && metaOf(unread).status === 'uploaded' && callsOf(unread).length === 0,
+          `${short(u)}; ${metaOf(unread).status}`,
+        );
+        let reads = 0;
+        metaReadFails = () => ++reads === 2;
+        const u2 = await api('POST', `/api/meetings/${unread}/upload/process`, { consent: true });
+        metaReadFails = null;
+        check(
+          'the bucket\'s record unreadable when checked for having moved on: 503, nothing changed',
+          u2.status === 503 && /Could not check whether this recording is already being processed/.test(u2.body?.error) && metaOf(unread).status === 'uploaded' && callsOf(unread).length === 0,
+          `${short(u2)}; ${reads} reads`,
+        );
+      }
+
+      // --- RETAIN_AUDIO_DAYS=0: archived once confirmed, deleted at drafting.
+      {
+        config.retainAudioDays = 0;
+        const { id: r0 } = await uploaded(file);
+        check('retention 0: not in the bucket before consent', !bucket.has(audioName(r0)));
+        let inBucketAtReplay = null;
+        liveAnswer = (opts, n) => {
+          if (n === 1) inBucketAtReplay = bucket.get(audioName(r0))?.subarray(44).equals(file) ?? false;
+          return `words for ${opts.audioSeconds}s`;
+        };
+        await api('POST', `/api/meetings/${r0}/upload/process`, { consent: true });
+        await settledRun(r0);
+        liveAnswer = (opts) => `words for ${opts.audioSeconds}s`;
+        check('retention 0: archived once confirmed, before the replay reads it', inBucketAtReplay === true, String(inBucketAtReplay));
+        check('and deleted at drafting, here and in the bucket', metaOf(r0).status === 'complete' && !bucket.has(audioName(r0)) && !fs.existsSync(pcmOf(r0)), `${metaOf(r0).status} bucket ${bucket.has(audioName(r0))} local ${fs.existsSync(pcmOf(r0))}`);
+        config.retainAudioDays = 30;
+      }
+
+      // --- Deleted during its replay: nothing more is paid for or written.
+      {
+        const { id: del } = await uploaded(audioBytes(60));
+        stored(`meetings/${del}/pieces/01.audio.wav`, Buffer.concat([wavHeader(32_000), audioBytes(1)]));
+        stored(`meetings/${del}/transcript-pieces/01.json`, Buffer.from('{"segments":[]}'));
+        const hold = deferred();
+        liveAnswer = async (opts, n) => {
+          if (n === 1) await hold.promise;
+          return `words for ${opts.audioSeconds}s`;
+        };
+        await api('POST', `/api/meetings/${del}/upload/process`, { consent: true });
+        await until(() => callsOf(del, 'live-chunk').length === 1);
+        const d = await api('DELETE', `/api/meetings/${del}`);
+        hold.resolve();
+        await sleep(400);
+        liveAnswer = (opts) => `words for ${opts.audioSeconds}s`;
+        const after = [...bucket.keys()].filter((k) => k.startsWith(`meetings/${del}/`) && /pieces\//.test(k));
+        check('deleted during a replay: no further live, summary or transcription calls', d.status === 200 && callsOf(del).length === 1, callsOf(del).map((c) => c.label).join(','));
+        check('the meeting folder is not brought back', !fs.existsSync(meetingDir(del)), fs.existsSync(meetingDir(del)) ? fs.readdirSync(meetingDir(del)).join(',') : '');
+        check('and its pieces in the bucket are removed', after.length === 0, after.join(','));
+      }
+
+      // --- A transcript's pieces are kept until it is certainly in the bucket.
+      {
+        const realPiece = config.transcribePieceSeconds;
+        config.transcribePieceSeconds = 60;
+        const pieceRun = async (failTranscriptSave) => {
+          const { id: pid } = await uploaded(audioBytes(130));
+          failSave = failTranscriptSave ? new RegExp(`^meetings/${pid}/transcript\\.json$`) : null;
+          await api('POST', `/api/meetings/${pid}/upload/process`, { consent: true });
+          await settledRun(pid, 30_000);
+          failSave = null;
+          const local = (() => {
+            try {
+              return fs.readdirSync(path.join(meetingDir(pid), 'transcript-pieces'));
+            } catch {
+              return [];
+            }
+          })();
+          const remote = [...bucket.keys()].filter((k) => k.startsWith(`meetings/${pid}/transcript-pieces/`) || k.startsWith(`meetings/${pid}/pieces/`));
+          return { pid, local, remote, labels: callsOf(pid, /^transcribe/).map((c) => c.label) };
+        };
+        const kept = await pieceRun(true);
+        check('a recording longer than a piece is transcribed in pieces', kept.labels.length > 1, kept.labels.join(','));
+        check(
+          'the bucket refusing transcript.json: the pieces are kept, here and in the bucket',
+          kept.local.length > 0 && kept.remote.length > 0,
+          `here ${kept.local.join(',') || 'none'}; bucket ${kept.remote.length}`,
+        );
+        const gone = await pieceRun(false);
+        check('with transcript.json saved, the pieces are discarded', gone.local.length === 0 && gone.remote.length === 0, `here ${gone.local.join(',') || 'none'}; bucket ${gone.remote.join(',') || 'none'}`);
+        config.transcribePieceSeconds = realPiece;
+      }
     } finally {
       Object.assign(proto, {
         save: realProto.save,
