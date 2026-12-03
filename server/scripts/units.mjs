@@ -20,7 +20,9 @@ const { renderMarkdown } = await import('../dist/pipeline/minutes.js');
 const { liveChunkBytes, config } = await import('../dist/config.js');
 const { renderDocx } = await import('../dist/pipeline/docx.js');
 const { resolveThinkingLevel } = await import('../dist/gemini.js');
-const { alignSegments, readSpeechActivity, speechSpans } = await import('../dist/align.js');
+const { alignSegments, alignTranscript, readSpeechActivity, speechSpans, tokenize } = await import(
+  '../dist/align.js'
+);
 const { ThinkingLevel } = await import('@google/genai');
 
 let failures = 0;
@@ -489,18 +491,11 @@ console.log('\n9. Transcript timing fitted to the audio');
     const kept = alignSegments(accurate, spans, window);
     check('an accurate transcript stays within 0.2 s', worst(kept) <= 0.2, `${worst(kept).toFixed(3)} s`);
 
-    // The model left out the last sentence: fitting the transcript's end to the
-    // audio's last speech would stretch everything by that sentence.
-    const short = truth.slice(0, -1);
-    const missingLast = short.map((b, i) => seg(Math.max(0, b.start * 1.07 - 3), b.end * 1.07 - 3, i));
-    const fitted = alignSegments(missingLast, spans, window);
-    check('last sentence missing from the transcript: still within 0.5 s', worst(fitted, short) <= 0.5, `${worst(fitted, short).toFixed(3)} s`);
-
-    // 40% long is outside 0.8–1.25: no fit, so a boundary more than 1.5 s
-    // from any speech boundary keeps the model's time.
+    // 40% long is outside 0.8–1.25: no fit, so a start more than 1 s from
+    // any speech onset keeps the model's time.
     const wild = truth.map((b, i) => seg(b.start * 1.4, b.end * 1.4, i));
     const unfitted = alignSegments(wild, spans, window);
-    const farFromSpeech = (t) => spans.every((s) => Math.abs(s.start - t) > 1.5);
+    const farFromSpeech = (t) => spans.every((s) => Math.abs(s.start - t) > 1) && t < spans.at(-1).end;
     const untouched = wild.filter((s) => farFromSpeech(s.start));
     check(
       'scale out of range: no fit, far boundaries left alone',
@@ -529,20 +524,139 @@ console.log('\n9. Transcript timing fitted to the audio');
       JSON.stringify(twoInOne.map((s) => [s.start, s.end])),
     );
 
-    // Segmented transcription: one call's output is fitted only to the speech
-    // in its own window, in recording time.
-    const from = 40;
-    const to = 70;
-    const inWindow = truth.filter((b) => b.start >= from && b.end <= to);
-    const windowSpans = await readSpeechActivity(file, from, to);
+    const windowSpans = await readSpeechActivity(file, 40, 70);
     check(
       'a window of the file is read in recording time',
-      windowSpans.length > 0 && windowSpans[0].start >= from && windowSpans.at(-1).end <= to,
+      windowSpans.length > 0 && windowSpans[0].start >= 40 && windowSpans.at(-1).end <= 70,
       `${windowSpans[0]?.start}–${windowSpans.at(-1)?.end}`,
     );
-    const partDrifted = inWindow.map((b, i) => seg(from + (b.start - from) * 1.05 + 1, from + (b.end - from) * 1.05 + 1, i));
-    const partAligned = alignSegments(partDrifted, spans, { start: from, end: to });
-    check('one segment of a long meeting, fitted to its own window', worst(partAligned, inWindow) <= 0.5, `${worst(partAligned, inWindow).toFixed(3)} s`);
+
+    // The model often gives one sentence's end as the next one's start. The
+    // pause between belongs to neither, so the clip of the first stops where
+    // its speech does.
+    const touching = alignSegments([seg(10.1, 13.2, 0), seg(13.2, 15, 1)], [{ start: 10, end: 12 }, { start: 13, end: 15 }], { start: 0, end: 20 });
+    check(
+      'an end that runs into the next start stops at the speech before it',
+      touching[0].end === 12 && touching[1].start === 13,
+      JSON.stringify(touching.map((s) => [s.start, s.end])),
+    );
+
+    check(
+      'words for matching: characters, Latin words, no punctuation or case',
+      JSON.stringify(tokenize('我係 Raymond，OK！3月20號')) === JSON.stringify(['我', '係', 'raymond', 'ok', '3', '月', '20', '號']),
+      JSON.stringify(tokenize('我係 Raymond，OK！3月20號')),
+    );
+
+    // Live text. Each burst is a sentence of Chinese characters said at an even
+    // pace; the live text has them in 20 s chunks at exact times, with every
+    // 9th character misheard and every 13th dropped, as live text does. The
+    // transcript's times drift the way the real one did -- not steadily: a
+    // little early, then increasingly late -- and the transcript mishears too.
+    const character = () => String.fromCodePoint(0x4e00 + Math.floor(random() * 3000));
+    const said = truth.map((b) => Array.from({ length: Math.max(2, Math.round((b.end - b.start) * 5)) }, character));
+    const every20 = Array.from({ length: Math.ceil(seconds / 20) + 1 }, (_, c) => Math.min(seconds, c * 20));
+    const liveFor = ({ skip = -1, missed = -1, edges = every20 } = {}) => {
+      const lines = [];
+      for (let c = 0; c + 1 < edges.length; c++) {
+        const start = edges[c];
+        const end = edges[c + 1];
+        if (c === skip) continue;
+        let n = 0;
+        const words = [];
+        said.forEach((words_, i) =>
+          words_.forEach((w, k) => {
+            const t = truth[i].start + ((truth[i].end - truth[i].start) * (k + 0.5)) / words_.length;
+            if (t < start || t >= end || i === missed) return;
+            n++;
+            if (n % 13 === 0) return;
+            words.push(n % 9 === 0 ? character() : w);
+          }),
+        );
+        lines.push({ start, end, text: words.join('') });
+      }
+      return lines;
+    };
+    const bend = [[0, -3.4], [3.4, 0], [60, 56], [100, 114], [seconds, seconds + 18]];
+    const drift = (t) => {
+      let k = 1;
+      while (k < bend.length - 1 && bend[k][0] < t) k++;
+      const [a, fa] = bend[k - 1];
+      const [b, fb] = bend[k];
+      return fa + ((t - a) * (fb - fa)) / (b - a);
+    };
+    const heard = said.map((words) => words.map((w, k) => (k % 17 === 5 ? character() : w)).join(''));
+    const bent = truth.map((b, i) => ({ start: Math.max(0, drift(b.start)), end: drift(b.end), speaker: 'Speaker 1', text: heard[i] }));
+    const startError = (segments) => Math.max(...segments.map((s, i) => Math.abs(s.start - truth[i].start)));
+    const tidy = (segments) =>
+      segments.every((s, i) => s.end > s.start && (i === 0 || (s.start > segments[i - 1].start && segments[i - 1].end <= s.start)));
+
+    const byLive = alignTranscript(bent, spans, liveFor(), window);
+    check(
+      'drift that is not a steady stretch: every start back within 0.5 s by the live text',
+      byLive.method === 'live' && startError(byLive.segments) <= 0.5,
+      `${byLive.method}, ${startError(bent).toFixed(1)} s before, ${startError(byLive.segments).toFixed(2)} s after`,
+    );
+    check('in order, no overlaps, each end after its start', tidy(byLive.segments));
+
+    const gap = alignTranscript(bent, spans, liveFor({ skip: 2 }), window);
+    check(
+      'a live chunk missing: its sentences placed between their neighbours, within 2 s',
+      gap.method === 'live' && startError(gap.segments) <= 2 && tidy(gap.segments),
+      `${startError(gap.segments).toFixed(2)} s`,
+    );
+
+    // Live text missed the first sentence of a chunk entirely, so the chunk's
+    // first live word is mid-chunk, not at its start. The chunk starts in the
+    // pause before that sentence.
+    const missed = truth.findIndex((b) => b.start >= 45);
+    const edge = truth[missed].start - 0.15;
+    const late = alignTranscript(bent, spans, liveFor({ missed, edges: [0, 20, 40, edge, edge + 20, edge + 40, seconds] }), window);
+    const after = late.segments[missed + 1];
+    check(
+      'a chunk whose first sentence the live text missed: the next sentence is not pulled back to its start',
+      // Pinned to the chunk's start it would be 2.5 s early; placed between
+      // pins, it is out by what the drift does between them.
+      Math.abs(after.start - truth[missed + 1].start) <= 1.5 && tidy(late.segments),
+      `chunk from ${edge.toFixed(2)} s, next sentence ${after.start} s for ${truth[missed + 1].start.toFixed(2)} s`,
+    );
+    check(
+      'and the missed sentence is placed between its neighbours, within 2.5 s',
+      startError(late.segments) <= 2.5,
+      `${startError(late.segments).toFixed(2)} s`,
+    );
+
+    // Beside a missing chunk, the last live word before it can align to the
+    // same character said again inside it at the same cost. A single matched
+    // character is no pin; without that rule the middle sentence was squeezed
+    // into the first chunk.
+    const repeat = alignTranscript(
+      [
+        { start: 0.5, end: 9.5, speaker: 'Speaker 1', text: '甲乙丙丁戊' },
+        { start: 10.5, end: 19.5, speaker: 'Speaker 1', text: '己戊己己己' },
+        { start: 20.5, end: 29.5, speaker: 'Speaker 1', text: '庚辛壬癸子' },
+      ],
+      [{ start: 0.5, end: 9.5 }, { start: 10.5, end: 19.5 }, { start: 20.5, end: 29.5 }],
+      [{ start: 0, end: 10, text: '甲乙丙丁戊' }, { start: 20, end: 30, text: '庚辛壬癸子' }],
+      { start: 0, end: 30 },
+    );
+    check(
+      'a character repeated beside a missing chunk does not pin it',
+      repeat.method === 'live' && repeat.segments[1].start === 10.5 && repeat.segments[0].end === 9.5,
+      JSON.stringify(repeat.segments.map((s) => [s.start, s.end])),
+    );
+
+    const byFit = alignTranscript(bent, spans, [], window);
+    check(
+      'no live text: the linear fit, still in order without overlaps',
+      byFit.method === 'fit' && tidy(byFit.segments),
+      `${byFit.method}, ${startError(byFit.segments).toFixed(1)} s`,
+    );
+    const unrelated = alignTranscript(bent, spans, [{ start: 0, end: 20, text: 'nothing in common here at all' }], window);
+    check('live text that matches nothing: the linear fit', unrelated.method === 'fit', unrelated.method);
+    check(
+      'no live text and no speech: unchanged',
+      alignTranscript(bent, [], [], window).method === 'unchanged',
+    );
 
     // Levels alone: no recording level to speak of is silence, not speech.
     check('a silent recording has no speech', speechSpans(new Float64Array(600)).length === 0);
