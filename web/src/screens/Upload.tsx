@@ -8,6 +8,8 @@ interface Props {
   meta: MeetingMeta;
   /** The file chosen on the setup screen. Null after a reload: it is asked for again. */
   initialFile: File | null;
+  /** Why the file is being asked for again, when the meeting's own error does not say. */
+  notice?: string | null;
   /** Finish was accepted: the meeting as the server now has it, normally `converting`. */
   onFinished: (meta: MeetingMeta) => void;
   /** Back to the list. A part-sent upload carries on when the meeting is opened again. */
@@ -30,7 +32,7 @@ type Phase =
  * server keeps what it has received, so a reload or a dropped connection only
  * costs choosing the same file again.
  */
-export default function Upload({ meta, initialFile, onFinished, onLeave }: Props) {
+export default function Upload({ meta, initialFile, notice, onFinished, onLeave }: Props) {
   const known = meta.upload;
   const allIn = Boolean(known && known.totalBytes > 0 && known.receivedBytes >= known.totalBytes);
 
@@ -41,7 +43,7 @@ export default function Upload({ meta, initialFile, onFinished, onLeave }: Props
   const [sent, setSent] = useState(known?.receivedBytes ?? 0);
   // A meeting sent back to setup says why on itself: the server restarted
   // before the recording was ready, and the file has to be chosen again.
-  const [error, setError] = useState<string | null>(meta.error ?? null);
+  const [error, setError] = useState<string | null>(meta.error ?? notice ?? null);
   const [deleting, setDeleting] = useState(false);
   /** Bumped to run the current phase again (Try again). */
   const [attempt, setAttempt] = useState(0);
