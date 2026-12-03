@@ -34,6 +34,8 @@ export interface UploadDeps {
   /** Fields every run a person starts sets. */
   userRun: () => Partial<MeetingMeta>;
   archive: (id: string) => Promise<void>;
+  /** Refuses (409) while another instance's lease on the meeting is live. */
+  notRunningElsewhere: (id: string) => Promise<void>;
   runTranscription: (id: string) => Promise<void>;
   recordFailure: (id: string, stage: FailedStage, err: unknown) => Promise<void>;
 }
@@ -432,6 +434,10 @@ export function registerUploadRoutes(app: Express, deps: UploadDeps): Uploads {
         await deps.startRun(id, async () => {
           const meta = await store.readMeta(id);
           requireStatus(meta, 'process the recording of', ['uploaded']);
+          // This copy says `uploaded`; another instance may already have
+          // taken the recording on from there.
+          await deps.notRunningElsewhere(id);
+          await notProcessedElsewhere(id);
           // If Cloud Run has replaced the instance since conversion, the local
           // audio is gone. The bucket's copy is fetched by the run; without
           // one, back to setup, where the same file can be chosen again,
@@ -581,6 +587,41 @@ export function registerUploadRoutes(app: Express, deps: UploadDeps): Uploads {
   }
 
   return { convert: convertToUploaded, sourceExists, startAgain };
+}
+
+/** Statuses that only come after someone confirmed the recording. */
+const PAST_UPLOADED: ReadonlySet<MeetingMeta['status']> = new Set([
+  'replaying',
+  'transcribing',
+  'identifying',
+  'awaiting_speakers',
+  'drafting',
+  'complete',
+]);
+
+/**
+ * Refuse when the bucket's copy of the meeting has moved past `uploaded` --
+ * processed, or being processed, by another instance -- and bring this copy
+ * up to it, since a copy already on disk is never fetched again.
+ */
+async function notProcessedElsewhere(id: string): Promise<void> {
+  if (!gcs.enabled()) return;
+  let theirs: MeetingMeta | null;
+  try {
+    const stored = await gcs.readVersioned(`meetings/${id}/meta.json`);
+    theirs = stored ? (JSON.parse(stored.text) as MeetingMeta) : null;
+  } catch (err) {
+    console.warn(`[upload] could not read the archived record of ${id}:`, err);
+    throw new HttpError(503, 'Could not check whether this recording is already being processed. Try again in a moment.');
+  }
+  if (!theirs) return;
+  const moved =
+    PAST_UPLOADED.has(theirs.status) ||
+    (theirs.status === 'failed' && theirs.failedStage !== 'converting') ||
+    Boolean(theirs.consentedAt);
+  if (!moved) return;
+  await store.replaceMeta({ ...theirs, id });
+  throw new HttpError(409, 'This recording has already been confirmed and processed elsewhere. Reload the meeting.');
 }
 
 const LENGTH_CHANGED =
