@@ -16,7 +16,7 @@ import fs from 'node:fs';
 import net from 'node:net';
 import os from 'node:os';
 import path from 'node:path';
-import { Writable } from 'node:stream';
+import { Readable, Writable } from 'node:stream';
 
 const DATA = fs.mkdtempSync(path.join(os.tmpdir(), 'minutes-pipeline-'));
 process.env.DATA_DIR = DATA;
@@ -769,6 +769,566 @@ try {
         getMetadata: real.getMetadata,
       });
       GcsBucket.prototype.getFiles = real.getFiles;
+    }
+  }
+
+  /* ------------------------------------------- long recordings in pieces --- */
+
+  console.log('\n10. Long recordings with a bucket, in pieces');
+  {
+    const { transcriptionCalls, transcriptionPlan } = await import('../dist/pipeline/transcribe.js');
+    const { worstCaseToFinish, firstCallCeiling } = await import('../dist/estimate.js');
+    const { MAX_ATTEMPTS } = await import('../dist/gemini.js');
+    const spend = await import('../dist/spend.js');
+    const { Ledger, fileLedgerStorage } = await import('../dist/ledger.js');
+    const { wavHeader } = await import('../dist/wav.js');
+
+    check(
+      'TRANSCRIBE_PIECE_SECONDS defaults to an hour',
+      config.transcribePieceSeconds === 3_600,
+      String(config.transcribePieceSeconds),
+    );
+
+    // The same shape at a small scale: 200 s in pieces of at most 60 s is four
+    // pieces of 57.5 s, each overlapping the next by 10 s.
+    const PIECE = 60;
+    const TOTAL = 200;
+    const SPAN = (TOTAL + 3 * config.segmentOverlapSeconds) / 4;
+    const STARTS = [0, 1, 2, 3].map((i) => i * (SPAN - config.segmentOverlapSeconds));
+    const BYTES = TOTAL * 32_000;
+
+    /** Audio that is not silent, so each piece's bytes can be told apart, but too quiet to be speech. */
+    const patternPcm = () => {
+      const buf = Buffer.alloc(BYTES);
+      for (let s = 0; s < TOTAL; s++) {
+        for (let o = s * 32_000; o < (s + 1) * 32_000; o += 2) buf.writeInt16LE((s % 90) + 1, o);
+      }
+      return buf;
+    };
+    const PCM = patternPcm();
+
+    /**
+     * Piece n's reply, in its own time: a line of its own five seconds in, and
+     * a sentence in each overlap that the pieces either side both hear, at
+     * slightly different times (as they do), each inside its own half.
+     */
+    const seam = (n) => `接縫${n}：個 budget approve 咗，大家同意`;
+    const pieceReply = (n, len) => ({
+      segments: [
+        { start: 5, end: 9, speaker: `Speaker ${n}`, text: `第${n}段開始` },
+        ...(n < 4 ? [{ start: len - 6, end: len - 2, speaker: `Speaker ${n}`, text: seam(n) }] : []),
+        ...(n > 1 ? [{ start: 6.5, end: 9.5, speaker: `Speaker ${n - 1}`, text: seam(n - 1) }] : []),
+      ],
+    });
+    const pieceOf = (label) => Number(/-(\d+)$/.exec(label)?.[1]);
+    /** The transcript all four pieces make, in meeting time. */
+    const EXPECTED = [
+      ...[1, 2, 3, 4].map((n) => [STARTS[n - 1] + 5, `第${n}段開始`]),
+      ...[1, 2, 3].map((n) => [STARTS[n] + 4, seam(n)]),
+    ]
+      .sort((a, b) => a[0] - b[0])
+      .map(([t, text]) => `${t} ${text}`)
+      .join(' | ');
+    const shape = (segments) => segments.map((s) => `${s.start} ${s.text}`).join(' | ');
+
+    /** A model that transcribes pieces, and fails on the pieces in `failOn`. */
+    const pieceModel = (failOn = []) =>
+      stub([
+        (opts) => {
+          if (opts.label === 'identify-speakers') return JSON.stringify({ speakers: [] });
+          const n = pieceOf(opts.label);
+          if (failOn.includes(n)) throw new Error(`model gave up on part ${n}`);
+          return JSON.stringify(pieceReply(n, opts.audioSeconds));
+        },
+      ]);
+
+    // Cloud Storage held in memory: every object, every range read and every
+    // whole download.
+    const bucket = new Map();
+    const generations = new Map();
+    const generation = (name) => generations.get(name) ?? (bucket.has(name) ? 1 : 0);
+    const rangeReads = [];
+    const downloads = [];
+    const proto = GcsFile.prototype;
+    const real = {
+      save: proto.save,
+      exists: proto.exists,
+      download: proto.download,
+      getMetadata: proto.getMetadata,
+      delete: proto.delete,
+      createWriteStream: proto.createWriteStream,
+      createReadStream: proto.createReadStream,
+      getFiles: GcsBucket.prototype.getFiles,
+      transcribePieceSeconds: config.transcribePieceSeconds,
+      log: console.log,
+      warn: console.warn,
+      error: console.error,
+    };
+    const ledgerDir = fs.mkdtempSync(path.join(os.tmpdir(), 'minutes-pieces-ledger-'));
+    const meetingFolder = (id) => path.join(DATA, 'meetings', id);
+    const piecesHere = (id) => {
+      try {
+        return fs.readdirSync(path.join(meetingFolder(id), 'transcript-pieces')).sort().join();
+      } catch {
+        return '';
+      }
+    };
+    const objects = (id, folder) =>
+      [...bucket.keys()]
+        .filter((n) => n.startsWith(`meetings/${id}/${folder}/`))
+        .map((n) => n.slice(`meetings/${id}/${folder}/`.length))
+        .sort()
+        .join();
+    /** A piece object is the 44 byte header for its length, then exactly its bytes. */
+    const pieceMatches = (id, n, source) => {
+      const object = bucket.get(`meetings/${id}/pieces/0${n}.audio.wav`);
+      const startByte = Math.floor(STARTS[n - 1] * 16_000) * 2;
+      const endByte = n === 4 ? BYTES : Math.floor((STARTS[n - 1] + SPAN) * 16_000) * 2;
+      return (
+        object !== undefined &&
+        object.readUInt32LE(40) === endByte - startByte &&
+        object.subarray(44).equals(source.subarray(startByte, endByte))
+      );
+    };
+    const meetingMeta = (id, extra = {}) => ({
+      id, title: 'T', body: '', location: '', date: '2026-08-02', status: 'setup',
+      createdAt: '2026-08-02T00:00:00Z', expectedAttendees: [], apologies: [], agenda: [], pauses: [],
+      ...extra,
+    });
+    /** A meeting on this instance's disk, with its recording here (or not). */
+    const seedLong = (id, { pcm = PCM, meta = {} } = {}) => {
+      fs.mkdirSync(meetingFolder(id), { recursive: true });
+      fs.writeFileSync(path.join(meetingFolder(id), 'meta.json'), JSON.stringify(meetingMeta(id, meta)));
+      if (pcm) fs.writeFileSync(path.join(meetingFolder(id), 'audio.pcm'), pcm);
+    };
+    const silenced = async (run) => {
+      const logs = [];
+      console.log = console.warn = console.error = (...args) => logs.push(args.map(String).join(' '));
+      try {
+        return { result: await run(), logs };
+      } catch (error) {
+        return { error, logs };
+      } finally {
+        Object.assign(console, { log: real.log, warn: real.warn, error: real.error });
+      }
+    };
+
+    try {
+      config.gcsBucket = FAKE_BUCKET;
+      proto.save = async function (contents, options) {
+        const expected = options?.preconditionOpts?.ifGenerationMatch;
+        if (expected !== undefined && String(generation(this.name)) !== String(expected)) {
+          throw Object.assign(new Error('precondition failed'), { code: 412 });
+        }
+        generations.set(this.name, generation(this.name) + 1);
+        bucket.set(this.name, Buffer.from(contents));
+      };
+      proto.getMetadata = async function () {
+        if (!bucket.has(this.name)) throw Object.assign(new Error('not found'), { code: 404 });
+        return [{ size: bucket.get(this.name).length, generation: String(generation(this.name)) }];
+      };
+      proto.exists = async function () {
+        return [bucket.has(this.name)];
+      };
+      proto.download = async function () {
+        downloads.push(this.name);
+        if (!bucket.has(this.name)) throw Object.assign(new Error('not found'), { code: 404 });
+        return [bucket.get(this.name)];
+      };
+      proto.delete = async function () {
+        bucket.delete(this.name);
+        return [{}];
+      };
+      proto.createWriteStream = function () {
+        const chunks = [];
+        const name = this.name;
+        return new Writable({
+          write(chunk, _encoding, done) {
+            chunks.push(chunk);
+            done();
+          },
+          final(done) {
+            bucket.set(name, Buffer.concat(chunks));
+            done();
+          },
+        });
+      };
+      proto.createReadStream = function (opts = {}) {
+        const all = bucket.get(this.name) ?? Buffer.alloc(0);
+        rangeReads.push({ name: this.name, start: opts.start, end: opts.end });
+        return Readable.from([all.subarray(opts.start ?? 0, (opts.end ?? all.length - 1) + 1)]);
+      };
+      // Everything under the prefix, matchGlob or not: what is picked out of a
+      // listing is the code's job.
+      GcsBucket.prototype.getFiles = async function (query = {}) {
+        return [[...bucket.keys()].filter((n) => n.startsWith(query.prefix ?? '')).map((n) => this.file(n))];
+      };
+
+      // The real plan for a four hour meeting, at the default piece length.
+      const fourHours = transcriptionPlan(4 * 3_600);
+      check(
+        'a four hour meeting goes in five requests of at most an hour, not one',
+        fourHours.calls === 5 && fourHours.longestSeconds <= 3_600,
+        `${fourHours.calls} calls, longest ${fourHours.longestSeconds}s`,
+      );
+      config.transcribePieceSeconds = PIECE;
+
+      // --- With the recording here: uploaded whole, then piece by piece.
+      {
+        const id = '2026-08-02-piece001';
+        seedLong(id);
+        const calls = pieceModel();
+        const progress = [];
+        const { result: segments, error, logs } = await silenced(() =>
+          buildTranscript(id, [], (m) => progress.push(m)),
+        );
+        check('a long recording is transcribed', !error && Array.isArray(segments), String(error));
+        check(
+          'in four pieces, one request each, in order',
+          calls.map((c) => c.label).join() === 'transcribe-piece-1,transcribe-piece-2,transcribe-piece-3,transcribe-piece-4',
+          calls.map((c) => c.label).join(),
+        );
+        check(
+          'each piece sent by reference to its own object',
+          calls.every(
+            (c, i) => c.parts[0].fileData?.fileUri === `gs://${FAKE_BUCKET}/meetings/${id}/pieces/0${i + 1}.audio.wav`,
+          ),
+          calls.map((c) => c.parts[0].fileData?.fileUri).join(', '),
+        );
+        check(
+          'and reserved for its own length',
+          calls.every((c) => c.audioSeconds === SPAN),
+          calls.map((c) => c.audioSeconds).join(', '),
+        );
+        check(
+          'every piece object is exactly its range of the recording, with a header for it',
+          [1, 2, 3, 4].every((n) => pieceMatches(id, n, PCM)),
+        );
+        check(
+          'the whole recording is uploaded too, for a run interrupted after this',
+          bucket.get(`meetings/${id}/audio.wav`)?.length === 44 + BYTES,
+        );
+        check(
+          'timestamps shifted into meeting time, one sentence per seam',
+          shape(segments ?? []) === EXPECTED,
+          shape(segments ?? []),
+        );
+        check(
+          'known speakers carried into later pieces',
+          ['Speaker 1', 'Speaker 2', 'Speaker 3'].every((s) => String(calls[3].parts.at(-1).text).includes(s)),
+        );
+        check(
+          'only the first piece is told it is the start',
+          String(calls[0].parts.at(-1).text).includes('START of the meeting') &&
+            calls.slice(1).every((c) => !String(c.parts.at(-1).text).includes('START of the meeting')),
+        );
+        check(
+          'progress names the part and its times',
+          progress.includes('Transcribing part 2 of 4 (0:47–1:45)'),
+          progress.join(' / '),
+        );
+        check(
+          'the times are fitted to the recording afterwards',
+          logs.some((l) => l.startsWith(`[align] ${id}:`)),
+          logs.filter((l) => l.startsWith('[align]')).join(' / ') || 'no [align] line',
+        );
+        check(
+          'each finished piece is saved here and in the bucket',
+          piecesHere(id) === '01.json,02.json,03.json,04.json' &&
+            objects(id, 'transcript-pieces') === '01.json,02.json,03.json,04.json',
+          `${piecesHere(id)} / ${objects(id, 'transcript-pieces')}`,
+        );
+      }
+
+      // --- Up to one piece: one pass, as before.
+      {
+        const id = '2026-08-02-piece002';
+        seedLong(id, { pcm: PCM.subarray(0, PIECE * 32_000) });
+        const calls = pieceModel();
+        const { error } = await silenced(() => buildTranscript(id, [], () => {}));
+        check(
+          'a recording of one piece is still one pass of the whole recording',
+          !error &&
+            calls.map((c) => c.label).join() === 'transcribe-full' &&
+            calls[0].parts[0].fileData?.fileUri === `gs://${FAKE_BUCKET}/meetings/${id}/audio.wav` &&
+            objects(id, 'pieces') === '' &&
+            piecesHere(id) === '',
+          `${calls.map((c) => c.label).join()}, ${String(error ?? '')}`,
+        );
+      }
+
+      // --- Interrupted after piece 2 of 4, then tried again on the same instance.
+      {
+        const id = '2026-08-02-piece003';
+        seedLong(id);
+        pieceModel([3]);
+        const first = await silenced(() => buildTranscript(id, [], () => {}));
+        check(
+          'a failed piece fails the transcription, keeping the pieces before it',
+          /part 3/.test(first.error?.message) && piecesHere(id) === '01.json,02.json',
+          `${first.error?.message}; saved ${piecesHere(id)}`,
+        );
+        const calls = pieceModel();
+        const second = await silenced(() => buildTranscript(id, [], () => {}));
+        check(
+          'resumed, it pays only for pieces 3 and 4',
+          calls.map((c) => c.label).join() === 'transcribe-piece-3,transcribe-piece-4',
+          calls.map((c) => c.label).join(),
+        );
+        check(
+          'piece 3 is told the speakers pieces 1 and 2 heard',
+          ['Speaker 1', 'Speaker 2'].every((s) => String(calls[0]?.parts.at(-1).text).includes(s)),
+        );
+        check(
+          'and the transcript is the one an uninterrupted run makes',
+          shape(second.result ?? []) === EXPECTED,
+          shape(second.result ?? []),
+        );
+
+        // Saved pieces of another recording are not this one's.
+        const other = '2026-08-02-piece004';
+        seedLong(other);
+        fs.mkdirSync(path.join(meetingFolder(other), 'transcript-pieces'), { recursive: true });
+        for (const name of ['01.json', '02.json']) {
+          const saved = JSON.parse(fs.readFileSync(path.join(meetingFolder(id), 'transcript-pieces', name), 'utf8'));
+          bucket.set(
+            `meetings/${other}/transcript-pieces/${name}`,
+            Buffer.from(JSON.stringify({ ...saved, recordingBytes: BYTES - 32_000 })),
+          );
+        }
+        const fresh = pieceModel();
+        await silenced(() => buildTranscript(other, [], () => {}));
+        check(
+          'pieces saved from a recording of another length are made again',
+          fresh.length === 4,
+          fresh.map((c) => c.label).join(),
+        );
+      }
+
+      // --- No local recording (a cold start): pieces cut from the archived one.
+      {
+        const id = '2026-08-02-piece005';
+        seedLong(id, { pcm: null });
+        bucket.set(`meetings/${id}/audio.wav`, Buffer.concat([wavHeader(BYTES), PCM]));
+        pieceModel([3]);
+        const progress = [];
+        const first = await silenced(() => buildTranscript(id, [], (m) => progress.push(m)));
+        check(
+          'the archived recording goes in pieces too, failing at piece 3',
+          /part 3/.test(first.error?.message) && objects(id, 'transcript-pieces') === '01.json,02.json',
+          `${first.error?.message}; ${objects(id, 'transcript-pieces')}`,
+        );
+
+        // A second cold start: nothing of the first attempt is on this disk.
+        fs.rmSync(path.join(meetingFolder(id), 'transcript-pieces'), { recursive: true, force: true });
+        const calls = pieceModel();
+        const second = await silenced(() => buildTranscript(id, [], () => {}));
+        check(
+          'resumed from the pieces in the bucket, it pays only for pieces 3 and 4',
+          calls.map((c) => c.label).join() === 'transcribe-archived-piece-3,transcribe-archived-piece-4',
+          calls.map((c) => c.label).join() || String(second.error),
+        );
+        check(
+          'piece 3 is told the speakers the saved pieces heard',
+          ['Speaker 1', 'Speaker 2'].every((s) => String(calls[0]?.parts.at(-1).text).includes(s)),
+        );
+        check(
+          'the archived transcript is stitched the same way',
+          shape(second.result ?? []) === EXPECTED,
+          shape(second.result ?? []),
+        );
+        const archive = bucket.get(`meetings/${id}/audio.wav`);
+        check(
+          'every piece object is its range of the archived recording',
+          [1, 2, 3, 4].every((n) => pieceMatches(id, n, archive.subarray(44))),
+        );
+        const reads = rangeReads.filter((r) => r.name === `meetings/${id}/audio.wav`);
+        check(
+          'read from the archive a piece at a time, never downloaded whole',
+          // Pieces 1 to 3 the first time, 3 and 4 the second.
+          !downloads.includes(`meetings/${id}/audio.wav`) &&
+            reads.length === 5 &&
+            reads.every((r) => r.start >= 44 && r.end - r.start + 1 <= Math.ceil(SPAN * 32_000)),
+          `${reads.length} range reads, ${downloads.filter((d) => d.endsWith('audio.wav')).length} whole downloads`,
+        );
+        check(
+          'progress says the archived recording is in parts',
+          progress[0] === 'Transcribing the archived recording in parts' &&
+            progress.includes('Transcribing part 1 of 4 (0:00–0:57)'),
+          progress.join(' / '),
+        );
+      }
+
+      // --- What the offer allows for against what the pieces reserve.
+      {
+        const id = '2026-08-02-piece006';
+        seedLong(id);
+        const reserved = [];
+        const L = new Ledger({
+          storage: fileLedgerStorage(ledgerDir),
+          limits: () => ({ meetingUsd: 100, monthUsd: 100, dayUsd: 100 }),
+        });
+        const reserve = L.reserve.bind(L);
+        L.reserve = (request) => {
+          reserved.push(request.nano);
+          return reserve(request);
+        };
+        spend.__setLedgerForTests(L);
+        __setGeneratorForTests(undefined);
+        ai.models.generateContent = async (request) => {
+          const uri = request.contents[0].parts[0].fileData.fileUri;
+          const n = Number(/(\d+)\.audio\.wav$/.exec(uri)[1]);
+          return sdkOk(JSON.stringify(pieceReply(n, SPAN)));
+        };
+        try {
+          const { error } = await silenced(() => buildTranscript(id, ['Alice Wong', 'Bob Lee'], () => {}));
+          const meta = meetingMeta(id, { expectedAttendees: ['Alice Wong', 'Bob Lee'] });
+          const saved = { transcript: null, speakers: [] };
+          const at = L.now();
+          // What the offer allows for transcribing: the whole ceiling less the
+          // stages after it.
+          const transcribing =
+            worstCaseToFinish('transcribing', meta, TOTAL, saved, at) -
+            worstCaseToFinish('identifying', meta, TOTAL, saved, at);
+          const made = reserved.reduce((a, b) => a + b, 0);
+          check(
+            'the estimate counts the pieces',
+            transcriptionCalls(TOTAL) === 4 && reserved.length === 4 && !error,
+            `${transcriptionCalls(TOTAL)} counted, ${reserved.length} reserved, ${String(error ?? '')}`,
+          );
+          check(
+            'the offer covers every piece reserved, at every attempt',
+            transcribing >= made * MAX_ATTEMPTS,
+            `${transcribing} >= ${made} x ${MAX_ATTEMPTS}`,
+          );
+          check(
+            'and the first call it checks room for is at least the largest piece',
+            firstCallCeiling('transcribing', meta, TOTAL, saved, at) >= Math.max(...reserved),
+          );
+        } finally {
+          blockModelCalls();
+          spend.__setLedgerForTests(undefined);
+        }
+      }
+
+      // --- Through the server: Try again resumes, re-processing starts over,
+      // and the pieces go once the transcript is saved.
+      {
+        const until = async (done, tries = 250) => {
+          for (let i = 0; i < tries && !done(); i++) await new Promise((r) => setTimeout(r, 20));
+          return done();
+        };
+        const statusOf = (id) => JSON.parse(fs.readFileSync(path.join(meetingFolder(id), 'meta.json'), 'utf8')).status;
+        // Where a run stops. Each POST below answers once the run has started,
+        // with the status already "transcribing", so "failed" here is the run's.
+        const settled = (id) => ['awaiting_speakers', 'failed', 'complete'].includes(statusOf(id));
+        config.port = await new Promise((resolve) => {
+          const probe = net.createServer().listen(0, '127.0.0.1', () => {
+            const { port } = probe.address();
+            probe.close(() => resolve(port));
+          });
+        });
+        const base = `http://127.0.0.1:${config.port}/api/meetings`;
+        const L = new Ledger({
+          storage: fileLedgerStorage(ledgerDir),
+          limits: () => ({ meetingUsd: 100, monthUsd: 100, dayUsd: 100 }),
+        });
+        spend.__setLedgerForTests(L);
+        console.log = console.warn = console.error = () => {};
+        try {
+          await import('../dist/index.js?boot=pieces');
+          await fetch(base);
+
+          const failedAfterTwo = async (id) => {
+            seedLong(id, { meta: { status: 'failed', failedStage: 'transcribing', error: 'x' } });
+            pieceModel([3]);
+            await buildTranscript(id, [], () => {}).catch(() => {});
+          };
+
+          const R = '2026-08-02-piece007';
+          await failedAfterTwo(R);
+          const retry = pieceModel();
+          const retried = await fetch(`${base}/${R}/retry`, { method: 'POST' });
+          await until(() => settled(R));
+
+          const X = '2026-08-02-piece008';
+          await failedAfterTwo(X);
+          const savedBefore = objects(X, 'transcript-pieces');
+          const redo = pieceModel();
+          const redone = await fetch(`${base}/${X}/retranscribe`, { method: 'POST' });
+          await until(() => settled(X));
+
+          Object.assign(console, { log: real.log, warn: real.warn, error: real.error });
+          check(
+            'Try again carries on from piece 3',
+            retried.status === 200 &&
+              retry.map((c) => c.label).join() === 'transcribe-piece-3,transcribe-piece-4,identify-speakers' &&
+              statusOf(R) === 'awaiting_speakers',
+            `${retried.status}: ${retry.map((c) => c.label).join()} -> ${statusOf(R)}`,
+          );
+          const transcript = JSON.parse(fs.readFileSync(path.join(meetingFolder(R), 'transcript.json'), 'utf8'));
+          check('and saves the whole transcript', shape(transcript) === EXPECTED, shape(transcript));
+          check(
+            'once it is saved, the pieces are gone from the bucket and this disk',
+            objects(R, 'pieces') === '' && objects(R, 'transcript-pieces') === '' && piecesHere(R) === '',
+            `${objects(R, 'pieces')} / ${objects(R, 'transcript-pieces')} / ${piecesHere(R)}`,
+          );
+          check(
+            'but the recording itself is kept',
+            bucket.get(`meetings/${R}/audio.wav`)?.length === 44 + BYTES,
+          );
+          check(
+            'pieces never become meeting documents',
+            !fs.existsSync(path.join(meetingFolder(R), 'pieces')) &&
+              !fs.readdirSync(meetingFolder(R)).some((n) => /audio\.wav$/.test(n)),
+            fs.readdirSync(meetingFolder(R)).join(),
+          );
+          check(
+            're-processing from scratch discards the saved pieces and pays for all four',
+            savedBefore === '01.json,02.json' &&
+              redone.status === 200 &&
+              redo.map((c) => c.label).join() ===
+                'transcribe-piece-1,transcribe-piece-2,transcribe-piece-3,transcribe-piece-4,identify-speakers' &&
+              statusOf(X) === 'awaiting_speakers' &&
+              objects(X, 'pieces') === '' &&
+              objects(X, 'transcript-pieces') === '',
+            `${savedBefore}; ${redone.status}: ${redo.map((c) => c.label).join()} -> ${statusOf(X)}`,
+          );
+
+          // Deleting the recording takes its pieces with it.
+          const D = '2026-08-02-piece009';
+          seedLong(D);
+          bucket.set(`meetings/${D}/audio.wav`, Buffer.alloc(44));
+          bucket.set(`meetings/${D}/pieces/01.audio.wav`, Buffer.alloc(44));
+          bucket.set(`meetings/${D}/meta.json`, Buffer.from(JSON.stringify(meetingMeta(D))));
+          const deleted = await fetch(`${base}/${D}/audio`, { method: 'DELETE' });
+          check(
+            'deleting the recording deletes its pieces, and nothing else',
+            deleted.status === 200 &&
+              !bucket.has(`meetings/${D}/audio.wav`) &&
+              objects(D, 'pieces') === '' &&
+              bucket.has(`meetings/${D}/meta.json`),
+          );
+        } finally {
+          Object.assign(console, { log: real.log, warn: real.warn, error: real.error });
+          spend.__setLedgerForTests(undefined);
+        }
+      }
+    } finally {
+      Object.assign(console, { log: real.log, warn: real.warn, error: real.error });
+      config.gcsBucket = undefined;
+      config.transcribePieceSeconds = real.transcribePieceSeconds;
+      Object.assign(proto, {
+        save: real.save,
+        exists: real.exists,
+        download: real.download,
+        getMetadata: real.getMetadata,
+        delete: real.delete,
+        createWriteStream: real.createWriteStream,
+        createReadStream: real.createReadStream,
+      });
+      GcsBucket.prototype.getFiles = real.getFiles;
+      fs.rmSync(ledgerDir, { recursive: true, force: true });
     }
   }
 } catch (err) {
