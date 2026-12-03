@@ -1,8 +1,8 @@
 import { ThinkingLevel } from '@google/genai';
 import { alignTranscript, readSpeechActivity } from '../align.js';
-import { bytesPerSecond, config } from '../config.js';
-import { audioPart, generateJson } from '../gemini.js';
-import { audioSeconds as storedAudioSeconds, uploadAudioFromFile } from '../gcs.js';
+import { bytesPerSecond, config, WAV_HEADER_BYTES } from '../config.js';
+import { audioPart, generateJson, type AudioRef } from '../gemini.js';
+import * as gcs from '../gcs.js';
 import { diarizedTranscriptPrompt, TRANSCRIPT_SCHEMA } from '../prompts.js';
 import * as store from '../store.js';
 import { pcmDurationSeconds, pcmToWav, secondsToByteOffset } from '../wav.js';
@@ -17,17 +17,28 @@ interface RawSegments {
 /**
  * Produce the authoritative diarized transcript from the complete recording.
  *
- * Two routes, both ending in the same shape:
+ * Three routes, all ending in the same shape:
  *
- *   With GCS  -- the whole meeting goes to Gemini in one request. Best result,
+ *   With GCS, up to TRANSCRIBE_PIECE_SECONDS
+ *             -- the whole meeting goes to Gemini in one request. Best result,
  *                because the model hears every voice across the full duration
  *                and keeps its speaker labels stable throughout.
  *
- *   Without   -- the recording is cut into overlapping segments and transcribed
- *                in order, each one told which speakers have already been seen.
- *                Works with zero cloud setup; speaker labels drift a little more
- *                across seams, which the identification step then largely fixes
- *                because it works from names, not labels.
+ *   With GCS, longer
+ *             -- one reply cannot hold the transcript: it is capped at 65,536
+ *                tokens, which continuous speech fills in 1.5 to 2.3 hours.
+ *                The recording goes in pieces of at most that length, each
+ *                uploaded as its own object, in the same way as below.
+ *
+ *   Without   -- the recording is cut into overlapping segments small enough to
+ *                send inline and transcribed in order, each one told which
+ *                speakers have already been seen. Works with zero cloud setup;
+ *                speaker labels drift a little more across seams, which the
+ *                identification step then largely fixes because it works from
+ *                names, not labels.
+ *
+ * Each finished piece or segment is saved, so a run resumed or tried again
+ * pays only for the ones not yet done (see `transcribeInPieces`).
  *
  * Whenever the recording is on the local disk, the model's timestamps are then
  * put back on it (align.ts), from the live text and the speech in the audio:
@@ -48,13 +59,37 @@ export async function buildTranscript(
     // recorded while their audio is safe in Cloud Storage is the worst
     // possible answer, so look there before giving up.
     if (await gcsAudioAvailable(meetingId)) {
+      // By reference, so its length has to come from the stored object.
+      const storedBytes = await gcs.audioBytes(meetingId);
+      const storedSeconds = pcmDurationSeconds(storedBytes);
+      const pieces = planTranscription(storedSeconds, storedBytes);
+      if (pieces.length > 1) {
+        onProgress('Transcribing the archived recording in parts');
+        // Each piece is cut from the archived object by a range read and
+        // streamed into an object of its own: nothing is downloaded whole.
+        return transcribeInPieces({
+          meetingId,
+          expectedAttendees,
+          onProgress,
+          pieces,
+          recordingBytes: storedBytes,
+          label: 'transcribe-archived-piece',
+          audio: async (piece, key) => ({
+            ref: {
+              gcsUri: await gcs.uploadPieceFromArchive(meetingId, key, piece.startByte, piece.endByte),
+              mimeType: 'audio/wav',
+            },
+            seconds: pcmDurationSeconds(piece.endByte - piece.startByte),
+          }),
+        });
+      }
+
       onProgress('Transcribing the archived recording');
       const result = await generateJson<RawSegments>({
         model: config.models.transcribe,
         label: 'transcribe-archived',
         meetingId,
-        // By reference, so its length has to come from the stored object.
-        audioSeconds: await storedAudioSeconds(meetingId),
+        audioSeconds: storedSeconds,
         parts: [
           audioPart({
             gcsUri: `gs://${config.gcsBucket}/meetings/${meetingId}/audio.wav`,
@@ -81,14 +116,43 @@ export async function buildTranscript(
   }
 
   const totalSeconds = pcmDurationSeconds(totalBytes);
-  const wholeWavBytes = totalBytes + 44;
+  const pieces = planTranscription(totalSeconds, totalBytes);
 
   if (config.gcsBucket) {
     onProgress('Uploading recording');
     // Streamed, not buffered: a two hour meeting is ~230 MB and reading it into
     // memory to prepend 44 bytes doubled that on an instance that is also still
     // holding the app.
-    const uri = await uploadAudioFromFile(meetingId, store.pcmPath(meetingId), totalBytes);
+    //
+    // Uploaded whole even when it then goes in pieces: on Cloud Run the local
+    // copy dies with the instance, and this is the copy a run interrupted from
+    // here on carries on from (the archived route above).
+    const uri = await gcs.uploadAudioFromFile(meetingId, store.pcmPath(meetingId), totalBytes);
+
+    if (pieces.length > 1) {
+      const segments = await transcribeInPieces({
+        meetingId,
+        expectedAttendees,
+        onProgress,
+        pieces,
+        recordingBytes: totalBytes,
+        label: 'transcribe-piece',
+        audio: async (piece, key) => ({
+          ref: {
+            gcsUri: await gcs.uploadPieceFromFile(
+              meetingId,
+              key,
+              store.pcmPath(meetingId),
+              piece.startByte,
+              piece.endByte,
+            ),
+            mimeType: 'audio/wav',
+          },
+          seconds: pcmDurationSeconds(piece.endByte - piece.startByte),
+        }),
+      });
+      return alignToAudio(meetingId, segments, totalSeconds);
+    }
 
     onProgress(`Transcribing ${formatDuration(totalSeconds)} of audio in one pass`);
     const result = await generateJson<RawSegments>({
@@ -116,7 +180,7 @@ export async function buildTranscript(
     return alignToAudio(meetingId, normalise(result.segments ?? [], 0), totalSeconds);
   }
 
-  if (wholeWavBytes <= config.maxInlineAudioBytes) {
+  if (pieces.length === 1) {
     onProgress(`Transcribing ${formatDuration(totalSeconds)} of audio`);
     const pcm = await store.readPcmRange(meetingId, 0, totalBytes);
     const result = await generateJson<RawSegments>({
@@ -144,86 +208,284 @@ export async function buildTranscript(
     return alignToAudio(meetingId, normalise(result.segments ?? [], 0), totalSeconds);
   }
 
-  // Segmented fallback.
-  const { segmentSeconds, segmentOverlapSeconds } = config;
-  const stride = segmentSeconds - segmentOverlapSeconds;
-  const segmentCount = segmentCountFor(totalSeconds);
-
-  const all: TranscriptSegment[] = [];
-  const knownSpeakers = new Set<string>();
-  /** Where one segment's audio ends and the next begins. */
-  const seams: number[] = [];
-
-  for (let i = 0; i < segmentCount; i++) {
-    const startSec = i * stride;
-    if (startSec >= totalSeconds) break;
-    const endSec = Math.min(totalSeconds, startSec + segmentSeconds);
-
-    onProgress(
-      `Transcribing part ${i + 1} of ${segmentCount} (${formatDuration(startSec)}–${formatDuration(endSec)})`,
-    );
-
-    const pcm = await store.readPcmRange(
-      meetingId,
-      secondsToByteOffset(startSec),
-      secondsToByteOffset(endSec),
-    );
-    if (pcm.length === 0) continue;
-
-    const result = await generateJson<RawSegments>({
-      model: config.models.transcribe,
-      label: `transcribe-part-${i + 1}`,
-      meetingId,
-      audioSeconds: pcmDurationSeconds(pcm.length),
-      parts: [
-        audioPart({ bytes: pcmToWav(pcm), mimeType: 'audio/wav' }),
-        {
-          text: diarizedTranscriptPrompt({
-            offsetSeconds: startSec,
-            knownSpeakers: [...knownSpeakers],
-            expectedAttendees,
-            isFirstSegment: i === 0,
-          }),
-        },
-      ],
-      responseSchema: TRANSCRIPT_SCHEMA,
-      maxOutputTokens: TRANSCRIBE_MAX_OUTPUT_TOKENS,
-      // Transcription is perception, not reasoning. Unchecked, the model can
-      // think for minutes and starve the transcript of output tokens.
-      thinkingLevel: ThinkingLevel.MINIMAL,
-    });
-
-    // Clamp to the segment's own length. A model that reports a timestamp
-    // beyond the clip it was given -- which happens -- would otherwise put a
-    // quote minutes away from where it was actually said, and the citation
-    // would look perfectly plausible while pointing at the wrong moment.
-    const shifted = normalise(result.segments ?? [], startSec, endSec - startSec);
-    for (const s of shifted) knownSpeakers.add(s.speaker);
-
-    // Each segment owns a half-open slice of the timeline, splitting every
-    // overlap down the middle. The previous filter was a lower bound only, so
-    // the trailing half of each overlap was claimed by both neighbours -- about
-    // five seconds of speech transcribed and emitted twice at every seam, which
-    // dedupe only catches when the two renderings come out character-identical.
-    const from = i === 0 ? -Infinity : startSec + segmentOverlapSeconds / 2;
-    const until =
-      i === segmentCount - 1
-        ? Number.POSITIVE_INFINITY
-        : (i + 1) * stride + segmentOverlapSeconds / 2;
-    if (i > 0) seams.push(startSec);
-    all.push(...shifted.filter((s) => s.start >= from && s.start < until));
-  }
-
-  // Sorted per segment, but never across them until now. Segment boundaries do
-  // not guarantee ordering once anything has been clamped or dropped, and the
-  // transcript is read top to bottom by both the model drafting the minutes and
-  // the human checking them.
-  all.sort((a, b) => a.start - b.start);
+  // Segmented fallback: each segment sent inline.
+  const segments = await transcribeInPieces({
+    meetingId,
+    expectedAttendees,
+    onProgress,
+    pieces,
+    recordingBytes: totalBytes,
+    label: 'transcribe-part',
+    audio: async (piece) => {
+      const pcm = await store.readPcmRange(meetingId, piece.startByte, piece.endByte);
+      if (pcm.length === 0) return null;
+      return {
+        ref: { bytes: pcmToWav(pcm), mimeType: 'audio/wav' },
+        seconds: pcmDurationSeconds(pcm.length),
+      };
+    },
+  });
   // Aligned once, after the seams are settled, like the other routes. The live
   // text places every sentence on the recording directly, whichever call
   // transcribed it, so nothing is gained by aligning call by call -- and
   // dedupe matches the two copies of a seam sentence by the model's times.
-  return alignToAudio(meetingId, dedupe(all, seams), totalSeconds);
+  return alignToAudio(meetingId, segments, totalSeconds);
+}
+
+/** One request's share of the recording. */
+interface Piece {
+  /** From 0. */
+  index: number;
+  /** Seconds into the recording. */
+  start: number;
+  end: number;
+  /** The same span in bytes of PCM, on sample boundaries. */
+  startByte: number;
+  endByte: number;
+}
+
+/**
+ * The requests the final transcript takes: one piece, or several overlapping
+ * ones -- inline-sized segments without a bucket, pieces of at most
+ * TRANSCRIBE_PIECE_SECONDS with one. The same plan prices the run (estimate.ts),
+ * so what is offered and what is sent cannot disagree.
+ */
+function planTranscription(totalSeconds: number, totalBytes: number): Piece[] {
+  if (config.gcsBucket) {
+    // Spread evenly. Cut at the full length, a recording of a round number of
+    // hours ends in a piece of a few seconds -- one more request, and a
+    // "part 4 of 4" with nothing in it.
+    return planPieces(totalSeconds, totalBytes, config.transcribePieceSeconds, true);
+  }
+  if (totalBytes + WAV_HEADER_BYTES <= config.maxInlineAudioBytes) {
+    return planPieces(totalSeconds, totalBytes, Number.POSITIVE_INFINITY, false);
+  }
+  return planPieces(totalSeconds, totalBytes, config.segmentSeconds, false);
+}
+
+/**
+ * Overlapping pieces of at most `maxSeconds` covering the recording.
+ *
+ * Without `spread` every piece but the last is exactly `maxSeconds` long, as
+ * the segments always were; with it they all have the same length.
+ */
+function planPieces(
+  totalSeconds: number,
+  totalBytes: number,
+  maxSeconds: number,
+  spread: boolean,
+): Piece[] {
+  const overlap = config.segmentOverlapSeconds;
+  const whole = totalBytes - (totalBytes % 2);
+  const count = pieceCountFor(totalSeconds, maxSeconds);
+  if (count === 1) {
+    return [{ index: 0, start: 0, end: totalSeconds, startByte: 0, endByte: whole }];
+  }
+  const span = spread ? (totalSeconds + (count - 1) * overlap) / count : maxSeconds;
+  const stride = span - overlap;
+  const pieces: Piece[] = [];
+  for (let i = 0; i < count; i++) {
+    const start = i * stride;
+    if (start >= totalSeconds) break;
+    const last = i === count - 1;
+    const end = last ? totalSeconds : Math.min(totalSeconds, start + span);
+    pieces.push({
+      index: i,
+      start,
+      end,
+      startByte: secondsToByteOffset(start),
+      endByte: last ? whole : Math.min(whole, secondsToByteOffset(end)),
+    });
+  }
+  return pieces;
+}
+
+function pieceCountFor(totalSeconds: number, maxSeconds: number): number {
+  const stride = maxSeconds - config.segmentOverlapSeconds;
+  // Counted by stride, the last segment is often a one-second runt whose output
+  // is then filtered away entirely -- a wasted model call and a misleading
+  // "part 11 of 11". Each segment is stride + overlap long, so count from that.
+  return totalSeconds <= maxSeconds ? 1 : Math.ceil((totalSeconds - maxSeconds) / stride) + 1;
+}
+
+/** A finished piece as saved: what it was cut from, and what came back. */
+interface SavedPiece {
+  piece: number;
+  of: number;
+  start: number;
+  end: number;
+  /** Length of the recording it was cut from. Saved pieces of any other are not used. */
+  recordingBytes: number;
+  /** In meeting time, clamped to the piece; before the seams are settled. */
+  segments: TranscriptSegment[];
+}
+
+const pieceKeyOf = (piece: Piece) => String(piece.index + 1).padStart(2, '0');
+
+/**
+ * Transcribe overlapping pieces in order, each told which speakers the ones
+ * before it heard, and stitch them: every piece owns half of each overlap, and
+ * a sentence heard on both sides of a seam is kept once.
+ *
+ * Each finished piece is saved -- in the meeting folder, and with a bucket
+ * beside the meeting's documents there -- before the next starts. A run that
+ * is resumed or tried again uses those and pays only for the rest; the
+ * speakers each remaining piece is told about are the same as the first time.
+ * They are discarded once the transcript is saved (`discardTranscriptPieces`).
+ */
+async function transcribeInPieces(run: {
+  meetingId: string;
+  expectedAttendees: string[];
+  onProgress: (message: string) => void;
+  pieces: Piece[];
+  recordingBytes: number;
+  /** Each call is labelled this, then its piece number. */
+  label: string;
+  /** A piece's audio as sent, and its length; null if it has none. */
+  audio: (piece: Piece, key: string) => Promise<{ ref: AudioRef; seconds: number } | null>;
+}): Promise<TranscriptSegment[]> {
+  const { meetingId, pieces } = run;
+  const overlap = config.segmentOverlapSeconds;
+  const count = pieces.length;
+
+  // What another instance finished before this one took over, and nothing
+  // that re-processing from scratch has discarded since.
+  await gcs.replaceTranscriptPieces(meetingId, store.transcriptPiecesDir(meetingId));
+
+  const all: TranscriptSegment[] = [];
+  const knownSpeakers = new Set<string>();
+  /** Where one piece's audio ends and the next begins. */
+  const seams: number[] = [];
+
+  for (const piece of pieces) {
+    const i = piece.index;
+    const key = pieceKeyOf(piece);
+    let shifted = savedSegments(
+      await store.readTranscriptPiece(meetingId, key),
+      piece,
+      count,
+      run.recordingBytes,
+    );
+
+    if (shifted) {
+      console.log(`[transcribe] ${meetingId}: part ${i + 1} of ${count} was already done`);
+    } else {
+      run.onProgress(`Transcribing part ${i + 1} of ${count} (${formatRange(piece.start, piece.end)})`);
+      const audio = await run.audio(piece, key);
+      if (!audio) continue;
+
+      const result = await generateJson<RawSegments>({
+        model: config.models.transcribe,
+        label: `${run.label}-${i + 1}`,
+        meetingId,
+        audioSeconds: audio.seconds,
+        parts: [
+          audioPart(audio.ref),
+          {
+            text: diarizedTranscriptPrompt({
+              offsetSeconds: piece.start,
+              knownSpeakers: [...knownSpeakers],
+              expectedAttendees: run.expectedAttendees,
+              isFirstSegment: i === 0,
+            }),
+          },
+        ],
+        responseSchema: TRANSCRIPT_SCHEMA,
+        maxOutputTokens: TRANSCRIBE_MAX_OUTPUT_TOKENS,
+        // Transcription is perception, not reasoning. Unchecked, the model can
+        // think for minutes and starve the transcript of output tokens.
+        thinkingLevel: ThinkingLevel.MINIMAL,
+      });
+
+      // Clamp to the piece's own length. A model that reports a timestamp
+      // beyond the clip it was given -- which happens -- would otherwise put a
+      // quote minutes away from where it was actually said, and the citation
+      // would look perfectly plausible while pointing at the wrong moment.
+      shifted = normalise(result.segments ?? [], piece.start, piece.end - piece.start);
+
+      const saved: SavedPiece = {
+        piece: i + 1,
+        of: count,
+        start: piece.start,
+        end: piece.end,
+        recordingBytes: run.recordingBytes,
+        segments: shifted,
+      };
+      const text = JSON.stringify(saved);
+      await store.writeTranscriptPiece(meetingId, key, text);
+      // Before the next piece is paid for: the bucket is what another
+      // instance resumes from.
+      await gcs.saveTranscriptPiece(meetingId, key, text);
+    }
+
+    for (const s of shifted) knownSpeakers.add(s.speaker);
+
+    // Each piece owns a half-open slice of the timeline, splitting every
+    // overlap down the middle. The previous filter was a lower bound only, so
+    // the trailing half of each overlap was claimed by both neighbours -- about
+    // five seconds of speech transcribed and emitted twice at every seam, which
+    // dedupe only catches when the two renderings come out character-identical.
+    const next = pieces[i + 1];
+    const from = i === 0 ? Number.NEGATIVE_INFINITY : piece.start + overlap / 2;
+    const until = next ? next.start + overlap / 2 : Number.POSITIVE_INFINITY;
+    if (i > 0) seams.push(piece.start);
+    all.push(...shifted.filter((s) => s.start >= from && s.start < until));
+  }
+
+  // Sorted per piece, but never across them until now. Piece boundaries do
+  // not guarantee ordering once anything has been clamped or dropped, and the
+  // transcript is read top to bottom by both the model drafting the minutes and
+  // the human checking them.
+  all.sort((a, b) => a.start - b.start);
+  return dedupe(all, seams);
+}
+
+/** A saved piece's segments, if it is this piece of this recording. */
+function savedSegments(
+  raw: unknown,
+  piece: Piece,
+  count: number,
+  recordingBytes: number,
+): TranscriptSegment[] | null {
+  const saved = raw as Partial<SavedPiece> | null;
+  if (
+    !saved ||
+    saved.piece !== piece.index + 1 ||
+    saved.of !== count ||
+    saved.start !== piece.start ||
+    saved.end !== piece.end ||
+    saved.recordingBytes !== recordingBytes ||
+    !Array.isArray(saved.segments)
+  ) {
+    return null;
+  }
+  return saved.segments.filter(
+    (s) =>
+      s &&
+      typeof s.text === 'string' &&
+      typeof s.speaker === 'string' &&
+      Number.isFinite(s.start) &&
+      Number.isFinite(s.end),
+  );
+}
+
+/**
+ * Forget the finished pieces of a transcript, here and in the bucket, and the
+ * pieces of the recording uploaded for them. For once the transcript is saved,
+ * and before re-processing from scratch.
+ *
+ * Throws if the saved pieces could not be removed from the bucket: a run that
+ * is meant to start over would otherwise quietly reuse them. The recording's
+ * pieces are only logged when they fail -- a new run uploads its own over
+ * them, and the bucket's lifecycle rule on recordings catches what is left.
+ */
+export async function discardTranscriptPieces(meetingId: string): Promise<void> {
+  await store.discardTranscriptPieces(meetingId);
+  if (!config.gcsBucket) return;
+  await gcs
+    .deletePieceAudio(meetingId)
+    .catch((err) => console.warn(`[transcribe] could not delete the recording's pieces for ${meetingId}:`, err));
+  await gcs.deleteTranscriptPieces(meetingId);
 }
 
 /**
@@ -332,31 +594,26 @@ function normaliseText(t: string): string {
 }
 
 /**
- * How many model calls the final transcript takes: one, unless the meeting is
- * too long to send inline and there is no bucket to send it by reference.
+ * How many model calls the final transcript takes, and the most audio any one
+ * of them is sent: one call for the whole recording, unless it is too long to
+ * send inline without a bucket, or too long for one reply with one.
  */
-export function transcriptionCalls(totalSeconds: number): number {
-  const wholeWavBytes = Math.ceil(totalSeconds * bytesPerSecond) + 44;
-  if (config.gcsBucket || wholeWavBytes <= config.maxInlineAudioBytes) return 1;
-  return segmentCountFor(totalSeconds);
+export function transcriptionPlan(totalSeconds: number): { calls: number; longestSeconds: number } {
+  const pieces = planTranscription(totalSeconds, Math.ceil(totalSeconds * bytesPerSecond));
+  return {
+    calls: pieces.length,
+    longestSeconds: Math.max(0, ...pieces.map((p) => p.end - p.start)),
+  };
 }
 
-function segmentCountFor(totalSeconds: number): number {
-  const { segmentSeconds, segmentOverlapSeconds } = config;
-  const stride = segmentSeconds - segmentOverlapSeconds;
-  // Counted by stride, the last segment is often a one-second runt whose output
-  // is then filtered away entirely -- a wasted model call and a misleading
-  // "part 11 of 11". Each segment is stride + overlap long, so count from that.
-  return totalSeconds <= segmentSeconds
-    ? 1
-    : Math.ceil((totalSeconds - segmentSeconds) / stride) + 1;
+export function transcriptionCalls(totalSeconds: number): number {
+  return transcriptionPlan(totalSeconds).calls;
 }
 
 async function gcsAudioAvailable(meetingId: string): Promise<boolean> {
   if (!config.gcsBucket) return false;
   try {
-    const { audioExists } = await import('../gcs.js');
-    return await audioExists(meetingId);
+    return await gcs.audioExists(meetingId);
   } catch {
     return false;
   }
@@ -366,4 +623,17 @@ export function formatDuration(seconds: number): string {
   const m = Math.floor(seconds / 60);
   const s = Math.floor(seconds % 60);
   return m > 0 ? `${m}m ${s.toString().padStart(2, '0')}s` : `${s}s`;
+}
+
+/** "5:20–10:30", or "1:00:00–2:00:00" once the range reaches an hour. */
+function formatRange(start: number, end: number): string {
+  const hours = end >= 3_600;
+  const clock = (seconds: number) => {
+    const whole = Math.floor(seconds);
+    const h = Math.floor(whole / 3_600);
+    const m = Math.floor((whole % 3_600) / 60);
+    const s = (whole % 60).toString().padStart(2, '0');
+    return hours ? `${h}:${m.toString().padStart(2, '0')}:${s}` : `${Math.floor(whole / 60)}:${s}`;
+  };
+  return `${clock(start)}–${clock(end)}`;
 }

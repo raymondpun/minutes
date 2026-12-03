@@ -2,7 +2,7 @@ import { bytesPerSecond, config, liveChunkBytes } from './config.js';
 import { MAX_ATTEMPTS } from './gemini.js';
 import { applySpeakerNames, IDENTIFY_MAX_OUTPUT_TOKENS } from './pipeline/identify.js';
 import { MINUTES_MAX_OUTPUT_TOKENS } from './pipeline/minutes.js';
-import { TRANSCRIBE_MAX_OUTPUT_TOKENS, transcriptionCalls } from './pipeline/transcribe.js';
+import { TRANSCRIBE_MAX_OUTPUT_TOKENS, transcriptionPlan } from './pipeline/transcribe.js';
 import {
   DIGEST_SCHEMA,
   diarizedTranscriptPrompt,
@@ -95,8 +95,12 @@ function stageCeilings(
     : (transcript.length + unknownTranscriptBytes / 20) * NAME_BYTES;
 
   if (from === 'transcribing') {
-    const calls = transcriptionCalls(audioSeconds);
-    // Segments overlap, so together they are a little longer than the meeting.
+    // One call, or one per piece: inline segments without a bucket, pieces of
+    // at most TRANSCRIBE_PIECE_SECONDS with one.
+    const { calls, longestSeconds } = transcriptionPlan(audioSeconds);
+    // Pieces overlap, so together they are a little longer than the meeting:
+    // one overlap fewer than there are pieces, and each call's audio is
+    // reserved rounded up to a whole token.
     const seconds = audioSeconds + calls * config.segmentOverlapSeconds;
     const prompt =
       bytes(
@@ -113,17 +117,16 @@ function stageCeilings(
       models.transcribe,
       {
         text: prompt * calls,
-        audio: seconds * AUDIO_TOKENS_PER_SECOND,
+        audio: seconds * AUDIO_TOKENS_PER_SECOND + calls,
         output: TRANSCRIBE_MAX_OUTPUT_TOKENS * calls,
       },
       at,
     );
-    const firstSeconds = calls === 1 ? audioSeconds : config.segmentSeconds;
     const firstCall = worstCaseNano(
       models.transcribe,
       {
         text: prompt,
-        audio: firstSeconds * AUDIO_TOKENS_PER_SECOND,
+        audio: Math.ceil(longestSeconds * AUDIO_TOKENS_PER_SECOND),
         output: TRANSCRIBE_MAX_OUTPUT_TOKENS,
       },
       at,

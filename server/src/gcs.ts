@@ -66,9 +66,26 @@ export async function uploadAudioFromFile(
   pcmPath: string,
   totalBytes: number,
 ): Promise<string> {
-  const header = wavHeader(totalBytes);
+  // Exactly the bytes the header describes, and the cost was reserved for.
+  // A recording still being appended to would otherwise send more audio than
+  // either says.
+  return uploadWav(`meetings/${meetingId}/audio.wav`, totalBytes, () =>
+    fs.createReadStream(pcmPath, { start: 0, end: totalBytes - 1 }),
+  );
+}
+
+/**
+ * Write a WAV object from PCM that is never held in memory: the header, then
+ * `source`, which must give exactly `dataLength` bytes -- the header says so,
+ * and the cost of the audio was reserved for that length.
+ */
+async function uploadWav(
+  objectName: string,
+  dataLength: number,
+  source: () => AsyncIterable<unknown>,
+): Promise<string> {
+  const header = wavHeader(dataLength);
   if (!config.gcsBucket) throw new Error('GCS_BUCKET is not configured');
-  const objectName = `meetings/${meetingId}/audio.wav`;
 
   const target = client()
     .bucket(config.gcsBucket)
@@ -77,12 +94,16 @@ export async function uploadAudioFromFile(
 
   async function* body() {
     yield header;
-    if (totalBytes <= 0) return;
-    // Exactly the bytes the header describes, and the cost was reserved for.
-    // A recording still being appended to would otherwise send more audio than
-    // either says.
-    for await (const chunk of fs.createReadStream(pcmPath, { start: 0, end: totalBytes - 1 })) {
+    if (dataLength <= 0) return;
+    let sent = 0;
+    for await (const chunk of source()) {
+      sent += (chunk as Buffer).length;
       yield chunk as Buffer;
+    }
+    // Thrown inside the stream, so the upload is abandoned rather than saved
+    // with a header that does not match it.
+    if (sent !== dataLength) {
+      throw new Error(`${objectName}: read ${sent} bytes of audio, expected ${dataLength}`);
     }
   }
 
@@ -123,13 +144,136 @@ export async function downloadAudioToFile(meetingId: string, pcmPath: string): P
   }
 }
 
-/** Called when retention is off -- the recording should not outlive its purpose. */
-export async function deleteAudio(meetingId: string): Promise<void> {
+/* ------------------------------------------------------------- pieces --- */
+
+/**
+ * A recording too long for one transcript reply is transcribed in pieces, each
+ * uploaded as its own WAV. Named to end in "audio.wav" so that the bucket's
+ * lifecycle rule on recordings also removes any a failed run leaves behind,
+ * and kept in a folder of their own, so that nothing reading the meeting's own
+ * objects (its documents, its recording) ever takes one for either.
+ */
+const PIECE_KEY = /^\d{2,4}$/;
+
+function pieceKey(key: string): string {
+  if (!PIECE_KEY.test(key)) throw new Error(`Not a transcript piece: ${key}`);
+  return key;
+}
+
+const piecesPrefix = (meetingId: string) => `meetings/${meetingId}/pieces/`;
+const pieceDocsPrefix = (meetingId: string) => `meetings/${meetingId}/transcript-pieces/`;
+
+/** Upload bytes [startByte, endByte) of the local PCM as one piece. */
+export async function uploadPieceFromFile(
+  meetingId: string,
+  key: string,
+  pcmPath: string,
+  startByte: number,
+  endByte: number,
+): Promise<string> {
+  return uploadWav(`${piecesPrefix(meetingId)}${pieceKey(key)}.audio.wav`, endByte - startByte, () =>
+    fs.createReadStream(pcmPath, { start: startByte, end: endByte - 1 }),
+  );
+}
+
+/**
+ * Upload bytes [startByte, endByte) of the archived recording's PCM as one
+ * piece, streamed from a range read of it: after a cold start there is no
+ * local copy, and the whole recording is hundreds of megabytes.
+ */
+export async function uploadPieceFromArchive(
+  meetingId: string,
+  key: string,
+  startByte: number,
+  endByte: number,
+): Promise<string> {
+  if (!config.gcsBucket) throw new Error('GCS_BUCKET is not configured');
+  const archived = client().bucket(config.gcsBucket).file(`meetings/${meetingId}/audio.wav`);
+  return uploadWav(`${piecesPrefix(meetingId)}${pieceKey(key)}.audio.wav`, endByte - startByte, () =>
+    archived.createReadStream({
+      start: WAV_HEADER_BYTES + startByte,
+      // GCS ranges are inclusive.
+      end: WAV_HEADER_BYTES + endByte - 1,
+    }),
+  );
+}
+
+/**
+ * The objects under `prefix` whose remaining name matches `pattern`. Checked
+ * here rather than trusted to the listing: a listing that returned more than
+ * was asked for must never lead to deleting anything else.
+ */
+async function listUnder(prefix: string, pattern: RegExp) {
+  if (!config.gcsBucket) return [];
+  const [files] = await client().bucket(config.gcsBucket).getFiles({ prefix });
+  return files.filter(
+    (f) => f.name.startsWith(prefix) && pattern.test(f.name.slice(prefix.length)),
+  );
+}
+
+/** Delete every piece of a meeting's recording. */
+export async function deletePieceAudio(meetingId: string): Promise<void> {
+  const files = await listUnder(piecesPrefix(meetingId), /^\d{2,4}\.audio\.wav$/);
+  await Promise.all(files.map((f) => f.delete({ ignoreNotFound: true })));
+}
+
+/** Keep a finished piece of a transcript beside the meeting's documents. */
+export async function saveTranscriptPiece(
+  meetingId: string,
+  key: string,
+  text: string,
+): Promise<void> {
   if (!config.gcsBucket) return;
   await client()
     .bucket(config.gcsBucket)
-    .file(`meetings/${meetingId}/audio.wav`)
-    .delete({ ignoreNotFound: true });
+    .file(`${pieceDocsPrefix(meetingId)}${pieceKey(key)}.json`)
+    .save(text, { resumable: false, contentType: 'application/json' });
+}
+
+/**
+ * Make this instance's finished pieces match the bucket's exactly: each one
+ * there fetched over the copy here, and any copy here that the bucket does not
+ * have removed. The bucket is the record: a piece is saved there as it
+ * finishes, and re-processing from scratch removes them there, whichever
+ * instance does it. Throws on any failure.
+ */
+export async function replaceTranscriptPieces(meetingId: string, dir: string): Promise<void> {
+  if (!config.gcsBucket) return;
+  const prefix = pieceDocsPrefix(meetingId);
+  const files = await listUnder(prefix, /^\d{2,4}\.json$/);
+  await fsp.mkdir(dir, { recursive: true });
+  const names = new Set<string>();
+  for (const file of files) {
+    const name = file.name.slice(prefix.length);
+    names.add(name);
+    const [contents] = await file.download();
+    const dest = path.join(dir, name);
+    const tmp = `${dest}.${process.pid}.${Math.random().toString(16).slice(2)}.replace`;
+    await fsp.writeFile(tmp, contents);
+    await fsp.rename(tmp, dest);
+  }
+  for (const name of await fsp.readdir(dir)) {
+    if (!names.has(name)) await fsp.rm(path.join(dir, name), { force: true });
+  }
+}
+
+/** Delete a meeting's finished pieces of a transcript from the bucket. */
+export async function deleteTranscriptPieces(meetingId: string): Promise<void> {
+  const files = await listUnder(pieceDocsPrefix(meetingId), /^\d{2,4}\.json$/);
+  await Promise.all(files.map((f) => f.delete({ ignoreNotFound: true })));
+}
+
+/** Called when retention is off -- the recording should not outlive its purpose. */
+export async function deleteAudio(meetingId: string): Promise<void> {
+  if (!config.gcsBucket) return;
+  await Promise.all([
+    client()
+      .bucket(config.gcsBucket)
+      .file(`meetings/${meetingId}/audio.wav`)
+      .delete({ ignoreNotFound: true }),
+    // The pieces are the same recording.
+    deletePieceAudio(meetingId),
+  ]);
 }
 
 /**
@@ -137,6 +281,11 @@ export async function deleteAudio(meetingId: string): Promise<void> {
  * cost of transcribing it before the call, when the audio goes by reference.
  */
 export async function audioSeconds(meetingId: string): Promise<number> {
+  return (await audioBytes(meetingId)) / bytesPerSecond;
+}
+
+/** Bytes of PCM in the stored recording, after its header. */
+export async function audioBytes(meetingId: string): Promise<number> {
   if (!config.gcsBucket) throw new Error('GCS_BUCKET is not configured');
   const [metadata] = await client()
     .bucket(config.gcsBucket)
@@ -146,7 +295,7 @@ export async function audioSeconds(meetingId: string): Promise<number> {
   if (!Number.isFinite(size) || size < 0) {
     throw new Error(`The stored recording for ${meetingId} has no usable size`);
   }
-  return Math.max(0, size - WAV_HEADER_BYTES) / bytesPerSecond;
+  return Math.max(0, size - WAV_HEADER_BYTES);
 }
 
 export async function audioExists(meetingId: string): Promise<boolean> {

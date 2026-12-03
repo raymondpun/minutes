@@ -150,6 +150,20 @@ export const config = {
   segmentOverlapSeconds: 10,
 
   /**
+   * Longest piece of a recording transcribed in one request when it goes by
+   * reference through the bucket. Not a request-size limit but an output one:
+   * the transcript comes back as one JSON reply capped at 65,536 tokens, and a
+   * real recording used about 12.6 tokens a second of continuous speech, so a
+   * single reply runs out somewhere between 1.5 and 2.3 hours. An hour leaves
+   * room for faster speech. Longer recordings go in pieces of at most this
+   * length, overlapping like the segments above. At least a minute.
+   */
+  transcribePieceSeconds: Math.max(
+    60,
+    Math.floor(positiveNumber(process.env.TRANSCRIBE_PIECE_SECONDS, 3_600)),
+  ),
+
+  /**
    * The live pass batches audio before transcribing it, and the batch size
    * ramps.
    *
