@@ -14,6 +14,7 @@ import {
   SPEAKERS_SCHEMA,
   TRANSCRIPT_SCHEMA,
 } from './prompts.js';
+import { DIGEST_TEXT_MAX_BYTES, HEADING_MAX_CHARS, LIVE_TEXT_MAX_BYTES } from './live-session.js';
 import { toUsd } from './pricing.js';
 import { AUDIO_TOKENS_PER_SECOND, ledger, remainingByLimit, worstCaseNano } from './spend.js';
 import type {
@@ -175,8 +176,14 @@ function stageCeilings(
 /** The live prompt is sent with up to 240 characters of the last chunk's text. */
 const LIVE_TAIL = '字'.repeat(240);
 
-/** Room for the three earlier headings a summary is sent with. */
-const DIGEST_HEADINGS_BYTES = 3 * 200;
+/**
+ * The three earlier headings a summary is sent with: each cut to
+ * HEADING_MAX_CHARS, at up to three bytes a character, plus its list marker.
+ */
+const DIGEST_HEADINGS_BYTES = 3 * (HEADING_MAX_CHARS * 3 + 8);
+
+/** Times in the summary prompt grow with the recording ("4:00:00"). */
+const DIGEST_CLOCK_BYTES = 32;
 
 /**
  * The most the live steps can cost over a whole recording, in nano-dollars,
@@ -204,28 +211,35 @@ export function liveReplayCeiling(
   let total = 0;
   let firstCall = 0;
   let held = 0;
+  let chunks = 0;
   const whole = Math.ceil(audioSeconds);
   for (let second = 1; second <= whole; second++) {
     held += bytesPerSecond;
     if (held < liveChunkBytes(second) && second < whole) continue;
     const cost = liveCall(held / bytesPerSecond);
+    chunks++;
     if (firstCall === 0) firstCall = cost;
     total += cost;
     held = 0;
   }
 
-  // The live text of a window is not known yet; at the rate a transcript is
-  // estimated at, as plain text.
+  // Summaries. A summary starts at least a window after the one before,
+  // whether that one worked or not (live-session.ts), so there are at most
+  // this many, plus the last stretch's. Each is sent at most every chunk's
+  // live text at its cap -- the window plus any text kept from failed
+  // summaries before it -- and never more than DIGEST_TEXT_MAX_BYTES.
   const window = config.digestIntervalSeconds;
   const blocks = Math.floor(audioSeconds / window) + 1;
+  const liveTextBytes = Math.min(chunks * (LIVE_TEXT_MAX_BYTES + 1), DIGEST_TEXT_MAX_BYTES);
   const digest = worstCaseNano(
     models.digest,
     {
       text:
         bytes(digestPrompt({ text: '', recentHeadings: [], fromSeconds: 0, toSeconds: window })) +
+        DIGEST_CLOCK_BYTES +
         DIGEST_HEADINGS_BYTES +
         schemaBytes(DIGEST_SCHEMA) +
-        window * TRANSCRIPT_BYTES_PER_SECOND,
+        liveTextBytes,
       audio: 0,
       output: 4_096,
     },

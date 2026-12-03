@@ -18,6 +18,45 @@ import type { ServerEvent, SpendScope } from './types.js';
  * already on disk, and everything here is disposable -- the transcript that
  * matters is made from the file at the end.
  */
+/**
+ * Most live text kept from one chunk, in UTF-8 bytes. A chunk's answer is
+ * capped at 4,096 output tokens; normal speech is a few kilobytes at most, and
+ * this cut only matters to a model stuck repeating itself. It is what bounds
+ * the summaries' input, and so what the price of a replay can count on.
+ */
+export const LIVE_TEXT_MAX_BYTES = 16 * 1024;
+
+/**
+ * Most live text one summary is sent, in UTF-8 bytes. Normally a window is a
+ * few kilobytes; after failed summaries their text is kept for the next one,
+ * and past this the oldest of it is dropped.
+ */
+export const DIGEST_TEXT_MAX_BYTES = 64 * 1024;
+
+/** Longest heading passed on to the next summaries, in characters. */
+export const HEADING_MAX_CHARS = 200;
+
+/** `text` cut to at most `max` bytes of UTF-8, never mid-character. */
+function cutToBytes(text: string, max: number): string {
+  const encoded = Buffer.from(text, 'utf8');
+  if (encoded.length <= max) return text;
+  // A character cut in two decodes as U+FFFD; drop it.
+  return encoded.subarray(0, max).toString('utf8').replace(/\uFFFD+$/, '');
+}
+
+/** The newest lines that fit in `max` bytes, joined as a summary's input. */
+function newestWithin(lines: string[], max: number): string {
+  let used = 0;
+  let from = lines.length;
+  while (from > 0) {
+    const size = Buffer.byteLength(lines[from - 1]!) + (from < lines.length ? 1 : 0);
+    if (used + size > max) break;
+    used += size;
+    from--;
+  }
+  return lines.slice(from).join('\n');
+}
+
 export interface LiveSessionOptions {
   meetingId: string;
   /** Where events for a watching client go. A replay has nobody watching. */
@@ -157,6 +196,12 @@ export function createLiveSession(opts: LiveSessionOptions): LiveSession {
   let digestFrom = 0;
   const digestHeadings: string[] = [];
   let digestRunning = false;
+  /**
+   * After a failed summary, not before this point in the recording. The text
+   * is kept for the next one, but trying again on every chunk -- each try up
+   * to four billed attempts -- had no ceiling.
+   */
+  let digestRetryAt = 0;
 
   /**
    * Fold everything transcribed since the last block into a summary block.
@@ -166,12 +211,13 @@ export function createLiveSession(opts: LiveSessionOptions): LiveSession {
   const maybeDigest = async (nowSeconds: number, force = false) => {
     if (digestRunning || digestBuffer.length === 0) return;
     const elapsed = nowSeconds - digestFrom;
-    if (!force && elapsed < config.digestIntervalSeconds) return;
+    if (!force && (elapsed < config.digestIntervalSeconds || nowSeconds < digestRetryAt)) return;
     // A forced flush of a few seconds of speech is not worth a summary block.
     if (force && elapsed < 45) return;
 
     digestRunning = true;
-    const text = digestBuffer.join('\n');
+    // Bounded, which keeps the summary's price bounded too.
+    const text = newestWithin(digestBuffer, DIGEST_TEXT_MAX_BYTES);
     const from = digestFrom;
     digestBuffer = [];
     digestFrom = nowSeconds;
@@ -184,7 +230,7 @@ export function createLiveSession(opts: LiveSessionOptions): LiveSession {
         toSeconds: nowSeconds,
         meetingId,
       });
-      digestHeadings.push(block.heading);
+      digestHeadings.push(block.heading.slice(0, HEADING_MAX_CHARS));
       await store.appendDigest(meetingId, block);
       send({ type: 'digest', block });
     } catch (err) {
@@ -196,6 +242,7 @@ export function createLiveSession(opts: LiveSessionOptions): LiveSession {
       }
       digestBuffer = [...text.split('\n'), ...digestBuffer];
       digestFrom = Math.min(digestFrom, from);
+      digestRetryAt = nowSeconds + config.digestIntervalSeconds;
     } finally {
       digestRunning = false;
     }
@@ -229,7 +276,7 @@ export function createLiveSession(opts: LiveSessionOptions): LiveSession {
       liveQueue = track(
         liveQueue.then(async () => {
           try {
-            const text = await transcribeChunk(chunk, tail, meetingId);
+            const text = cutToBytes(await transcribeChunk(chunk, tail, meetingId), LIVE_TEXT_MAX_BYTES);
             if (!text) return;
             tail = text.slice(-240);
             await store.appendLive(meetingId, { start: startsAt, end: endsAt, text });
