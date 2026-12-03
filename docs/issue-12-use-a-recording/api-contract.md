@@ -167,3 +167,24 @@ argument.
   live text and summary blocks as they arrive, by polling. With `liveLimit` set: "Live text stopped at the <limit>
   limit. The transcript and minutes still run."
 - After that the existing screens, unchanged. Home list: uploaded meetings get a small "Uploaded" label.
+
+## 7. Revision after testing (BUG-1, BUG-2)
+
+Tests found that ffprobe's length is not reliable: a webm recorded in a browser has none (refused), and a VBR mp3
+without a Xing header reported 33.8 s for 120 s of audio (priced for 34 s, charged for 120 s; and a file that
+decodes past the limit was cut silently by `-t`). So the price must come from the converted audio, not the probe:
+
+- **finish** checks the container with ffprobe as before (format allowlist, an audio stream; a missing duration is
+  no longer a refusal), then answers **202** with the meta in status `converting` and converts in the background
+  (free: no model call, no run slot needed beyond the existing claim). When `audio.pcm` is complete it sets
+  `durationSeconds` and `upload.durationSeconds` from the PCM's real length and status `uploaded`, then deletes
+  `upload.src`. A recording that decodes to more than `UPLOAD_MAX_SECONDS` is refused with a message giving the
+  limit, never cut.
+- The confirm screen's offer (`GET /upload/offer`) therefore prices the real length.
+- **process** goes straight to `replaying` → transcription. `failedStage: 'converting'` now only arises before
+  consent: Try again re-converts and returns to `uploaded`; it never starts a paid step.
+- An interrupted conversion (restart) converts again from `upload.src` and returns to `uploaded`.
+- Stale `audio.pcm.*.tmp` files in the meeting folder are removed when a conversion starts.
+- `UPLOAD_MAX_SECONDS` default raised to 14400 (4 h), once #4 lets a bucket transcribe that much.
+- Web: after finish answers 202, the app polls the meeting (status `converting` shows the Processing screen with an
+  indeterminate bar) and moves to the confirm screen when the status becomes `uploaded`.
