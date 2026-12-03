@@ -637,6 +637,9 @@ app.get(
     let to: number;
     if (segment) {
       from = Math.max(0, segment.start - CLIP_MARGIN_SECONDS);
+      // A quote late in a long segment would fall past the cap below and the
+      // clip would not contain it: then start just before the quote instead.
+      if (at > from + CLIP_MAX_SECONDS - CLIP_MARGIN_SECONDS) from = Math.max(0, at - CLIP_MARGIN_SECONDS);
       // Capped: one runaway segment (a model that never split a monologue)
       // must not turn a quote's clip into a download of the meeting.
       to = Math.min(segment.end + CLIP_MARGIN_SECONDS, from + CLIP_MAX_SECONDS);
