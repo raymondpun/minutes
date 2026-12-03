@@ -99,6 +99,11 @@ export interface MeetingMeta {
   source?: MeetingSource;
   upload?: UploadInfo;
   /**
+   * When someone confirmed that everyone recorded agreed to an uploaded
+   * recording being processed. Nothing paid runs on an upload without it.
+   */
+  consentedAt?: string;
+  /**
    * Set when live text stopped at a spending limit during a replay. Not a
    * failure: the transcript and minutes still run.
    */

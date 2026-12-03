@@ -250,6 +250,8 @@ async function startAgain(id: string, why = LOST_ON_RESTART): Promise<MeetingMet
     status: 'setup',
     progress: undefined,
     error: why,
+    // A new file is a new recording to agree to.
+    consentedAt: undefined,
     failedStage: undefined,
     failedReason: undefined,
     upload: meta.upload && {
@@ -394,6 +396,7 @@ export function registerUploadRoutes(app: Express, deps: UploadDeps): Uploads {
               ...deps.userRun(),
               status: 'converting',
               progress: 'Converting the recording',
+              consentedAt: undefined,
               upload: { ...upload, durationSeconds: undefined, replayedSeconds: undefined },
             });
             // In the bucket from here on, so that an instance lost while
@@ -460,6 +463,7 @@ export function registerUploadRoutes(app: Express, deps: UploadDeps): Uploads {
             ...deps.userRun(),
             status: 'replaying',
             progress: 'Reading through the recording',
+            consentedAt: new Date().toISOString(),
             liveLimit: undefined,
           });
           // Archived before the long job, as Stop does: an instance lost from

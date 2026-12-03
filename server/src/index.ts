@@ -410,6 +410,13 @@ app.post(
       await restoreDocs(id);
       const meta = await store.readMeta(id);
       requireStatus(meta, 'retranscribe', ['complete', 'failed', 'awaiting_speakers']);
+      // An uploaded recording nobody has confirmed (its conversion failed, or
+      // it was never processed) has not been agreed to, or priced: Try again
+      // or the confirm screen are the way on, never a paid run from here.
+      if (meta.failedStage === 'converting' || (meta.source === 'upload' && !meta.consentedAt)) {
+        res.status(409).json({ error: NOT_CONSENTED });
+        return undefined;
+      }
       await notRunningElsewhere(id);
       // Whatever this instance still has open for writing is finished with: the
       // run transcribes the bytes on disk now, and reserved for exactly those.
@@ -452,49 +459,70 @@ app.post(
   '/api/meetings/:id/retry',
   wrap(async (req, res) => {
     const id = req.params.id!;
-    // Converting an uploaded file again calls no model, so it needs no run
-    // slot. Read before the claim, so only the slot can be wrong, never what runs.
-    const free = (await store.readMeta(id).catch(() => null))?.failedStage === 'converting';
+    // Started without a slot: converting an uploaded file again calls no
+    // model and needs none, and only the plan -- made from what the restore
+    // brings back -- says whether that is what this is. Anything else takes
+    // a slot below, or is refused as over the cap, before it changes a thing.
     await startRun(id, async () => {
-      // Deciding what is already done needs everything that was done.
-      await restoreStrict(id);
-      const meta = await store.readMeta(id);
-      requireStatus(meta, 'retry', ['failed']);
-      await notRunningElsewhere(id);
-      await store.closePcm(id);
-      const plan = await retryPlan(meta);
-      // The file to convert is gone (a restart): not a dead end, but back to
-      // setup, where the same meeting takes the file again.
-      if (plan.from === 'converting' && !(await uploads.sourceExists(id))) {
-        await uploads.startAgain(id, UPLOAD_GONE);
+      let slot = false;
+      try {
+        // Deciding what is already done needs everything that was done.
+        await restoreStrict(id);
+        const meta = await store.readMeta(id);
+        requireStatus(meta, 'retry', ['failed']);
+        await notRunningElsewhere(id);
+        await store.closePcm(id);
+        const plan = await retryPlan(meta);
+        if (plan.from !== 'converting') {
+          if (!tryTakeSlot()) throw new TooManyRuns();
+          slot = true;
+        }
+        // The file to convert is gone (a restart): not a dead end, but back to
+        // setup, where the same meeting takes the file again.
+        if (plan.from === 'converting' && !(await uploads.sourceExists(id))) {
+          await uploads.startAgain(id, UPLOAD_GONE);
+          await archive(id);
+          res.status(409).json({ error: UPLOAD_GONE, receivedBytes: 0 });
+          return undefined;
+        }
+        if (!plan.possible) {
+          res.status(409).json({ error: plan.reason ?? NO_RECORDING });
+          return undefined;
+        }
+        const updated = await store.patchMeta(id, {
+          ...userRun(),
+          status: plan.from,
+          progress: {
+            converting: 'Converting the recording again',
+            transcribing: 'Transcribing the recording again',
+            identifying: 'Identifying who said what',
+            drafting: 'Drafting minutes',
+          }[plan.from],
+        });
         await archive(id);
-        res.status(409).json({ error: UPLOAD_GONE, receivedBytes: 0 });
-        return undefined;
+        res.json(updated);
+        // A conversion tried again ends at `uploaded`, priced on what it made,
+        // waiting for consent again: it never starts a paid step.
+        const job =
+          plan.from === 'drafting'
+            ? () => runDrafting(id)
+            : plan.from === 'converting'
+              ? () => uploads.convert(id)
+              : () => runTranscription(id, { reuseTranscript: plan.from === 'identifying' });
+        if (!slot) return job;
+        // The slot goes with the job, which gives it back when it ends.
+        slot = false;
+        return async () => {
+          try {
+            await job();
+          } finally {
+            releaseSlot();
+          }
+        };
+      } finally {
+        if (slot) releaseSlot();
       }
-      if (!plan.possible) {
-        res.status(409).json({ error: plan.reason ?? NO_RECORDING });
-        return undefined;
-      }
-      const updated = await store.patchMeta(id, {
-        ...userRun(),
-        status: plan.from,
-        progress: {
-          converting: 'Converting the recording again',
-          transcribing: 'Transcribing the recording again',
-          identifying: 'Identifying who said what',
-          drafting: 'Drafting minutes',
-        }[plan.from],
-      });
-      await archive(id);
-      res.json(updated);
-      // A conversion tried again ends at `uploaded`, priced on what it made,
-      // waiting for consent again: it never starts a paid step.
-      return plan.from === 'drafting'
-        ? () => runDrafting(id)
-        : plan.from === 'converting'
-          ? () => uploads.convert(id)
-          : () => runTranscription(id, { reuseTranscript: plan.from === 'identifying' });
-    }, { free });
+    }, { free: true });
   }),
 );
 
@@ -835,6 +863,9 @@ async function underLease<T>(id: string, work: () => Promise<T>): Promise<T> {
     clearInterval(timer);
   }
 }
+
+const NOT_CONSENTED =
+  'This recording has not been confirmed for processing yet, so it cannot be re-processed.';
 
 const NO_RECORDING =
   'The recording is no longer available, so this meeting cannot be re-processed.';
