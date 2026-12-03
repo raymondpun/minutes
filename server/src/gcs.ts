@@ -36,8 +36,9 @@ export const enabled = (): boolean => Boolean(config.gcsBucket);
 /**
  * Upload the full recording so Vertex can read it by reference. Inline audio is
  * capped at a request-size limit that a meeting of any real length blows past;
- * a gs:// URI lets Gemini take the whole thing in one pass, which is what keeps
- * speaker labels consistent from the first minute to the last.
+ * a gs:// URI lets Gemini take up to an hour of it in one pass, which is what
+ * keeps speaker labels consistent from the first minute to the last. Longer
+ * recordings go in pieces of at most that (TRANSCRIBE_PIECE_SECONDS).
  */
 export async function uploadAudio(
   meetingId: string,

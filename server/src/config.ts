@@ -147,7 +147,8 @@ export const config = {
    * already been told was too big.
    *
    * Shorter segments mean more seams and slightly more speaker-label drift.
-   * The real fix is a GCS bucket, which sends the meeting in one pass.
+   * The real fix is a GCS bucket, which sends up to an hour in one request
+   * (see transcribePieceSeconds below).
    */
   segmentSeconds: Math.floor((MAX_INLINE_AUDIO_BYTES - WAV_HEADER_BYTES) / bytesPerSecond),
 
