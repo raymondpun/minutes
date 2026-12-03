@@ -138,11 +138,15 @@ export const api = {
     );
   },
 
-  /** Every byte is in: check the file and price processing it. */
+  /**
+   * Every byte is in: the server checks the file and answers 202 with the
+   * meeting in `converting`. It becomes `uploaded` once the converted audio is
+   * ready and priced, or `failed` if it cannot be converted.
+   */
   finishUpload: (id: string) =>
-    request<UploadOffer>(`/api/meetings/${id}/upload/finish`, { method: 'POST' }),
+    request<MeetingMeta>(`/api/meetings/${id}/upload/finish`, { method: 'POST' }),
 
-  /** The same as finishUpload's answer, for a meeting already in `uploaded`. */
+  /** What processing costs, for a meeting in `uploaded` (409 before then). */
   uploadOffer: (id: string) => request<UploadOffer>(`/api/meetings/${id}/upload/offer`),
 
   /** Start converting and processing an uploaded recording. */

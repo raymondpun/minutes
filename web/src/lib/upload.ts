@@ -1,5 +1,5 @@
 import { api, ApiError } from './api';
-import type { UploadOffer } from '../types';
+import type { MeetingMeta } from '../types';
 
 /** The server takes at most 8 MiB per request (UPLOAD_CHUNK_BYTES). */
 export const UPLOAD_SLICE_BYTES = 8 * 1024 * 1024;
@@ -72,17 +72,19 @@ export async function sendFile(
 }
 
 /**
- * Ask the server to check the finished file. A 409 can mean it already has
- * (a second tab, or a double run in development): then the offer is what is
- * wanted. Any other refusal is the file's problem and is passed on.
+ * Ask the server to check the finished file and convert it. Resolves with the
+ * meeting, normally in `converting`. A 409 can mean finish has already been
+ * asked (a second tab, or a double run in development): if the meeting has
+ * moved on from setup, that is the answer. Any other refusal is passed on; a
+ * 409 for a file that has not all arrived carries `receivedBytes`.
  */
-export async function finishUpload(meetingId: string): Promise<UploadOffer> {
+export async function finishUpload(meetingId: string): Promise<MeetingMeta> {
   try {
     return await api.finishUpload(meetingId);
   } catch (err) {
     if (err instanceof ApiError && err.status === 409) {
-      const offer = await api.uploadOffer(meetingId).catch(() => null);
-      if (offer) return offer;
+      const now = await api.getMeeting(meetingId).catch(() => null);
+      if (now && now.meta.status !== 'setup') return now.meta;
     }
     throw err;
   }

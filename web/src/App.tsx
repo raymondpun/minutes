@@ -412,15 +412,30 @@ export default function App() {
     };
   }, [view, snapshot?.meta.id, snapshot?.meta.status, offerMeetingId]);
 
-  /** Every byte is in and the server has checked the file: on to the confirm screen. */
-  const uploaded = async (offer: UploadOffer) => {
+  /**
+   * Every byte is in and the server is converting the file. The poll takes it
+   * from here: converting, then the confirm screen once it is `uploaded`.
+   */
+  const uploadFinished = async (next: MeetingMeta) => {
     setUploadFile(null);
-    setUploadOffer(offer);
-    setMeta(offer.meta);
+    setUploadOffer(null);
+    setMeta(next);
+    setSnapshot(null);
     setError(null);
-    await loadSnapshot(offer.meta.id);
     setView('review');
+    await loadSnapshot(next.id);
   };
+
+  // The server sends an upload back to setup when it restarted before the
+  // recording was ready (its error says so). The file has to be chosen again,
+  // which is the upload screen's job.
+  useEffect(() => {
+    if (view !== 'review' || !snapshot) return;
+    if (snapshot.meta.source === 'upload' && snapshot.meta.status === 'setup') {
+      setError(null);
+      setView('upload');
+    }
+  }, [view, snapshot]);
 
   const processUpload = async () => {
     if (!meta) return;
@@ -572,7 +587,7 @@ export default function App() {
             key={meta.id}
             meta={meta}
             initialFile={uploadFile}
-            onUploaded={uploaded}
+            onFinished={uploadFinished}
             onLeave={reset}
           />
         </>
@@ -799,11 +814,13 @@ function ReviewBody({
         <p className="sub">
           {retry?.from === 'converting'
             ? 'The uploaded file is still on the server, so this can be tried again.'
-            : retry && retry.from !== 'transcribing'
-              ? 'The work done so far is saved, so this can carry on from where it stopped.'
-              : retry || snapshot.audioAvailable
-                ? 'The recording is still on the server, so nothing is lost — this can be retried.'
-                : 'The recording is no longer available.'}
+            : !retry && meta.failedStage === 'converting'
+              ? 'The uploaded file is no longer on the server. Start a new meeting and upload the recording again.'
+              : retry && retry.from !== 'transcribing'
+                ? 'The work done so far is saved, so this can carry on from where it stopped.'
+                : retry || snapshot.audioAvailable
+                  ? 'The recording is still on the server, so nothing is lost — this can be retried.'
+                  : 'The recording is no longer available.'}
         </p>
         {retry && (
           <div className="stack">
@@ -811,12 +828,14 @@ function ReviewBody({
               className="btn-primary"
               onClick={onRetry}
               // No room for the first call: it would only stop again at once.
-              disabled={busy || runBlocked(retry)}
+              // Converting again is free (offered at $0), so no limit stops it.
+              disabled={busy || (retry.from !== 'converting' && runBlocked(retry))}
             >
               {busy ? 'Starting…' : 'Try again'}
             </button>
             <p className="retry-note">
-              {retryFromText(retry.from)} {runCostText(retry)}
+              {retryFromText(retry.from)}
+              {retry.from !== 'converting' && ` ${runCostText(retry)}`}
             </p>
           </div>
         )}
