@@ -385,6 +385,20 @@ export async function archiveMeeting(meetingId: string, dir: string): Promise<nu
 }
 
 /**
+ * Copy one of a meeting's documents to the bucket, and throw if it does not
+ * get there. For when something is about to be thrown away on the strength of
+ * that copy existing.
+ */
+export async function archiveDocument(meetingId: string, dir: string, name: string): Promise<void> {
+  if (!config.gcsBucket) return;
+  const contents = await fsp.readFile(path.join(dir, name));
+  await client()
+    .bucket(config.gcsBucket)
+    .file(`meetings/${meetingId}/${name}`)
+    .save(contents, { resumable: false });
+}
+
+/**
  * Write meta.json to the bucket without lowering the count of automatic
  * resumes for the same run. An instance still finishing a run it started
  * would otherwise archive its own count of 0 over the 1 another instance wrote
