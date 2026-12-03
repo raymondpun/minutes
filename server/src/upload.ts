@@ -268,12 +268,73 @@ export function registerUploadRoutes(app: Express, deps: UploadDeps): Uploads {
   const sourceExists = async (id: string) => (await store.uploadSize(id)) > 0;
 
   /**
+   * Whether a piece of `length` bytes at `offset` of a file of `total` bytes
+   * would be taken now: the meeting, its status and source, the size, where
+   * the server has got to, and the free space. Throws the answer if not.
+   */
+  async function checkPiece(id: string, offset: number, total: number, length: number, fileName: string) {
+    const meta = await store.readMeta(id);
+    requireUploadSetup(meta, 'upload a file to');
+    if (total < 1) throw new HttpError(413, 'The file is empty.');
+    if (total > config.upload.maxBytes) {
+      throw new HttpError(
+        413,
+        `The file is larger than ${Math.floor(config.upload.maxBytes / 1_000_000)} MB, the most the app takes.`,
+      );
+    }
+    const upload: UploadInfo = meta.upload ?? { fileName, totalBytes: total, receivedBytes: 0 };
+    if (upload.totalBytes !== total) {
+      throw new HttpError(
+        409,
+        'A different file is already being uploaded to this meeting. Choose the same file, or start a new meeting.',
+      );
+    }
+    // The file on disk is what counts: after a restart it may be shorter
+    // than the record says, or gone.
+    const have = Math.min(upload.receivedBytes, await store.uploadSize(id));
+    if (offset !== have) {
+      if (have !== upload.receivedBytes) {
+        await store.patchMeta(id, { upload: { ...upload, receivedBytes: have } });
+      }
+      throw new HttpError(409, `The server has ${have} bytes of this file; continue from there.`, {
+        receivedBytes: have,
+      });
+    }
+    if (length > config.upload.chunkBytes) throw new HttpError(413, 'This piece is larger than 8 MiB.');
+    if (offset + length > total) throw new HttpError(413, 'This piece goes past the end of the file.');
+    await requireFreeSpace(total - offset, NO_ROOM_TO_UPLOAD);
+    return upload;
+  }
+
+  /**
    * One piece of the file. The first fixes its size and name; each after must
    * start where the last ended, which is also how a client resumes: a 409 says
    * where that is.
+   *
+   * Checked twice: from the headers before the body is read, so a piece that
+   * would be refused is never taken into memory, and again with the body under
+   * the meeting's lock, since another piece may have landed meanwhile.
    */
   app.put(
     '/api/meetings/:id/upload',
+    (req, res, next) =>
+      wrap(async (rq, rs) => {
+        try {
+          const offset = wholeNumber(rq.query.offset, 'offset');
+          const total = wholeNumber(rq.query.total, 'total');
+          const declared = rq.headers['content-length'];
+          if (declared === undefined) {
+            throw new HttpError(411, 'Send each piece with its Content-Length.');
+          }
+          if (!/^\d{1,16}$/.test(declared)) throw new HttpError(400, 'Content-Length must be a whole number.');
+          await checkPiece(rq.params.id!, offset, total, Number(declared), displayName(rq.query.name));
+        } catch (err) {
+          // The body is still on its way and will not be read.
+          rs.setHeader('Connection', 'close');
+          throw err;
+        }
+        next();
+      })(req, res),
     // On this route only: everywhere else a large body is refused.
     express.raw({ type: 'application/octet-stream', limit: config.upload.chunkBytes }),
     wrap(async (req, res) => {
@@ -287,37 +348,7 @@ export function registerUploadRoutes(app: Express, deps: UploadDeps): Uploads {
       const fileName = displayName(req.query.name);
 
       await oneAtATime(id, async () => {
-        const meta = await store.readMeta(id);
-        requireUploadSetup(meta, 'upload a file to');
-        if (total < 1) throw new HttpError(413, 'The file is empty.');
-        if (total > config.upload.maxBytes) {
-          throw new HttpError(
-            413,
-            `The file is larger than ${Math.floor(config.upload.maxBytes / 1_000_000)} MB, the most the app takes.`,
-          );
-        }
-        const upload: UploadInfo = meta.upload ?? { fileName, totalBytes: total, receivedBytes: 0 };
-        if (upload.totalBytes !== total) {
-          throw new HttpError(
-            409,
-            'A different file is already being uploaded to this meeting. Choose the same file, or start a new meeting.',
-          );
-        }
-        // The file on disk is what counts: after a restart it may be shorter
-        // than the record says, or gone.
-        const have = Math.min(upload.receivedBytes, await store.uploadSize(id));
-        if (offset !== have) {
-          if (have !== upload.receivedBytes) {
-            await store.patchMeta(id, { upload: { ...upload, receivedBytes: have } });
-          }
-          throw new HttpError(409, `The server has ${have} bytes of this file; continue from there.`, {
-            receivedBytes: have,
-          });
-        }
-        if (offset + body.length > total) {
-          throw new HttpError(413, 'This piece goes past the end of the file.');
-        }
-        await requireFreeSpace(total - offset, NO_ROOM_TO_UPLOAD);
+        const upload = await checkPiece(id, offset, total, body.length, fileName);
         await store.writeUploadPiece(id, offset, body);
         const updated: UploadInfo = { ...upload, receivedBytes: offset + body.length };
         await store.patchMeta(id, { upload: updated });
