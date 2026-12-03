@@ -569,6 +569,15 @@ export function registerUploadRoutes(app: Express, deps: UploadDeps): Uploads {
         // Converted on an instance that has gone; the bucket has the audio.
         await store.patchMeta(id, { progress: 'Fetching the recording' });
         await gcs.downloadAudioToFile(id, store.pcmPath(id));
+      } else if (gcs.enabled() && !archiveBeforeConsent()) {
+        // RETAIN_AUDIO_DAYS=0: nothing went to the bucket before consent.
+        // Now there is consent, and an instance lost during the replay must
+        // still leave a recording to transcribe. Drafting deletes it, as it
+        // does every recording with that setting.
+        await store.patchMeta(id, { progress: 'Saving the recording' });
+        await gcs
+          .uploadAudioFromFile(id, store.pcmPath(id), await store.pcmSize(id))
+          .catch((err) => console.warn(`[upload] could not archive the audio of ${id}:`, err));
       }
       await replayLive(id);
     } catch (err) {
