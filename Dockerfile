@@ -35,7 +35,12 @@ COPY --from=build /app/web/dist ./web/dist
 # for the life of the instance; mount a volume or set GCS_BUCKET if you need
 # them to outlive it.
 ENV DATA_DIR=/app/data
-RUN mkdir -p /app/data
+RUN mkdir -p /app/data && chown node:node /app/data
+
+# Not root: the server parses uploaded files with ffmpeg, and a flaw there
+# should not come with root in the container. The code stays root-owned and
+# read-only to it; only the data folder is the node user's.
+USER node
 
 EXPOSE 8080
 CMD ["node", "server/dist/index.js"]
