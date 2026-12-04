@@ -652,7 +652,17 @@ async function audioMatchesOffer(
   meta: MeetingMeta,
 ): Promise<true | { actualSeconds: number }> {
   const local = await store.pcmSize(id);
-  const actualSeconds = local > 0 ? pcmDurationSeconds(local) : await gcs.audioSeconds(id);
+  let actualSeconds: number;
+  if (local > 0) actualSeconds = pcmDurationSeconds(local);
+  else {
+    try {
+      actualSeconds = await gcs.audioSeconds(id);
+    } catch (err) {
+      // The bucket did not answer: not the recording's fault, and not a 500.
+      console.warn(`[upload] could not read the length of the archived audio of ${id}:`, err);
+      throw new HttpError(503, 'The saved recording could not be read just now. Try again in a moment.');
+    }
+  }
   const priced = meta.upload?.durationSeconds ?? 0;
   // A sample either way for rounding.
   return Math.abs(actualSeconds - priced) * bytesPerSecond <= 2 ? true : { actualSeconds };
