@@ -127,7 +127,16 @@ export async function buildTranscript(
     // Uploaded whole even when it then goes in pieces: on Cloud Run the local
     // copy dies with the instance, and this is the copy a run interrupted from
     // here on carries on from (the archived route above).
-    const uri = await gcs.uploadAudioFromFile(meetingId, store.pcmPath(meetingId), totalBytes);
+    //
+    // Unless it is already there: an uploaded recording was archived when it
+    // was converted, or when it was confirmed.
+    const archived = await gcs.audioMatchesFile(meetingId, store.pcmPath(meetingId), totalBytes).catch((err) => {
+      console.warn(`[transcribe] could not compare the archived recording of ${meetingId}; uploading it:`, err);
+      return false;
+    });
+    const uri = archived
+      ? `gs://${config.gcsBucket}/meetings/${meetingId}/audio.wav`
+      : await gcs.uploadAudioFromFile(meetingId, store.pcmPath(meetingId), totalBytes);
 
     if (pieces.length > 1) {
       const segments = await transcribeInPieces({

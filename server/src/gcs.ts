@@ -265,6 +265,33 @@ export async function deleteTranscriptPieces(meetingId: string): Promise<void> {
   await Promise.all(files.map((f) => f.delete({ ignoreNotFound: true })));
 }
 
+/**
+ * Whether the bucket's audio.wav is already this local recording: the size of
+ * its WAV and, where the object's metadata carries one (it does for every
+ * object written whole), the same MD5 -- computed over the header and the
+ * file streamed, never held in memory. Reading the file takes seconds; sending
+ * it again takes minutes and the bandwidth of a few hundred megabytes.
+ */
+export async function audioMatchesFile(meetingId: string, pcmPath: string, totalBytes: number): Promise<boolean> {
+  if (!config.gcsBucket) return false;
+  let metadata: { size?: unknown; md5Hash?: unknown };
+  try {
+    [metadata] = await client().bucket(config.gcsBucket).file(`meetings/${meetingId}/audio.wav`).getMetadata();
+  } catch (err) {
+    if ((err as { code?: unknown }).code === 404) return false;
+    throw err;
+  }
+  if (Number(metadata.size) !== totalBytes + WAV_HEADER_BYTES) return false;
+  if (typeof metadata.md5Hash !== 'string') return true;
+  const hash = crypto.createHash('md5').update(wavHeader(totalBytes));
+  if (totalBytes > 0) {
+    for await (const chunk of fs.createReadStream(pcmPath, { start: 0, end: totalBytes - 1 })) {
+      hash.update(chunk as Buffer);
+    }
+  }
+  return hash.digest('base64') === metadata.md5Hash;
+}
+
 /** Called when retention is off -- the recording should not outlive its purpose. */
 export async function deleteAudio(meetingId: string): Promise<void> {
   if (!config.gcsBucket) return;
