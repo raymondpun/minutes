@@ -742,6 +742,7 @@ const uploads = registerUploadRoutes(app, {
   notRunningElsewhere,
   runTranscription: (id) => runTranscription(id),
   recordFailure: (id, stage, err) => recordFailure(id, stage, err),
+  runningHere: (id) => running.has(id),
 });
 
 /* ------------------------------------------------------------ pipeline --- */

@@ -39,6 +39,8 @@ export interface UploadDeps {
   notRunningElsewhere: (id: string) => Promise<void>;
   runTranscription: (id: string) => Promise<void>;
   recordFailure: (id: string, stage: FailedStage, err: unknown) => Promise<void>;
+  /** Whether this process holds the meeting for a run (a conversion included). */
+  runningHere: (id: string) => boolean;
 }
 
 export interface Uploads {
@@ -428,6 +430,16 @@ export function registerUploadRoutes(app: Express, deps: UploadDeps): Uploads {
     wrap(async (req, res) => {
       if (req.body?.consent !== true) throw new HttpError(400, NO_CONSENT);
       const id = req.params.id!;
+      // A conversion writes `uploaded` and then still holds the meeting while
+      // it removes the uploaded file and archives the record -- several bucket
+      // writes. The confirm screen appears on `uploaded`, so a quick tap lands
+      // in that window; wait for the conversion to let go rather than answer
+      // "busy" to a meeting that says it is ready.
+      if ((await store.readMeta(id)).status === 'uploaded') {
+        for (let waited = 0; deps.runningHere(id) && waited < CONVERSION_SETTLE_MS; waited += 100) {
+          await new Promise((resolve) => setTimeout(resolve, 100));
+        }
+      }
       try {
         await deps.startRun(id, async () => {
           const meta = await store.readMeta(id);
@@ -639,6 +651,9 @@ async function notProcessedElsewhere(id: string): Promise<void> {
   await store.replaceMeta({ ...theirs, id });
   throw new HttpError(409, 'This recording has already been confirmed and processed elsewhere. Reload the meeting.');
 }
+
+/** Longest a confirm waits for a finishing conversion to let go of the meeting. */
+const CONVERSION_SETTLE_MS = 15_000;
 
 const LENGTH_CHANGED =
   'The recording is not the length it was priced on. Check the new price, then confirm again.';
