@@ -360,6 +360,10 @@ export async function toPcm(
         '-protocol_whitelist', 'file',
         '-format_whitelist', DEMUXERS,
         '-max_pixels', MAX_PIXELS,
+        // One decoder thread. Under the address-space cap, a decoder with a
+        // thread per core (FLAC, on a 16-core machine) failed to allocate
+        // frames, dropped them and still exited 0: audio silently missing.
+        '-threads', '1',
         '-f', found.demuxer,
         '-i', fileUrl(file),
         // Output: the first audio stream, as the microphone sends it.
@@ -394,6 +398,12 @@ export async function toPcm(
     if (result.code !== 0) {
       throw new Error(`ffmpeg failed (exit ${result.code ?? result.signal}): ${result.stderr.trim()}`);
     }
+    // A decoder that runs out of memory drops frames and carries on, so exit 0
+    // is not enough: audio missing from the middle would be priced and
+    // processed as if it were the whole recording.
+    if (OUT_OF_MEMORY.test(result.stderr)) {
+      throw new Error(`ffmpeg ran out of memory while decoding: ${result.stderr.trim()}`);
+    }
     if (written < bytesPerSecond) {
       throw new UnsupportedRecording('This recording has less than a second of sound in it.');
     }
@@ -404,6 +414,8 @@ export async function toPcm(
     throw err;
   }
 }
+
+const OUT_OF_MEMORY = /Cannot allocate memory|get_buffer\(\) failed/;
 
 function formatLength(seconds: number): string {
   if (seconds < 60) return `${Math.round(seconds)} s`;
