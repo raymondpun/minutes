@@ -134,6 +134,8 @@ interface Finished {
   code: number | null;
   signal: NodeJS.Signals | null;
   stderr: string;
+  /** Whether the program said at any point that it ran out of memory. */
+  outOfMemory: boolean;
 }
 
 /**
@@ -159,10 +161,16 @@ function run(
       return;
     }
     let stderr = '';
+    let outOfMemory = false;
     let timedOut = false;
     let failed: unknown;
     child.stderr!.on('data', (d: Buffer) => {
-      stderr = (stderr + d.toString('utf8')).slice(-STDERR_KEPT);
+      const text = d.toString('utf8');
+      // Tested as it arrives, with the end of what came before in case the
+      // message is split: only the last few kilobytes are kept, and the
+      // message can be long gone by the end of a noisy run.
+      if (!outOfMemory && OUT_OF_MEMORY.test(stderr.slice(-200) + text)) outOfMemory = true;
+      stderr = (stderr + text).slice(-STDERR_KEPT);
     });
     const timer = setTimeout(() => {
       timedOut = true;
@@ -185,7 +193,7 @@ function run(
         // Through prlimit a missing program is an exit status, not ENOENT.
         else if (capper && code !== null && NOT_STARTED.has(code) && /failed to execute/.test(stderr)) {
           reject(new FfmpegMissing());
-        } else resolve({ code, signal, stderr, timedOut });
+        } else resolve({ code, signal, stderr, timedOut, outOfMemory });
       });
     });
   });
@@ -401,7 +409,7 @@ export async function toPcm(
     // A decoder that runs out of memory drops frames and carries on, so exit 0
     // is not enough: audio missing from the middle would be priced and
     // processed as if it were the whole recording.
-    if (OUT_OF_MEMORY.test(result.stderr)) {
+    if (result.outOfMemory) {
       throw new Error(`ffmpeg ran out of memory while decoding: ${result.stderr.trim()}`);
     }
     if (written < bytesPerSecond) {
