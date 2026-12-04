@@ -1,3 +1,4 @@
+import crypto from 'node:crypto';
 import fs from 'node:fs';
 import fsp from 'node:fs/promises';
 import path from 'node:path';
@@ -386,17 +387,30 @@ export async function archiveMeeting(meetingId: string, dir: string): Promise<nu
 }
 
 /**
- * Copy one of a meeting's documents to the bucket, and throw if it does not
- * get there. For when something is about to be thrown away on the strength of
- * that copy existing.
+ * Whether the bucket's copy of one of a meeting's documents is the local file:
+ * the same size and, where the object's metadata carries one (it does for
+ * every object written whole), the same MD5. For when something is about to be
+ * thrown away on the strength of that copy existing.
+ *
+ * Read, never written: archive() has just written the object, and Cloud
+ * Storage turns away a second write to one object within about a second, so a
+ * fresh write here would usually fail and prove nothing.
  */
-export async function archiveDocument(meetingId: string, dir: string, name: string): Promise<void> {
-  if (!config.gcsBucket) return;
+export async function documentArchived(meetingId: string, dir: string, name: string): Promise<boolean> {
+  if (!config.gcsBucket) return true;
   const contents = await fsp.readFile(path.join(dir, name));
-  await client()
-    .bucket(config.gcsBucket)
-    .file(`meetings/${meetingId}/${name}`)
-    .save(contents, { resumable: false });
+  let metadata: { size?: unknown; md5Hash?: unknown };
+  try {
+    [metadata] = await client().bucket(config.gcsBucket).file(`meetings/${meetingId}/${name}`).getMetadata();
+  } catch (err) {
+    if ((err as { code?: unknown }).code === 404) return false;
+    throw err;
+  }
+  if (Number(metadata.size) !== contents.length) return false;
+  if (typeof metadata.md5Hash === 'string') {
+    return metadata.md5Hash === crypto.createHash('md5').update(contents).digest('base64');
+  }
+  return true;
 }
 
 /**

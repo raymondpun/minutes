@@ -1358,17 +1358,16 @@ async function runTranscription(
       // Only once the transcript is certainly kept -- here, and in the bucket
       // if there is one -- are the pieces it was made from finished with: the
       // saved parts, and the recording's pieces in the bucket. archive() never
-      // fails, so it cannot say that; an instance lost after discarding them
-      // without a transcript in the bucket would pay for every piece again.
+      // fails, so it cannot say that; the bucket's copy is compared with this
+      // one instead. An instance lost after discarding them without a
+      // transcript in the bucket would pay for every piece again.
       // Not fatal either way: pieces left behind are only reused for this
       // same recording.
-      const kept = await gcs.archiveDocument(id, store.meetingDir(id), 'transcript.json').then(
-        () => true,
-        (err) => {
-          console.warn(`[pipeline] transcript of ${id} not confirmed in the bucket; keeping its pieces:`, err);
-          return false;
-        },
-      );
+      const kept = await gcs.documentArchived(id, store.meetingDir(id), 'transcript.json').catch((err) => {
+        console.warn(`[pipeline] could not check the archived transcript of ${id}:`, err);
+        return false;
+      });
+      if (!kept) console.warn(`[pipeline] transcript of ${id} not confirmed in the bucket; keeping its pieces`);
       if (kept) {
         await discardTranscriptPieces(id).catch((err) =>
           console.warn(`[pipeline] could not discard the transcript's pieces for ${id}:`, err),
