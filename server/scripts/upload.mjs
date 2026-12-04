@@ -118,11 +118,50 @@ if (mode === 'flood') {
   return;
 }
 if (mode === 'hang') { process.stdout.write(Buffer.alloc(40000, 3)); setInterval(() => {}, 1e6); return; }
+// About 12 KB of progress lines: more than the 4 KB of stderr convert.ts keeps.
+const noise = () => {
+  let t = '';
+  for (let i = 0; i < 200; i++) t += '[info] size=' + i + 'kB time=00:00:' + i + ' bitrate=1.0kbits/s speed=1x\\n';
+  return t;
+};
+const copyOut = () => fs.createReadStream(args[args.indexOf('-i') + 1].replace(/^file:/, '')).pipe(process.stdout);
+if (mode === 'oom-early') {
+  process.stderr.write('[flac @ 0x1] get_buffer() failed\\nError submitting packet to decoder: Cannot allocate memory\\n', () =>
+    process.stderr.write(noise(), copyOut));
+  return;
+}
+if (mode === 'oom-split') {
+  process.stderr.write('[aist#0:0] Error submitting packet to decoder: Cannot all');
+  setTimeout(() => process.stderr.write('ocate memory\\n' + noise(), copyOut), 150);
+  return;
+}
+if (mode === 'noisy') { process.stderr.write(noise(), copyOut); return; }
 if (mode === 'short') { process.stdout.write(Buffer.alloc(1000, 3), () => process.exit(0)); return; }
 const file = args[args.indexOf('-i') + 1].replace(/^file:/, '');
 const copy = () => fs.createReadStream(file).pipe(process.stdout);
 if (mode === 'slow') setTimeout(copy, Number(env.FAKE_SLOW_MS || 600));
 else copy();
+`;
+
+/** Stands in for prlimit: logs, then fails as told or runs the program uncapped. */
+const FAKE_PRLIMIT = `#!${process.execPath}
+const fs = require('node:fs');
+const { spawnSync } = require('node:child_process');
+const args = process.argv.slice(2);
+const env = process.env;
+fs.appendFileSync(env.FAKE_LOG, JSON.stringify({ bin: 'prlimit', pid: process.pid, t: Date.now(), args }) + '\\n');
+const mode = env.FAKE_PRLIMIT_MODE || '';
+const sep = args.indexOf('--');
+if (mode === 'missing') {
+  process.stderr.write('prlimit: failed to execute ' + args[sep + 1] + ': No such file or directory\\n');
+  process.exit(Number(env.FAKE_PRLIMIT_CODE || 127));
+}
+if (mode === 'refuse') {
+  process.stderr.write('prlimit: failed to set the AS resource limit: Operation not permitted\\n');
+  process.exit(1);
+}
+const r = spawnSync(args[sep + 1], args.slice(sep + 2), { stdio: 'inherit' });
+process.exit(r.status ?? 1);
 `;
 
 fs.writeFileSync(path.join(FAKE, 'ffprobe'), FAKE_FFPROBE, { mode: 0o755 });
@@ -283,9 +322,18 @@ const FINAL = new Set(['complete', 'failed', 'awaiting_speakers', 'setup', 'uplo
 /** Until a meeting leaves `converting`: finish converts in the background. */
 const converted = async (id, ms = 20_000) => {
   await until(() => metaOf(id).status !== 'converting', ms);
+  if (metaOf(id).status !== 'uploaded') return;
   // upload.src is deleted just after the status says uploaded: wait for that
   // too, for a short while, so checks on it do not race it.
-  if (metaOf(id).status === 'uploaded') await until(() => !fs.existsSync(srcOf(id)), 3_000);
+  await until(() => !fs.existsSync(srcOf(id)), 3_000);
+  // The conversion keeps the meeting claimed until it has archived it, after
+  // the status says uploaded (BUG-5). Wait for the claim to go, seen through a
+  // finish that is refused for the status (409 "Cannot finish ...") rather
+  // than as busy; it changes nothing either way.
+  await until(async () => {
+    const r = await api('POST', `/api/meetings/${id}/upload/finish`);
+    return !/already being processed/.test(r.body?.error ?? '');
+  }, 5_000);
 };
 const settledRun = (id, ms = 20_000) => until(() => FINAL.has(metaOf(id).status), ms);
 
@@ -1322,7 +1370,7 @@ try {
 
     const SECONDS = 420; // past the ramp, more than one summary window
     const run = await reservedRun(audioBytes(SECONDS));
-    check('the run completed with every call retried to its last attempt', run.r.status === 200 && run.meta.status === 'complete', `${run.meta.status} ${run.meta.failedStage ?? ''} ${run.meta.error ?? ''}`);
+    check('the run completed with every call retried to its last attempt', run.r.status === 200 && run.meta.status === 'complete', `process ${short(run.r)}; ${run.meta.status} ${run.meta.failedStage ?? ''} ${run.meta.error ?? ''}`);
     check('live steps and summaries were reserved', (run.reserved.live ?? 0) > 0 && (run.reserved.digest ?? 0) > 0, JSON.stringify(run.reserved));
     check(
       'what the live steps reserved is within liveReplayCeiling for that length',
@@ -2317,6 +2365,204 @@ try {
     }
   }
 
+  /* --------------------------------------- space, out of memory, prlimit --- */
+
+  section('19. Free space in a container, ffmpeg running out of memory, and prlimit');
+  {
+    // freeBytes reads the cgroup's files and statfs through node:fs/promises;
+    // both are stood in for here, for the cgroup files only.
+    const { freeBytes } = await import('../dist/space.js');
+    const realReadFile = fsp.readFile;
+    const realStatfs = fsp.statfs;
+    let cgroup = {};
+    let statfsFree = 10e9;
+    fsp.readFile = function (file, ...rest) {
+      if (typeof file === 'string' && file.startsWith('/sys/fs/cgroup/')) {
+        return file in cgroup
+          ? Promise.resolve(cgroup[file])
+          : Promise.reject(Object.assign(new Error(`ENOENT: ${file}`), { code: 'ENOENT' }));
+      }
+      return realReadFile.call(this, file, ...rest);
+    };
+    fsp.statfs = async function () {
+      if (statfsFree === null) throw Object.assign(new Error('ENOSYS'), { code: 'ENOSYS' });
+      return { bavail: statfsFree, bsize: 1 };
+    };
+    const V2 = (max, current, stat) => ({
+      '/sys/fs/cgroup/memory.max': `${max}\n`,
+      '/sys/fs/cgroup/memory.current': `${current}\n`,
+      '/sys/fs/cgroup/memory.stat': stat,
+    });
+    const V1 = (limit, usage, stat) => ({
+      '/sys/fs/cgroup/memory/memory.limit_in_bytes': `${limit}\n`,
+      '/sys/fs/cgroup/memory/memory.usage_in_bytes': `${usage}\n`,
+      '/sys/fs/cgroup/memory/memory.stat': stat,
+    });
+    const free = async (files, statfs = 10e9) => {
+      cgroup = files;
+      statfsFree = statfs;
+      return freeBytes(DATA);
+    };
+    try {
+      check('cgroup v2 memory.max "max": no memory limit, statfs alone', (await free(V2('max', 5e8, 'file 1\n'))) === 10e9);
+      check('cgroup v1 "unlimited" (about 2^63): no memory limit, statfs alone', (await free(V1('9223372036854771712', 5e8, 'cache 1\n'))) === 10e9);
+      const v2 = await free(V2(2_147_483_648, 1_610_612_736, 'anon 1000\nfile 600000000\nshmem 100000000\n'));
+      check(
+        'cgroup v2 limit: the limit less what is in use, page cache that is not shmem left out',
+        v2 === 2_147_483_648 - (1_610_612_736 - (600_000_000 - 100_000_000)),
+        String(v2),
+      );
+      const v1 = await free(V1(1e9, 8e8, 'cache 300000000\nrss 1\nshmem 100000000\n'));
+      check('cgroup v1 limit: the same, with v1\'s names', v1 === 1e9 - (8e8 - (3e8 - 1e8)), String(v1));
+      const shm = await free(V2(1e9, 9e8, 'file 100000000\nshmem 300000000\n'));
+      check('files in memory (shmem over file) are all counted as used', shm === 1e8, String(shm));
+      const smaller = await free(V2(2_147_483_648, 1e8, 'file 0\nshmem 0\n'), 5e7);
+      check('the smaller of statfs and the memory headroom', smaller === 5e7, String(smaller));
+      const over = await free(V2(1e9, 2e9, 'file 0\n'));
+      check('usage over the limit: no room, not a negative number', over === 0, String(over));
+      check('no cgroup files: statfs alone', (await free({})) === 10e9);
+      const onlyMemory = await free(V2(1e9, 4e8, 'file 0\n'), null);
+      check('statfs unreadable but a memory limit: the headroom', onlyMemory === 6e8, String(onlyMemory));
+      check('neither readable: null, nothing to check against', (await free({}, null)) === null);
+
+      // Through the routes: memory, not the disk, runs out.
+      const id = await createUpload();
+      cgroup = V2(1e9, 1e9, 'file 0\nshmem 0\n');
+      statfsFree = 1e12;
+      const full = await put(id, 0, 64_000, audioBytes(2));
+      check('a disk with room but no memory headroom left: 507', full.status === 507 && /free space/.test(full.body?.error), short(full));
+      cgroup = {};
+      statfsFree = null;
+      config.upload.minFreeBytes = 1e15;
+      const unknown = await put(id, 0, 64_000, audioBytes(2));
+      config.upload.minFreeBytes = 0;
+      check('nothing readable: the free-space check is skipped, the piece taken', unknown.status === 200, short(unknown));
+    } finally {
+      fsp.readFile = realReadFile;
+      fsp.statfs = realStatfs;
+    }
+  }
+  {
+    // A decoder that ran out of memory says so on stderr and carries on.
+    const dir = path.join(TMP, 'oom');
+    fs.mkdirSync(dir);
+    const input = path.join(dir, 'in.src');
+    const dest = path.join(dir, 'audio.pcm');
+    fs.writeFileSync(input, audioBytes(3));
+    const found = { demuxer: 'mov', durationSeconds: 3 };
+    const convertWith = async (mode) => {
+      setFake({ FAKE_FFMPEG_MODE: mode });
+      const r = await within(convert.toPcm(input, found, dest), 10_000);
+      clearFakes();
+      const left = fs.readdirSync(dir).filter((f) => f !== 'in.src');
+      fs.rmSync(dest, { force: true });
+      return { ...r, left };
+    };
+    const early = await convertWith('oom-early');
+    check(
+      'an out-of-memory message early in a long stderr (gone from the kept tail) refuses the conversion',
+      early.error && /ran out of memory/.test(early.error.message) && early.left.length === 0,
+      early.error ? early.error.message.slice(0, 80) : `converted; left ${early.left}`,
+    );
+    const split = await convertWith('oom-split');
+    check(
+      'and so does one split across two pieces of stderr',
+      split.error && /ran out of memory/.test(split.error.message) && split.left.length === 0,
+      split.error ? split.error.message.slice(0, 80) : `converted; left ${split.left}`,
+    );
+    const noisy = await convertWith('noisy');
+    check('a long stderr without it converts as usual', !noisy.error && noisy.value?.bytes === 96_000, String(noisy.error ?? noisy.value?.bytes));
+    const id = await createUpload();
+    await sendAll(id, audioBytes(3));
+    setFake({ FAKE_FFMPEG_MODE: 'oom-early' });
+    await api('POST', `/api/meetings/${id}/upload/finish`);
+    await converted(id);
+    clearFakes();
+    check(
+      'through finish: failed at converting, with no audio.pcm',
+      metaOf(id).status === 'failed' && metaOf(id).failedStage === 'converting' && !fs.existsSync(pcmOf(id)) && /could not be converted/.test(metaOf(id).error),
+      `${metaOf(id).status} ${metaOf(id).error}`,
+    );
+    check('ffmpeg is run on one decoder thread (-threads 1, before -i)', (() => {
+      const a = fakeCalls().filter((c) => c.bin === 'ffmpeg').at(-1)?.args ?? [];
+      return a[a.indexOf('-threads') + 1] === '1' && a.indexOf('-threads') < a.indexOf('-i');
+    })());
+  }
+  {
+    // A stand-in prlimit, first on PATH, in a process of its own each time:
+    // which prlimit to use is decided once per process.
+    const prlDir = path.join(TMP, 'prl');
+    fs.mkdirSync(prlDir);
+    fs.writeFileSync(path.join(prlDir, 'prlimit'), FAKE_PRLIMIT, { mode: 0o755 });
+    const input = path.join(prlDir, 'in.src');
+    fs.writeFileSync(input, audioBytes(3));
+    const childScript = path.join(prlDir, 'child.mjs');
+    fs.writeFileSync(
+      childScript,
+      `const out = { results: [], warnings: [] };
+console.warn = (...a) => out.warnings.push(a.map(String).join(' '));
+console.log = console.error = () => {};
+const convert = await import(${JSON.stringify(pathToFileURL(path.join(SERVER, 'dist', 'convert.js')).href)});
+for (let k = 0; k < 2; k++) {
+  try {
+    out.results.push({ ok: await convert.probe(${JSON.stringify(input)}) });
+  } catch (e) {
+    out.results.push({ error: e.constructor.name, message: e.message });
+  }
+}
+process.stdout.write(JSON.stringify(out));
+`,
+    );
+    const LIMIT = 1024 * 1024 * 1024;
+    const inChild = (mode, code) => {
+      const log = path.join(prlDir, `${mode || 'pass'}${code ?? ''}.log`);
+      const env = {
+        ...process.env,
+        PATH: `${prlDir}${path.delimiter}${process.env.PATH}`,
+        FFMPEG_MEMORY_LIMIT_MB: '1024',
+        FAKE_LOG: log,
+        FAKE_PRLIMIT_MODE: mode,
+        ...(code ? { FAKE_PRLIMIT_CODE: String(code) } : {}),
+      };
+      const r = spawnSync(process.execPath, [childScript], { env, encoding: 'utf8', timeout: 30_000 });
+      let parsed = null;
+      try {
+        parsed = JSON.parse(r.stdout);
+      } catch {}
+      const records = fs.existsSync(log) ? fs.readFileSync(log, 'utf8').split('\n').filter(Boolean).map((l) => JSON.parse(l)) : [];
+      return { out: parsed, records, stderr: r.stderr };
+    };
+
+    const pass = inChild('');
+    const first = pass.records.find((r) => r.bin === 'prlimit');
+    check(
+      'with a cap, programs are started as prlimit --as=<bytes> -- <program> <its arguments>',
+      first !== undefined &&
+        first.args[0] === `--as=${LIMIT}` &&
+        first.args[1] === '--' &&
+        first.args[2] === process.env.FFPROBE_PATH &&
+        first.args.at(-1) === `file:${input}`,
+      JSON.stringify(first?.args.slice(0, 4)),
+    );
+    check('and run through it every time', pass.out?.results.every((r) => r.ok?.demuxer === 'mov') && pass.records.filter((r) => r.bin === 'prlimit').length === 2, JSON.stringify(pass.out ?? pass.stderr.slice(0, 200)));
+
+    for (const code of [127, 126]) {
+      const missing = inChild('missing', code);
+      check(
+        `prlimit exit ${code} "failed to execute": FfmpegMissing`,
+        missing.out?.results.every((r) => r.error === 'FfmpegMissing'),
+        JSON.stringify(missing.out?.results ?? missing.stderr.slice(0, 200)),
+      );
+    }
+
+    const refused = inChild('refuse');
+    const prl = refused.records.filter((r) => r.bin === 'prlimit');
+    const probes = refused.records.filter((r) => r.bin === 'ffprobe');
+    check('prlimit unable to set the cap (exit 1): the program runs again without it', refused.out?.results.every((r) => r.ok?.demuxer === 'mov'), JSON.stringify(refused.out?.results ?? refused.stderr.slice(0, 200)));
+    check('and prlimit is not used again in that process', prl.length === 1 && probes.length === 2, `${prl.length} prlimit, ${probes.length} ffprobe`);
+    check('with one warning', (refused.out?.warnings ?? []).filter((w) => /without prlimit/.test(w)).length === 1, JSON.stringify(refused.out?.warnings));
+  }
+
   /* ----------------------------------------------------------- bucket --- */
 
   section('17. With a bucket: the converted audio outlives the instance');
@@ -2337,6 +2583,16 @@ try {
     let metaReadFails = null;
     /** Saves of objects whose name matches throw. */
     let failSave = null;
+    /** Called with each object's name on a metadata read; true makes the read fail. */
+    let metadataFails = null;
+    /** Metadata without an MD5, as some objects have. */
+    let noMd5 = false;
+    /** What a save actually stores, given the name and what was sent. */
+    let onStore = null;
+    /** Milliseconds an audio.wav upload takes to finish. */
+    let slowAudioWrite = 0;
+    /** Milliseconds a save takes, given its name and contents (0: at once). */
+    let slowSave = null;
     const proto = GcsFile.prototype;
     const realProto = {
       save: proto.save,
@@ -2348,7 +2604,8 @@ try {
       createReadStream: proto.createReadStream,
       getFiles: GcsBucket.prototype.getFiles,
     };
-    const stored = (name, contents) => {
+    const stored = (name, sent) => {
+      const contents = onStore ? onStore(name, sent) : sent;
       bucket.set(name, contents);
       generations.set(name, generation(name) + 1);
       let status;
@@ -2357,7 +2614,14 @@ try {
           status = JSON.parse(contents.toString('utf8')).status;
         } catch {}
       }
-      writes.push({ name, status });
+      // What the meeting was doing when its recording was written.
+      let phase;
+      if (name.endsWith('/audio.wav')) {
+        try {
+          phase = metaOf(name.split('/')[1]).status;
+        } catch {}
+      }
+      writes.push({ name, status, phase });
     };
     const audioName = (id) => `meetings/${id}/audio.wav`;
     const metaName = (id) => `meetings/${id}/meta.json`;
@@ -2371,6 +2635,8 @@ try {
       spend.__setLedgerForTests(new Ledger({ storage: fileLedgerStorage(ledgerDir), limits: () => config.spend }));
       proto.save = async function (contents, options) {
         if (failSave && failSave.test(this.name)) throw Object.assign(new Error('save refused'), { code: 503 });
+        const wait = slowSave?.(this.name, Buffer.from(contents)) ?? 0;
+        if (wait) await sleep(wait);
         const expected = options?.preconditionOpts?.ifGenerationMatch;
         if (expected !== undefined && String(generation(this.name)) !== String(expected)) {
           throw Object.assign(new Error('precondition failed'), { code: 412 });
@@ -2382,8 +2648,14 @@ try {
         if (metaReadFails && this.name.endsWith('/meta.json') && metaReadFails(this.name)) {
           throw Object.assign(new Error('storage unavailable'), { code: 503 });
         }
+        if (metadataFails && metadataFails(this.name)) throw Object.assign(new Error('storage unavailable'), { code: 503 });
         if (!bucket.has(this.name)) throw Object.assign(new Error('not found'), { code: 404 });
-        return [{ size: bucket.get(this.name).length, generation: String(generation(this.name)) }];
+        const contents = bucket.get(this.name);
+        return [{
+          size: contents.length,
+          generation: String(generation(this.name)),
+          ...(noMd5 ? {} : { md5Hash: createHash('md5').update(contents).digest('base64') }),
+        }];
       };
       proto.exists = async function () {
         if (failExists && this.name.endsWith('/audio.wav')) throw Object.assign(new Error('storage unavailable'), { code: 503 });
@@ -2407,8 +2679,12 @@ try {
             done();
           },
           final(done) {
-            stored(name, Buffer.concat(chunks));
-            done();
+            const finish = () => {
+              stored(name, Buffer.concat(chunks));
+              done();
+            };
+            if (slowAudioWrite && name.endsWith('/audio.wav')) realSetTimeout(finish, slowAudioWrite);
+            else finish();
           },
         });
       };
@@ -2632,6 +2908,172 @@ try {
         const gone = await pieceRun(false);
         check('with transcript.json saved, the pieces are discarded', gone.local.length === 0 && gone.remote.length === 0, `here ${gone.local.join(',') || 'none'}; bucket ${gone.remote.join(',') || 'none'}`);
         config.transcribePieceSeconds = realPiece;
+      }
+
+      // --- documentArchived: the bucket's copy is the local file.
+      {
+        const gcsMod = await import('../dist/gcs.js');
+        const D = '2026-12-02-docarch1';
+        fs.mkdirSync(meetingDir(D), { recursive: true });
+        const text = Buffer.from(JSON.stringify(TRANSCRIPT));
+        fs.writeFileSync(path.join(meetingDir(D), 'transcript.json'), text);
+        const name = `meetings/${D}/transcript.json`;
+        const ask = () => gcsMod.documentArchived(D, meetingDir(D), 'transcript.json').then((v) => ({ v }), (e) => ({ e }));
+        const flipped = Buffer.from(text);
+        flipped[5] ^= 1;
+        stored(name, text);
+        check('documentArchived: same size and MD5 is archived', (await ask()).v === true);
+        bucket.delete(name);
+        check('documentArchived: no object is not archived', (await ask()).v === false);
+        stored(name, flipped);
+        check('documentArchived: same size, different MD5 is not archived', (await ask()).v === false);
+        stored(name, Buffer.concat([text, Buffer.from(' ')]));
+        check('documentArchived: a different size is not archived', (await ask()).v === false);
+        noMd5 = true;
+        stored(name, text);
+        const sizeOnly = await ask();
+        stored(name, Buffer.concat([text, Buffer.from(' ')]));
+        const sizeOnlyWrong = await ask();
+        noMd5 = false;
+        check('documentArchived: with no MD5 in the metadata, the size alone decides', sizeOnly.v === true && sizeOnlyWrong.v === false, `${sizeOnly.v} ${sizeOnlyWrong.v}`);
+        stored(name, text);
+        metadataFails = (n) => n === name;
+        const failed = await ask();
+        metadataFails = null;
+        check('documentArchived: a metadata read that fails throws, never says archived', failed.e !== undefined && failed.v === undefined, String(failed.e ?? failed.v));
+      }
+
+      // --- ...and the pieces follow it.
+      {
+        const realPiece = config.transcribePieceSeconds;
+        config.transcribePieceSeconds = 60;
+        const piecesAfter = async (during) => {
+          const { id: pid } = await uploaded(audioBytes(130));
+          during.on?.(pid);
+          await api('POST', `/api/meetings/${pid}/upload/process`, { consent: true });
+          await settledRun(pid, 30_000);
+          during.off?.();
+          const local = (() => {
+            try {
+              return fs.readdirSync(path.join(meetingDir(pid), 'transcript-pieces'));
+            } catch {
+              return [];
+            }
+          })();
+          const remote = [...bucket.keys()].filter((k) => k.startsWith(`meetings/${pid}/transcript-pieces/`) || k.startsWith(`meetings/${pid}/pieces/`));
+          return { local, remote, status: metaOf(pid).status };
+        };
+        const show = (r) => `${r.status}; here ${r.local.join(',') || 'none'}; bucket ${r.remote.length}`;
+        const differs = await piecesAfter({
+          on: (pid) => (onStore = (n, c) => (n === `meetings/${pid}/transcript.json` ? Buffer.from(c).fill(0x20, 0, 1) : c)),
+          off: () => (onStore = null),
+        });
+        check('transcript.json in the bucket with another MD5: the pieces are kept', differs.local.length > 0 && differs.remote.length > 0, show(differs));
+        const unreadable = await piecesAfter({
+          on: (pid) => (metadataFails = (n) => n === `meetings/${pid}/transcript.json`),
+          off: () => (metadataFails = null),
+        });
+        check('its metadata unreadable: the pieces are kept', unreadable.local.length > 0 && unreadable.remote.length > 0, show(unreadable));
+        const sizeOnly = await piecesAfter({ on: () => (noMd5 = true), off: () => (noMd5 = false) });
+        check('no MD5 in its metadata but the right size: the pieces are discarded', sizeOnly.local.length === 0 && sizeOnly.remote.length === 0, show(sizeOnly));
+        config.transcribePieceSeconds = realPiece;
+      }
+
+      // --- The conversion turn is given up before the upload to the bucket.
+      {
+        const a = await createUpload();
+        await sendAll(a, audioBytes(3));
+        const b = await createUpload();
+        await sendAll(b, audioBytes(3));
+        slowAudioWrite = 2_500;
+        const mark = fakeMark();
+        await api('POST', `/api/meetings/${a}/upload/finish`);
+        await until(() => fakeCalls().slice(mark).some((c) => c.bin === 'ffmpeg-exit'), 5_000);
+        await until(() => metaOf(a).progress === 'Saving the recording', 2_000);
+        const started = Date.now();
+        const fb = await api('POST', `/api/meetings/${b}/upload/finish`);
+        const took = Date.now() - started;
+        const aWhile = metaOf(a).status;
+        await converted(a, 15_000);
+        await converted(b, 15_000);
+        slowAudioWrite = 0;
+        check(
+          'while one recording is being saved to the bucket, another finish gets its turn at once',
+          fb.status === 202 && took < 1_500 && aWhile === 'converting',
+          `${fb.status} after ${took} ms; the first was ${aWhile}`,
+        );
+        check('and both end up uploaded', metaOf(a).status === 'uploaded' && metaOf(b).status === 'uploaded', `${metaOf(a).status} ${metaOf(b).status}`);
+      }
+
+      // --- BUG-5: `uploaded` is written before the conversion lets the meeting go.
+      {
+        const u = await createUpload();
+        await sendAll(u, audioBytes(5));
+        // The archive after `uploaded` takes a while, as a real bucket can.
+        slowSave = (name, contents) =>
+          name === metaName(u) && /"status":\s*"uploaded"/.test(contents.toString('utf8')) ? 1_500 : 0;
+        await api('POST', `/api/meetings/${u}/upload/finish`);
+        await until(() => metaOf(u).status === 'uploaded', 10_000);
+        const shown = (await api('GET', `/api/meetings/${u}`)).body?.meta?.status;
+        const r = await api('POST', `/api/meetings/${u}/upload/process`, { consent: true });
+        slowSave = null;
+        check(
+          'BUG-5 (confirm refused as busy): once the meeting says uploaded, confirming it is taken, not "already being processed"',
+          shown === 'uploaded' && r.status === 200,
+          `status shown ${shown}; process ${short(r)}`,
+        );
+        if (r.status !== 200) {
+          await converted(u);
+          await api('POST', `/api/meetings/${u}/upload/process`, { consent: true });
+        }
+        await settledRun(u);
+      }
+
+      // --- process: the bucket cannot say how long the recording is.
+      {
+        const { id: u } = await uploaded(file);
+        fs.rmSync(pcmOf(u));
+        metadataFails = (n) => n === audioName(u);
+        const r = await api('POST', `/api/meetings/${u}/upload/process`, { consent: true });
+        metadataFails = null;
+        check(
+          'no local audio and the bucket\'s length unreadable: 503, still uploaded, nothing paid',
+          r.status === 503 && /could not be read just now/.test(r.body?.error) && metaOf(u).status === 'uploaded' && bucket.has(audioName(u)) && callsOf(u).length === 0,
+          `${short(r)}; ${metaOf(u).status}`,
+        );
+      }
+
+      // --- Transcription sends the recording only when the bucket's copy is not it.
+      {
+        const sent = async (prepare, during = {}) => {
+          const { id: t } = await uploaded(audioBytes(20));
+          prepare(t);
+          during.on?.(t);
+          const mark = writes.length;
+          await api('POST', `/api/meetings/${t}/upload/process`, { consent: true });
+          await settledRun(t);
+          during.off?.();
+          const uploads = writes.slice(mark).filter((w) => w.name === audioName(t) && w.phase === 'transcribing').length;
+          const now = bucket.get(audioName(t));
+          return { uploads, same: now?.subarray(44).equals(audioBytes(20)) ?? false, status: metaOf(t).status, transcribed: callsOf(t, /^transcribe/).length > 0 };
+        };
+        const show = (r) => `${r.uploads} upload(s) while transcribing; ${r.status}`;
+        const match = await sent(() => {});
+        check('the bucket\'s audio.wav is the recording (size and MD5): not sent again', match.uploads === 0 && match.transcribed && match.status === 'complete', show(match));
+        const missing = await sent((t) => bucket.delete(audioName(t)));
+        check('audio.wav missing: sent', missing.uploads === 1 && missing.same, show(missing));
+        const shorter = await sent((t) => stored(audioName(t), Buffer.concat([wavHeader(32_000), audioBytes(1)])));
+        check('audio.wav a different size: sent', shorter.uploads === 1 && shorter.same, show(shorter));
+        const otherBytes = await sent((t) => {
+          const copy = Buffer.from(bucket.get(audioName(t)));
+          copy[1_000] ^= 0xff;
+          stored(audioName(t), copy);
+        });
+        check('audio.wav the same size with a different MD5: sent', otherBytes.uploads === 1 && otherBytes.same, show(otherBytes));
+        const throws = await sent(() => {}, { on: (t) => (metadataFails = (n) => n === audioName(t)), off: () => (metadataFails = null) });
+        check('the comparison failing: sent anyway', throws.uploads === 1 && throws.transcribed, show(throws));
+        const sizeOnly = await sent(() => {}, { on: () => (noMd5 = true), off: () => (noMd5 = false) });
+        check('no MD5 in the metadata but the right size: not sent', sizeOnly.uploads === 0 && sizeOnly.transcribed, show(sizeOnly));
       }
     } finally {
       Object.assign(proto, {
