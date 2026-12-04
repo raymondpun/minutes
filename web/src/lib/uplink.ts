@@ -8,7 +8,16 @@ export interface UplinkCallbacks {
   onConnectionChange: (connected: boolean) => void;
   /** A spending limit stopped live text. The recording itself carries on. */
   onSpendLimit: (scope: SpendScope, message: string) => void;
+  /**
+   * The server will not take audio for this meeting (close code 1008): it is
+   * an upload, has been stopped -- perhaps from another tab -- or is gone.
+   * The uplink has stopped for good; reconnecting would never succeed.
+   */
+  onRefused: (reason: string) => void;
 }
+
+/** The server's close code for a meeting that cannot take audio. */
+const POLICY_VIOLATION = 1008;
 
 /**
  * Ships audio to the server and survives the wifi in a meeting room.
@@ -25,6 +34,8 @@ export class Uplink {
   private closed = false;
   private reconnectAttempt = 0;
   private reconnectTimer: number | undefined;
+  /** The server refused this meeting; nothing queued can ever be sent. */
+  private refused = false;
 
   /** ~5 minutes of 16 kHz mono PCM. Past that the network is not coming back. */
   private static readonly MAX_QUEUE_BYTES = 5 * 60 * 32_000;
@@ -75,10 +86,20 @@ export class Uplink {
       }
     };
 
-    socket.onclose = () => {
+    socket.onclose = (event) => {
       this.callbacks.onConnectionChange(false);
       this.socket = null;
       if (this.closed) return;
+      if (event.code === POLICY_VIOLATION) {
+        // Not a dropped connection: retrying every ten seconds for the rest of
+        // the meeting would only queue audio nobody will take.
+        this.refused = true;
+        this.closed = true;
+        this.queue = [];
+        this.queuedBytes = 0;
+        this.callbacks.onRefused(event.reason);
+        return;
+      }
       // 1s, 2s, 4s, capped at 10s. Keep trying for the whole meeting.
       const delay = Math.min(10_000, 1_000 * 2 ** this.reconnectAttempt++);
       this.reconnectTimer = window.setTimeout(() => this.connect(), delay);
@@ -122,6 +143,7 @@ export class Uplink {
   async drain(timeoutMs = 15_000): Promise<void> {
     const deadline = Date.now() + timeoutMs;
     while (Date.now() < deadline) {
+      if (this.refused) return;
       this.flush();
       const socketDrained = !this.socket || this.socket.bufferedAmount === 0;
       if (this.queue.length === 0 && socketDrained) return;

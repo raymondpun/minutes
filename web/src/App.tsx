@@ -5,7 +5,11 @@ import { Uplink } from './lib/uplink';
 import { ScreenLockGuard } from './lib/wakeLock';
 import Setup from './screens/Setup';
 import Preflight from './screens/Preflight';
-import Recording, { type Phase, type SpendLimitNotice } from './screens/Recording';
+import Recording, {
+  type Phase,
+  type RecordingEnded,
+  type SpendLimitNotice,
+} from './screens/Recording';
 import Speakers from './screens/Speakers';
 import MinutesView from './screens/MinutesView';
 import Upload from './screens/Upload';
@@ -47,6 +51,8 @@ export default function App() {
   const [wakeLockHeld, setWakeLockHeld] = useState(false);
   const [stopping, setStopping] = useState(false);
   const [spendLimit, setSpendLimit] = useState<SpendLimitNotice | null>(null);
+  /** Set when the server stopped taking audio for the meeting being recorded. */
+  const [recordingEnded, setRecordingEnded] = useState<RecordingEnded | null>(null);
   const [monthUsage, setMonthUsage] = useState<MonthUsage | null>(null);
 
   // Uploaded recordings.
@@ -141,6 +147,7 @@ export default function App() {
           setSpendLimit((prev) =>
             prev && SCOPE_RANK[prev.scope] >= SCOPE_RANK[scope] ? prev : { scope, message },
           ),
+        onRefused: () => void recordingRefused(meta.id),
       });
 
       const recorder = await startRecorder(
@@ -173,6 +180,7 @@ export default function App() {
       setDigest([]);
       setNamesHeard([]);
       setSpendLimit(null);
+      setRecordingEnded(null);
       setPhase('roll_call');
       setView('recording');
     } catch (err) {
@@ -187,7 +195,7 @@ export default function App() {
   // only updates when a chunk lands. Tick locally in between so the timer does
   // not look frozen if the connection drops.
   useEffect(() => {
-    if (view !== 'recording' || phase === 'paused') return;
+    if (view !== 'recording' || phase === 'paused' || recordingEnded) return;
     const id = window.setInterval(() => {
       setElapsed((prev) => {
         const wall =
@@ -197,18 +205,42 @@ export default function App() {
       setPendingBytes(uplinkRef.current?.pendingBytes ?? 0);
     }, 1000);
     return () => window.clearInterval(id);
-  }, [view, phase]);
+  }, [view, phase, recordingEnded]);
 
   // A meeting in progress must survive a stray back-swipe or tab close.
   useEffect(() => {
-    if (view !== 'recording') return;
+    if (view !== 'recording' || recordingEnded) return;
     const warn = (e: BeforeUnloadEvent) => {
       e.preventDefault();
       e.returnValue = '';
     };
     window.addEventListener('beforeunload', warn);
     return () => window.removeEventListener('beforeunload', warn);
-  }, [view]);
+  }, [view, recordingEnded]);
+
+  /**
+   * The server closed the audio connection for good: the meeting was stopped
+   * elsewhere (another tab or phone), or cannot take audio at all. Recording
+   * into it would capture nothing, so the microphone goes off, and the screen
+   * says so with what the meeting is doing now.
+   */
+  const recordingRefused = async (id: string) => {
+    setRecordingEnded({ now: null });
+    await recorderRef.current?.stop().catch(() => {});
+    recorderRef.current = null;
+    // Already closed itself; dropping it stops anything sending to it.
+    uplinkRef.current = null;
+    await wakeLockRef.current?.release().catch(() => {});
+    wakeLockRef.current = null;
+    setLevel(0);
+    setPendingBytes(0);
+    const next = await loadSnapshot(id, true);
+    setRecordingEnded({
+      now: next
+        ? `It now says: ${statusLabel(next.meta.status)}.`
+        : 'The meeting could not be found.',
+    });
+  };
 
   const teardown = async () => {
     await recorderRef.current?.stop().catch(() => {});
@@ -562,6 +594,7 @@ export default function App() {
     setDigest([]);
     setElapsed(0);
     setPhase('roll_call');
+    setRecordingEnded(null);
     setError(null);
     setView('home');
   };
@@ -631,6 +664,9 @@ export default function App() {
             wakeLockHeld={wakeLockHeld}
             wakeLockSupported={ScreenLockGuard.supported}
             spendLimit={spendLimit}
+            ended={recordingEnded}
+            onOpenMeeting={() => void openMeeting(meta.id)}
+            onLeave={reset}
             busy={busy || stopping}
             onRollCallDone={finishRollCall}
             onPause={pauseRecording}
