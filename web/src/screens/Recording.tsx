@@ -11,6 +11,12 @@ export interface SpendLimitNotice {
   message: string;
 }
 
+/** The server stopped taking audio for this meeting. */
+export interface RecordingEnded {
+  /** What the meeting is doing now, once reloaded; null while that loads. */
+  now: string | null;
+}
+
 interface Props {
   meta: MeetingMeta;
   phase: Phase;
@@ -25,11 +31,15 @@ interface Props {
   wakeLockHeld: boolean;
   wakeLockSupported: boolean;
   spendLimit: SpendLimitNotice | null;
+  ended: RecordingEnded | null;
   busy: boolean;
   onRollCallDone: () => void;
   onPause: () => void;
   onResume: () => void;
   onStop: () => void;
+  onOpenMeeting: () => void;
+  /** Back to the list. Offered only once recording has ended. */
+  onLeave: () => void;
 }
 
 const BARS = 32;
@@ -48,11 +58,14 @@ export default function Recording({
   wakeLockHeld,
   wakeLockSupported,
   spendLimit,
+  ended,
   busy,
   onRollCallDone,
   onPause,
   onResume,
   onStop,
+  onOpenMeeting,
+  onLeave,
 }: Props) {
   const feedRef = useRef<HTMLDivElement>(null);
   const pinnedToBottom = useRef(true);
@@ -78,6 +91,39 @@ export default function Recording({
   };
 
   const quiet = phase !== 'paused' && elapsed > 25 && history.every((v) => v < 0.02);
+
+  /* --------------------------------------------------------------- ended -- */
+
+  if (ended) {
+    return (
+      <div className="recording">
+        <div className="timer-block">
+          <div className="timer">{formatElapsed(elapsed)}</div>
+          <div className="timer-label">{meta.title}</div>
+        </div>
+
+        <div className="paused-state" role="alert">
+          <span className="paused-mark">Not recording</span>
+          <p className="sub" style={{ textAlign: 'center' }}>
+            This meeting is no longer recording, so the microphone has been turned off. It
+            may have been ended on another phone or in another tab.
+          </p>
+          <p className="hint" style={{ textAlign: 'center' }}>
+            {ended.now ?? 'Checking the meeting…'}
+          </p>
+        </div>
+
+        <div className="stack">
+          <button className="btn-primary" onClick={onOpenMeeting} disabled={ended.now === null}>
+            Open the meeting
+          </button>
+          <button className="btn-ghost" onClick={onLeave}>
+            All meetings
+          </button>
+        </div>
+      </div>
+    );
+  }
 
   /* ------------------------------------------------------------ roll call - */
 
