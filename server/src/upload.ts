@@ -6,6 +6,7 @@ import { liveReplayCeiling, priceRun } from './estimate.js';
 import { HttpError, requireStatus, TooManyRuns, wrap } from './http-errors.js';
 import * as gcs from './gcs.js';
 import { createLiveSession } from './live-session.js';
+import { freeBytes } from './space.js';
 import { ledger } from './spend.js';
 import * as store from './store.js';
 import { pcmDurationSeconds } from './wav.js';
@@ -132,13 +133,10 @@ function conversionTurn(waitMs?: number): Promise<() => void> {
  * filling it would stop a meeting being recorded on the same instance.
  */
 async function requireFreeSpace(neededBytes: number, message: string): Promise<void> {
-  let free: number;
-  try {
-    const stats = await fsp.statfs(config.dataDir);
-    free = stats.bavail * stats.bsize;
-  } catch (err) {
-    // A filesystem that cannot say: nothing to check against.
-    console.warn('[upload] could not read the free space of the data folder:', err);
+  // In a container, also bounded by its memory: see space.ts.
+  const free = await freeBytes(config.dataDir);
+  if (free === null) {
+    console.warn('[upload] could not tell the free space of the data folder; not checked');
     return;
   }
   if (free < neededBytes + config.upload.minFreeBytes) {
