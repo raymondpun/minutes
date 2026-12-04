@@ -121,6 +121,13 @@ function prlimit(): string | null {
   return prlimitPath;
 }
 
+/**
+ * prlimit could not set the cap -- the process already has a lower hard limit
+ * than the cap asks for (raising one needs privileges). That limit already
+ * bounds the programs, so they run without prlimit from then on.
+ */
+const CAP_REFUSED = /failed to set the AS resource limit/i;
+
 /** prlimit's exit status when it could not start the program it was given. */
 const NOT_STARTED = new Set([126, 127]);
 
@@ -193,6 +200,14 @@ function run(
         // Through prlimit a missing program is an exit status, not ENOENT.
         else if (capper && code !== null && NOT_STARTED.has(code) && /failed to execute/.test(stderr)) {
           reject(new FfmpegMissing());
+        } else if (capper && code === 1 && CAP_REFUSED.test(stderr)) {
+          // The program never started, so nothing was written: run it again.
+          console.warn(
+            `[upload] prlimit could not set a ${limit}-byte cap (a lower hard limit is already set, ` +
+              'which bounds ffmpeg instead); running ffmpeg and ffprobe without prlimit',
+          );
+          prlimitPath = null;
+          run(bin, args, timeoutMs, stdout).then(resolve, reject);
         } else resolve({ code, signal, stderr, timedOut, outOfMemory });
       });
     });
