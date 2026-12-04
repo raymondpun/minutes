@@ -12,6 +12,11 @@
 import fs from 'node:fs';
 import path from 'node:path';
 
+// The same .env files the server reads (repo root, then server/), before the
+// project check below -- or a project set only in .env reads as missing.
+const { loadEnv } = await import('../dist/env.js');
+loadEnv();
+
 process.env.GOOGLE_CLOUD_PROJECT ??= '';
 
 const RESET = '\x1b[0m';

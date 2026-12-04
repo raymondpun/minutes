@@ -20,6 +20,7 @@ secret, there isn't one — see [Secrets](#secrets) for why.
 - [Part 4 — Put it on your phone](#part-4--put-it-on-your-phone)
 - [Part 5 — Deploy automatically on every push](#part-5--deploy-automatically-on-every-push) *(optional)*
 - [Environment variables](#environment-variables)
+- [Uploaded recordings on Cloud Run](#uploaded-recordings-on-cloud-run) *(ffmpeg, the node user, memory)*
 - [Secrets](#secrets)
 - [Locking it down](#locking-it-down)
 - [Updating and rolling back](#updating-and-rolling-back)
@@ -113,6 +114,8 @@ Optional, but do it. Without a bucket:
 - The record of AI spending is lost at every restart too, so the
   [spending limits](README.md#spending-limits) start again from zero each time.
 - Audio cannot be retained, so the play buttons under each quote never work.
+- An uploaded recording has to be uploaded again after any restart between
+  the upload and the end of the read-through.
 
 Bucket names are globally unique, so prefix with your project ID:
 
@@ -123,7 +126,7 @@ gcloud storage buckets create gs://ray-minutes-app-recordings \
 ```
 
 Use the same region for the bucket and the service. **Vertex is configured
-separately** — see [Two locations, not one](#two-locations-not-one).
+separately** — see [Two locations, not one](#23-two-locations-not-one).
 
 ---
 
@@ -312,8 +315,10 @@ The token is needed because the service is private. Without it the answer is
 }
 ```
 
-`singlePassTranscription: true` means it found your bucket. If that says
-`false`, `GCS_BUCKET` did not reach the service — re-export it and redeploy.
+`singlePassTranscription: true` means it found your bucket: a recording of up
+to an hour is transcribed in one request, and a longer one in pieces of at most
+an hour (`TRANSCRIBE_PIECE_SECONDS`). If that says `false`, `GCS_BUCKET` did
+not reach the service — re-export it and redeploy.
 
 If `models` shows anything else, a `MODEL_*` variable is set on the service — see
 [Upgrading to a model per stage](#upgrading-to-a-model-per-stage).
@@ -345,6 +350,14 @@ conditions a real meeting will. Nothing simulated.
 
 **Do this before a meeting that matters.** It is the only thing that tells you
 whether the model actually holds Cantonese on your voices, in your room.
+
+**Or test with a recording.** Record two minutes on your phone, then on the
+laptop choose New meeting → **Use a recording** and upload the file. This needs
+no microphone and no websocket, only ordinary requests, and also proves that
+`ffmpeg` is in the image: the confirm screen appears only after the file has
+been converted. Whether the proxy carries the upload's 8 MiB pieces has not
+been tested here. See
+[Using a recording in the README](README.md#using-a-recording).
 
 ## 3.3 If something fails — the diagnostic script
 
@@ -446,7 +459,8 @@ export GCS_BUCKET=ray-minutes-app-recordings
 set them on the service yourself.
 
 > **`deploy.sh` removes anything else.** It does not pass `MODEL_*`,
-> `SPEND_LIMIT_*` or `RUN_*`, and its `--set-env-vars` replaces all existing env
+> `SPEND_LIMIT_*`, `RUN_*`, `UPLOAD_*`, `FFMPEG_*` or
+> `TRANSCRIBE_PIECE_SECONDS`, and its `--set-env-vars` replaces all existing env
 > vars. Any you set by hand are gone after the next `./deploy.sh` and have to be
 > set again; until then the defaults below apply. Its location comes from
 > `VERTEX_LOCATION`, `global` if unset. The GitHub Actions deploy and a plain
@@ -472,11 +486,21 @@ set them on the service yourself.
 | `SPEND_LIMIT_MONTH_USD` | `13.00` | Most estimated AI spend per UTC month. `0` = no AI calls |
 | `RUN_HEARTBEAT_SECONDS` | `60` | How often a running transcription or draft writes its heartbeat into `meta.json` |
 | `RUN_STALE_SECONDS` | `300` | How old that heartbeat must be before another instance resumes the run |
+| `TRANSCRIBE_PIECE_SECONDS` | `3600` | With a bucket, a recording longer than this is transcribed in pieces of at most this length. At least `60` |
+| `UPLOAD_MAX_BYTES` | `500000000` | Largest uploaded file, in bytes |
+| `UPLOAD_MAX_SECONDS` | `14400` | Longest uploaded recording, in seconds, measured after conversion. Longer is refused, never cut |
+| `UPLOAD_MIN_FREE_BYTES` | `500000000` | Free space kept back in `DATA_DIR`; an upload piece or a conversion that would leave less is refused. On Cloud Run this is memory |
+| `FFMPEG_MEMORY_LIMIT_MB` | `1024` | Memory `ffmpeg` and `ffprobe` may reserve, through `prlimit`. `0` = no cap |
+| `FFMPEG_PATH` / `FFPROBE_PATH` | `ffmpeg` / `ffprobe` | The programs that check and convert an uploaded recording. The image has both |
 
 An empty or unreadable `SPEND_LIMIT_*` value means the default, not "no limit".
 What the limits count and what happens when one is reached:
 [Spending limits in the README](README.md#spending-limits). Resume and the
 heartbeat: [When processing is interrupted](README.md#when-processing-is-interrupted).
+
+What the upload limits mean for memory: [Uploaded recordings on Cloud
+Run](#uploaded-recordings-on-cloud-run). How the upload works:
+[Using a recording in the README](README.md#using-a-recording).
 
 Every `MODEL_*` id must be Gemini 3 or later: the app sets thinking levels, not
 token budgets. `MINIMAL` thinking becomes `LOW` on models that reject it. Why
@@ -495,6 +519,63 @@ See what is currently set:
 gcloud run services describe minutes --region europe-west1 \
   --format='value(spec.template.spec.containers[0].env)'
 ```
+
+---
+
+# Uploaded recordings on Cloud Run
+
+**Use a recording** runs two programs on files someone else made, and holds
+large files on a disk that, on Cloud Run, is memory. The image and the limits
+are set up for that.
+
+**ffmpeg and prlimit are in the image.** The `Dockerfile` installs `ffmpeg`
+(which brings `ffprobe`) without its recommended packages. `prlimit` is part of
+`node:22-slim` already. The server runs both programs through `prlimit`, so
+each can reserve at most `FFMPEG_MEMORY_LIMIT_MB` (1024 MB). A file built to
+make a decoder allocate gigabytes is stopped rather than taking the instance
+down, and the meetings on it with it. Converting ordinary audio needs far less.
+
+**The container runs as `node`, not root.** A flaw in `ffmpeg` should not come
+with root in the container. `/app/data` belongs to `node`; the code stays
+owned by root and read-only to the server. If you mount a volume at
+`/app/data`, the `node` user (uid 1000) must be able to write to it.
+
+**The disk is memory.** Cloud Run keeps the instance's files in its memory, so
+everything in `DATA_DIR` counts against the `--memory 2Gi` that `deploy.sh`
+sets, alongside Node and the app:
+
+| What | How big |
+| --- | --- |
+| An uploaded file, until it is converted | up to `UPLOAD_MAX_BYTES`, 500 MB |
+| Its converted audio, until the minutes are drafted | 32,000 bytes a second: 115 MB an hour, 461 MB for four hours |
+| `ffmpeg` while it converts | at most `FFMPEG_MEMORY_LIMIT_MB`, usually far less |
+| A meeting being recorded on the same instance | 115 MB an hour |
+
+During a conversion the uploaded file and the converted audio are both there,
+so a four-hour, 500 MB upload holds about **1 GB** until the conversion ends
+and the uploaded file is deleted.
+
+Two things keep that bounded:
+
+- **One conversion at a time.** `ffprobe` and `ffmpeg` take turns across the
+  server, apart from the two run slots for paid work. A second conversion
+  waits.
+- **A free-space reserve.** Before an upload piece is stored, the free space in
+  `DATA_DIR` must cover the rest of the file plus `UPLOAD_MIN_FREE_BYTES`
+  (500 MB, about four hours of a live meeting's audio). Before a conversion, it
+  must cover the converted audio (the length `ffprobe` read, or four hours
+  when it could not read one) plus the same reserve. Otherwise the step is
+  refused with "The server does not have enough free space…", and a meeting
+  being recorded keeps its room. The check reads the free space the file system
+  reports for `DATA_DIR`; whether that tracks the instance's memory limit on
+  Cloud Run has not been checked here.
+
+If you raise `UPLOAD_MAX_BYTES` or `UPLOAD_MAX_SECONDS`, raise `--memory` with
+them. Abandoned uploads also stay in memory until their meeting is deleted
+([Using a recording in the README](README.md#abandoned-uploads-stay-until-deleted)).
+
+Each upload request carries one 8 MiB piece, well under Cloud Run's limit on a
+request.
 
 ---
 
@@ -607,11 +688,19 @@ Rolling back also restores that revision's env vars and its default models. A
 revision from before the per-stage models defaults to `gemini-3.6-flash`, which
 shuts down on 28 January 2027 and has been blocked for new and inactive Vertex
 projects since 19 November 2026. A revision from before the spending limits runs
-with no limits at all: its code ignores the `SPEND_LIMIT_*` variables.
+with no limits at all: its code ignores the `SPEND_LIMIT_*` variables. A
+revision from before Use a recording has no `ffmpeg` and cannot process
+uploaded recordings.
 
-## Deploying the spending-limits version
+## Deploying the spending-limits and Use a recording version
 
 Do all of this with no meeting in progress.
+
+This version also adds [Use a recording](README.md#using-a-recording). For
+that, the image now installs `ffmpeg` and runs the server as the `node` user
+([Uploaded recordings on Cloud Run](#uploaded-recordings-on-cloud-run)), and
+there are new variables (`UPLOAD_*`, `FFMPEG_*`, `TRANSCRIBE_PIECE_SECONDS`).
+Their defaults are the intended values, so there is nothing to set for them.
 
 Set these eight variables **in the same step as the deploy, never before it**.
 Setting them first, with `gcloud run services update`, starts a new revision of
@@ -680,6 +769,13 @@ curl -s -H "Authorization: Bearer $TOKEN" $URL/api/usage    # limitUsd 13, day.l
 in the bucket, and every AI call will be refused until it can. Check that the
 service account has `roles/storage.objectAdmin` on the `europe-west1` bucket.
 
+**4. Check that a recording converts.** Through the proxy
+([3.2](#32-run-a-two-minute-test-meeting)), start a meeting with **Use a
+recording** and upload a short file. Converting is free. If the confirm screen
+appears with the recording's length, `ffmpeg` is in the image. "ffmpeg is not
+installed on the server" means the service is running an image built from an
+older `Dockerfile`. You can delete the meeting without processing it.
+
 ## Upgrading to a model per stage
 
 For a service deployed while `gemini-3.6-flash` was the default. If you are
@@ -741,11 +837,17 @@ lists the model for each stage. An old `.env` overrides the defaults for
 
 Expect **about US$0.46 of Vertex per two-hour meeting** from 1 January 2027, and
 about $0.40 until 31 December 2026. `MODEL_TRANSCRIBE=gemini-3.8-flash` takes the
-January figure to about $0.88. These are estimates and leave out thinking tokens
-and the Chinese half of bilingual minutes; what those add is not yet measured.
-The app now records the real cost per meeting — see [Cost in the README](README.md#cost)
-for the breakdown and prices. Cloud Run scales to zero, so it costs nothing while
-idle. Storage is about half a cent per retained meeting per month.
+January figure to about $0.88. These are estimates. They allow less transcript
+than the one measurement so far, a person speaking without a break: at that
+rate a two-hour meeting is about $0.62, or $1.35 with
+`MODEL_TRANSCRIBE=gemini-3.8-flash`. That three-minute test meeting cost
+$0.031, and Google's token counts matched the app's record of it. The estimates
+leave out thinking tokens and the Chinese half of bilingual minutes. The app
+records the real cost per meeting — see [Cost in the README](README.md#cost)
+for the breakdown and prices. An uploaded recording costs about the same as a
+meeting of its length, and the confirm screen shows the most it can cost.
+Cloud Run scales to zero, so it costs nothing while idle. Storage is about half
+a cent per retained meeting per month.
 
 **In the app.** Each meeting shows "AI cost: about $X (estimated)", with the cost
 by stage behind it. The home screen shows this month's and today's totals
@@ -795,6 +897,12 @@ scope to this project → alert at 50%, 90%, 100%.
 | Cloned repo looks empty | You are on `main`, which is an empty commit | `git checkout develop` |
 | Microphone button does nothing on the phone | Not a secure context | Use the `https://…run.app` URL, never an IP |
 | iPhone stops recording partway | Screen locked | Auto-Lock → Never; don't switch apps |
+| "ffmpeg is not installed on the server, so recordings cannot be converted." | The image predates Use a recording, or, locally, `ffmpeg` is not installed | Redeploy from the current code. Locally: `sudo apt install ffmpeg`, or set `FFMPEG_PATH` and `FFPROBE_PATH` |
+| "The server does not have enough free space…" | An upload piece or a conversion would leave less than `UPLOAD_MIN_FREE_BYTES` free | Wait for other work to finish, delete abandoned uploads, or raise `--memory`. See [Uploaded recordings on Cloud Run](#uploaded-recordings-on-cloud-run) |
+| "Another recording is being converted on the server just now." | One conversion runs at a time | Try again in a minute |
+| "The server restarted before the recording was ready…" | The instance was replaced while the upload was converting, or before it was confirmed without a copy in the bucket | Choose the same file again |
+| "This recording is … long, longer than 4 h, the most the app takes." | Over `UPLOAD_MAX_SECONDS` | Split the recording, or raise `UPLOAD_MAX_SECONDS` (and memory) |
+| "This file is not a recording the app can use." | A format `ffprobe` does not accept here, or not a recording | Convert it to m4a, mp3 or wav first |
 | Status pill flicks to "Reconnecting" near 60 min | Cloud Run caps a request at 60 min; a WebSocket is one request | Expected. Audio buffers across it, nothing is lost |
 | Meeting stuck on "Transcribing" | Instance reclaimed while the phone was locked | Reopen the meeting. Once its heartbeat is older than `RUN_STALE_SECONDS` (5 minutes) it restarts once and reads the recording back from the bucket |
 | "Processing was interrupted more than once" | The run was cut off again after its one automatic resume | Press **Try again**. It carries on from the saved work |

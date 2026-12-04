@@ -7,27 +7,19 @@ import path from 'node:path';
 import { fileURLToPath } from 'node:url';
 import { WebSocketServer, type WebSocket } from 'ws';
 
-import { config, liveChunkBytes } from './config.js';
+import { config } from './config.js';
 import * as store from './store.js';
 import * as gcs from './gcs.js';
-import { transcribeChunk } from './pipeline/live.js';
-import { buildDigest } from './pipeline/digest.js';
-import { checkRollCall } from './pipeline/rollcall.js';
-import { buildTranscript } from './pipeline/transcribe.js';
+import { buildTranscript, discardTranscriptPieces } from './pipeline/transcribe.js';
 import { applySpeakerNames, identifySpeakers } from './pipeline/identify.js';
 import { draftMinutes, renderMarkdown } from './pipeline/minutes.js';
 import { renderDocx } from './pipeline/docx.js';
 import { pcmDurationSeconds, pcmToWav, secondsToByteOffset } from './wav.js';
-import { firstCallCeiling, worstCaseToFinish } from './estimate.js';
-import { toUsd } from './pricing.js';
-import {
-  flushLedger,
-  ledger,
-  meetingUsage,
-  monthUsage,
-  remainingByLimit,
-  SpendLimitError,
-} from './spend.js';
+import { priceRun } from './estimate.js';
+import { BadInput, Busy, HttpError, requireStatus, TooManyRuns, wrap } from './http-errors.js';
+import { createLiveSession } from './live-session.js';
+import { flushLedger, meetingUsage, monthUsage, SpendLimitError } from './spend.js';
+import { registerUploadRoutes, UPLOAD_GONE } from './upload.js';
 import type {
   FailedReason,
   FailedStage,
@@ -35,10 +27,8 @@ import type {
   MeetingStatus,
   RedraftOffer,
   RetryOffer,
-  SpendBlock,
   ServerEvent,
   SpeakerIdentification,
-  SpendScope,
 } from './types.js';
 
 const app = express();
@@ -65,68 +55,6 @@ if (config.corsOrigins.length) {
     if (req.method === 'OPTIONS') return res.sendStatus(204);
     next();
   });
-}
-
-const wrap =
-  (fn: (req: Request, res: Response) => Promise<unknown>) =>
-  (req: Request, res: Response) => {
-    fn(req, res).catch((err: unknown) => {
-      const message = err instanceof Error ? err.message : String(err);
-      const status =
-        err instanceof WrongStatus || err instanceof Busy || err instanceof TooManyRuns
-          ? 409
-          : err instanceof store.BadMeetingId || err instanceof BadInput
-            ? 400
-            : (err as NodeJS.ErrnoException)?.code === 'ENOENT'
-              ? 404
-              : 500;
-      if (status === 500) console.error(`[api] ${req.method} ${req.path} failed:`, err);
-      if (!res.headersSent) {
-        res.status(status).json({
-          error: status === 404 ? 'Meeting not found' : message,
-        });
-      }
-    });
-  };
-
-/**
- * Reject a lifecycle action that does not make sense for the meeting's current
- * state. Without this, an ordinary retry from a stale tab can push a finished
- * meeting back into the pipeline -- and since the audio is gone by then,
- * transcription throws "No audio was recorded" and a meeting with perfectly
- * good minutes ends up displaying as failed.
- */
-class WrongStatus extends Error {
-  readonly status = 409;
-  constructor(action: string, actual: MeetingMeta['status'], allowed: readonly string[]) {
-    super(
-      `Cannot ${action} a meeting that is "${actual}" — only ${allowed.join(' or ')}.`,
-    );
-  }
-}
-
-class Busy extends Error {
-  readonly status = 409;
-  constructor(
-    message = 'This meeting is already being processed. Wait for that to finish.',
-  ) {
-    super(message);
-  }
-}
-
-class TooManyRuns extends Error {
-  readonly status = 409;
-  constructor() {
-    super(
-      `${config.run.maxConcurrent} meetings are already being processed on this server. ` +
-        'Wait for one of them to finish, then start this one again.',
-    );
-  }
-}
-
-/** A request that asks for something this server will not take. */
-class BadInput extends Error {
-  readonly status = 400;
 }
 
 /**
@@ -158,14 +86,6 @@ function items(value: unknown, name: string, max: number): string[] {
     throw new BadInput(`An entry in ${name} is longer than ${LIMITS.item} characters.`);
   }
   return list;
-}
-
-function requireStatus(
-  meta: MeetingMeta,
-  action: string,
-  allowed: readonly MeetingMeta['status'][],
-): void {
-  if (!allowed.includes(meta.status)) throw new WrongStatus(action, meta.status, allowed);
 }
 
 /* ------------------------------------------------------------------ api --- */
@@ -213,7 +133,13 @@ app.post(
   '/api/meetings',
   wrap(async (req, res) => {
     const b = req.body ?? {};
+    // An upload starts in setup like any meeting; its file comes next.
+    const source = b.source ?? 'microphone';
+    if (source !== 'microphone' && source !== 'upload') {
+      throw new BadInput("source must be 'microphone' or 'upload'.");
+    }
     const meta = await store.createMeeting({
+      source,
       title: field(b.title, 'The title') || 'Meeting',
       body: field(b.body, 'The body') ?? '',
       location: field(b.location, 'The location') ?? '',
@@ -285,7 +211,13 @@ app.get(
 app.post(
   '/api/meetings/:id/start',
   wrap(async (req, res) => {
-    requireStatus(await store.readMeta(req.params.id!), 'start', ['setup']);
+    const current = await store.readMeta(req.params.id!);
+    // Its audio is the uploaded file. Recording into it as well would splice
+    // the room onto the end of someone else's recording.
+    if (current.source === 'upload') {
+      throw new HttpError(409, 'This meeting uses a recording, so it cannot record from the microphone.');
+    }
+    requireStatus(current, 'start', ['setup']);
     store.reopenRecording(req.params.id!);
     const meta = await store.patchMeta(req.params.id!, {
       status: 'roll_call',
@@ -478,6 +410,13 @@ app.post(
       await restoreDocs(id);
       const meta = await store.readMeta(id);
       requireStatus(meta, 'retranscribe', ['complete', 'failed', 'awaiting_speakers']);
+      // An uploaded recording nobody has confirmed (its conversion failed, or
+      // it was never processed) has not been agreed to, or priced: Try again
+      // or the confirm screen are the way on, never a paid run from here.
+      if (meta.failedStage === 'converting' || (meta.source === 'upload' && !meta.consentedAt)) {
+        res.status(409).json({ error: NOT_CONSENTED });
+        return undefined;
+      }
       await notRunningElsewhere(id);
       // Whatever this instance still has open for writing is finished with: the
       // run transcribes the bytes on disk now, and reserved for exactly those.
@@ -487,6 +426,14 @@ app.post(
       if (!(await hasAudio(id))) {
         res.status(409).json({ error: NO_RECORDING });
         return undefined;
+      }
+      // From scratch means from scratch: pieces finished by an earlier run
+      // would otherwise be reused, here or by whichever instance resumes it.
+      try {
+        await discardTranscriptPieces(id);
+      } catch (err) {
+        console.error(`[pipeline] could not discard the transcript's pieces for ${id}:`, err);
+        throw new HttpError(503, PIECES_NOT_DISCARDED);
       }
       const updated = await store.patchMeta(id, {
         ...userRun(),
@@ -512,33 +459,70 @@ app.post(
   '/api/meetings/:id/retry',
   wrap(async (req, res) => {
     const id = req.params.id!;
+    // Started without a slot: converting an uploaded file again calls no
+    // model and needs none, and only the plan -- made from what the restore
+    // brings back -- says whether that is what this is. Anything else takes
+    // a slot below, or is refused as over the cap, before it changes a thing.
     await startRun(id, async () => {
-      // Deciding what is already done needs everything that was done.
-      await restoreStrict(id);
-      const meta = await store.readMeta(id);
-      requireStatus(meta, 'retry', ['failed']);
-      await notRunningElsewhere(id);
-      await store.closePcm(id);
-      const plan = await retryPlan(meta);
-      if (!plan.possible) {
-        res.status(409).json({ error: plan.reason ?? NO_RECORDING });
-        return undefined;
+      let slot = false;
+      try {
+        // Deciding what is already done needs everything that was done.
+        await restoreStrict(id);
+        const meta = await store.readMeta(id);
+        requireStatus(meta, 'retry', ['failed']);
+        await notRunningElsewhere(id);
+        await store.closePcm(id);
+        const plan = await retryPlan(meta);
+        if (plan.from !== 'converting') {
+          if (!tryTakeSlot()) throw new TooManyRuns();
+          slot = true;
+        }
+        // The file to convert is gone (a restart): not a dead end, but back to
+        // setup, where the same meeting takes the file again.
+        if (plan.from === 'converting' && !(await uploads.sourceExists(id))) {
+          await uploads.startAgain(id, UPLOAD_GONE);
+          await archive(id);
+          res.status(409).json({ error: UPLOAD_GONE, receivedBytes: 0 });
+          return undefined;
+        }
+        if (!plan.possible) {
+          res.status(409).json({ error: plan.reason ?? NO_RECORDING });
+          return undefined;
+        }
+        const updated = await store.patchMeta(id, {
+          ...userRun(),
+          status: plan.from,
+          progress: {
+            converting: 'Converting the recording again',
+            transcribing: 'Transcribing the recording again',
+            identifying: 'Identifying who said what',
+            drafting: 'Drafting minutes',
+          }[plan.from],
+        });
+        await archive(id);
+        res.json(updated);
+        // A conversion tried again ends at `uploaded`, priced on what it made,
+        // waiting for consent again: it never starts a paid step.
+        const job =
+          plan.from === 'drafting'
+            ? () => runDrafting(id)
+            : plan.from === 'converting'
+              ? () => uploads.convert(id)
+              : () => runTranscription(id, { reuseTranscript: plan.from === 'identifying' });
+        if (!slot) return job;
+        // The slot goes with the job, which gives it back when it ends.
+        slot = false;
+        return async () => {
+          try {
+            await job();
+          } finally {
+            releaseSlot();
+          }
+        };
+      } finally {
+        if (slot) releaseSlot();
       }
-      const updated = await store.patchMeta(id, {
-        ...userRun(),
-        status: plan.from,
-        progress: {
-          transcribing: 'Transcribing the recording again',
-          identifying: 'Identifying who said what',
-          drafting: 'Drafting minutes',
-        }[plan.from],
-      });
-      await archive(id);
-      res.json(updated);
-      return plan.from === 'drafting'
-        ? () => runDrafting(id)
-        : () => runTranscription(id, { reuseTranscript: plan.from === 'identifying' });
-    });
+    }, { free: true });
   }),
 );
 
@@ -627,12 +611,18 @@ app.get(
 );
 
 /**
- * A few seconds of audio around a timestamp.
+ * The audio of the sentence said at a timestamp.
  *
  * Every quote in the minutes carries the time it was said, so this is what
  * turns the evidence layer from "trust the translation" into "listen to it".
  * Serves a small standalone WAV rather than a range of the full recording, so
  * a phone fetches kilobytes instead of a couple of hundred megabytes.
+ *
+ * A quote carries only its start, so the sentence's end comes from the saved
+ * transcript: the segment that contains `at`, or starts or ends within a
+ * second of it (the web app rounds `at` to whole seconds). That plays the
+ * sentence and a second either side, rather than a fixed window that cut long
+ * sentences short and played the neighbours of short ones.
  */
 app.get(
   '/api/meetings/:id/clip',
@@ -642,11 +632,25 @@ app.get(
     if (!Number.isFinite(at) || at < 0) {
       return res.status(400).json({ error: 'A valid ?at= position in seconds is required' });
     }
-    // Start slightly before the quote: people rarely remember the exact moment,
-    // and the run-up is usually what makes it make sense.
-    const pad = Math.min(30, Math.max(2, Number(req.query.pad) || 6));
-    const from = Math.max(0, at - pad);
-    const to = at + pad;
+    const segment = clipSegment(await store.readTranscript(id), at);
+    let from: number;
+    let to: number;
+    if (segment) {
+      from = Math.max(0, segment.start - CLIP_MARGIN_SECONDS);
+      // A quote late in a long segment would fall past the cap below and the
+      // clip would not contain it: then start just before the quote instead.
+      if (at > from + CLIP_MAX_SECONDS - CLIP_MARGIN_SECONDS) from = Math.max(0, at - CLIP_MARGIN_SECONDS);
+      // Capped: one runaway segment (a model that never split a monologue)
+      // must not turn a quote's clip into a download of the meeting.
+      to = Math.min(segment.end + CLIP_MARGIN_SECONDS, from + CLIP_MAX_SECONDS);
+    } else {
+      // No transcript, or nothing said near `at`: a window around it. Start
+      // slightly before the quote: people rarely remember the exact moment,
+      // and the run-up is usually what makes it make sense.
+      const pad = Math.min(30, Math.max(2, Number(req.query.pad) || 6));
+      from = Math.max(0, at - pad);
+      to = at + pad;
+    }
     const startByte = secondsToByteOffset(from);
     const endByte = secondsToByteOffset(to);
 
@@ -667,6 +671,41 @@ app.get(
   }),
 );
 
+/** Played either side of a sentence, so its first and last words are not clipped. */
+const CLIP_MARGIN_SECONDS = 1;
+/** Longest clip of one sentence, from the clip's start. */
+const CLIP_MAX_SECONDS = 30;
+/** How far `at` may fall outside a segment and still mean it. */
+const CLIP_NEAR_SECONDS = 1;
+
+/**
+ * The transcript segment a clip request at `at` refers to, if any.
+ *
+ * Containing beats nearby, and among equals the one starting nearest `at`:
+ * a quote is cited by its segment's start, and where two segments overlap
+ * (people talking over each other) the one starting there is the quote.
+ * The transcript is read from disk as JSON, so every field is checked.
+ */
+function clipSegment(
+  transcript: unknown,
+  at: number,
+): { start: number; end: number } | undefined {
+  if (!Array.isArray(transcript)) return undefined;
+  let best: { start: number; end: number; gap: number; offset: number } | undefined;
+  for (const s of transcript as Array<{ start?: unknown; end?: unknown } | null>) {
+    const start = Number(s?.start);
+    const end = Number(s?.end);
+    if (!Number.isFinite(start) || !Number.isFinite(end) || end < start) continue;
+    const gap = at < start ? start - at : at > end ? at - end : 0;
+    if (gap > CLIP_NEAR_SECONDS) continue;
+    const offset = Math.abs(at - start);
+    if (!best || gap < best.gap || (gap === best.gap && offset < best.offset)) {
+      best = { start, end, gap, offset };
+    }
+  }
+  return best && { start: best.start, end: best.end };
+}
+
 app.delete(
   '/api/meetings/:id/audio',
   wrap(async (req, res) => {
@@ -683,9 +722,28 @@ app.delete(
     const id = req.params.id!;
     await store.deleteMeeting(id);
     await gcs.deleteAudio(id).catch(() => {});
+    // A long recording's pieces, here and in the bucket: parts of the
+    // recording and of its transcript, which must not outlive the meeting.
+    await discardTranscriptPieces(id).catch((err) =>
+      console.warn(`[pipeline] could not discard the transcript's pieces for deleted ${id}:`, err),
+    );
     res.json({ ok: true });
   }),
 );
+
+/**
+ * Using a recording instead of the microphone: the file in pieces, checked,
+ * priced, confirmed, then converted and run through the same steps.
+ */
+const uploads = registerUploadRoutes(app, {
+  startRun,
+  userRun,
+  archive,
+  notRunningElsewhere,
+  runTranscription: (id) => runTranscription(id),
+  recordFailure: (id, stage, err) => recordFailure(id, stage, err),
+  runningHere: (id) => running.has(id),
+});
 
 /* ------------------------------------------------------------ pipeline --- */
 
@@ -816,8 +874,14 @@ async function underLease<T>(id: string, work: () => Promise<T>): Promise<T> {
   }
 }
 
+const NOT_CONSENTED =
+  'This recording has not been confirmed for processing yet, so it cannot be re-processed.';
+
 const NO_RECORDING =
   'The recording is no longer available, so this meeting cannot be re-processed.';
+
+const PIECES_NOT_DISCARDED =
+  'The parts of the earlier transcript could not be cleared from storage, so nothing was re-processed. Try again in a moment.';
 
 const UNREADABLE_TRANSCRIPT =
   'The saved transcript could not be read, so Try again would have to pay to transcribe the meeting again. Re-process the recording to do that deliberately.';
@@ -832,15 +896,17 @@ const UNREADABLE_TRANSCRIPT =
  *
  * Over the process-wide cap of concurrent runs it is a 409 too, before anything
  * changes -- unless `queue` is set (ending a recording), when the job waits.
+ * A `free` job (converting an upload: no model call) takes no slot at all; it
+ * still holds the claim and the lease.
  */
 async function startRun(
   id: string,
   prepare: () => Promise<(() => Promise<void>) | undefined>,
-  { queue = false }: { queue?: boolean } = {},
+  { queue = false, free = false }: { queue?: boolean; free?: boolean } = {},
 ): Promise<void> {
   if (!claim(id)) throw new Busy();
-  const slot = !queue && tryTakeSlot();
-  if (!queue && !slot) {
+  const slot = !queue && !free && tryTakeSlot();
+  if (!queue && !free && !slot) {
     running.delete(id);
     throw new TooManyRuns();
   }
@@ -856,6 +922,7 @@ async function startRun(
   if (!job) return;
   const run = job;
   void underLease(id, async () => {
+    if (free) return run();
     if (!slot) await takeSlot();
     try {
       await run();
@@ -868,6 +935,10 @@ async function startRun(
 }
 
 const STAGE_OF_STATUS: Partial<Record<MeetingStatus, FailedStage>> = {
+  converting: 'converting',
+  // A replay cut off is not started again: it would pay for live text twice,
+  // and the transcript does not need it.
+  replaying: 'transcribing',
   transcribing: 'transcribing',
   identifying: 'identifying',
   drafting: 'drafting',
@@ -959,7 +1030,8 @@ async function restoreStrict(id: string): Promise<void> {
     await gcs.restoreMeeting(id, store.meetingDir(id));
   } catch (err) {
     console.error(`[archive] restore failed for ${id}:`, err);
-    throw new Error(SAVED_WORK_UNAVAILABLE);
+    // Written for the person (a 503 from a route, or a failed stage's reason).
+    throw new HttpError(503, SAVED_WORK_UNAVAILABLE);
   }
 }
 
@@ -991,6 +1063,11 @@ async function retryPlan(meta: MeetingMeta): Promise<{
   transcript: Awaited<ReturnType<typeof store.readTranscript>>;
   speakers: SpeakerIdentification[];
 }> {
+  // A file that never became audio. Always offered: with the file here it is
+  // converted again, and without it the meeting goes back to setup for it.
+  if (meta.failedStage === 'converting') {
+    return { from: 'converting', possible: true, transcript: [], speakers: [] };
+  }
   // "Could not read" is not "none saved": taking an unreadable transcript for a
   // missing one would quietly pay to transcribe the meeting again.
   const [saved, speakers] = await Promise.all([
@@ -1023,6 +1100,9 @@ async function retryOffer(meta: MeetingMeta): Promise<RetryOffer | null> {
   if (meta.status !== 'failed') return null;
   const plan = await retryPlan(meta);
   if (!plan.possible) return null;
+  // Converting again is free and stops at `uploaded`, where the recording is
+  // priced on what was converted before anything is spent.
+  if (plan.from === 'converting') return { from: 'converting', maxUsd: 0, blockedBy: null };
   const seconds = await recordingSeconds(meta);
   const saved = { transcript: plan.transcript, speakers: plan.speakers };
   return { from: plan.from, ...(await priceRun(meta, plan.from, seconds, saved)) };
@@ -1038,37 +1118,6 @@ async function redraftOffer(meta: MeetingMeta): Promise<RedraftOffer | null> {
   if (!transcript?.length) return null;
   const speakers = await store.readSpeakers(meta.id);
   return priceRun(meta, 'drafting', 0, { transcript, speakers });
-}
-
-/**
- * The ceiling for a run, and whether a limit leaves no room to start it.
- *
- * The ceiling is capped by the meeting and month limits only. Today's is not a
- * cap on a run: one started before 00:00 UTC is checked against the next day's
- * allowance after it. It decides only whether the first call fits now.
- */
-async function priceRun(
-  meta: MeetingMeta,
-  from: FailedStage,
-  seconds: number | null,
-  saved: { transcript: Awaited<ReturnType<typeof store.readTranscript>>; speakers: SpeakerIdentification[] },
-): Promise<{ maxUsd: number; blockedBy: SpendBlock | null }> {
-  const at = ledger().now();
-  const worst =
-    seconds === null && from === 'transcribing'
-      ? Number.POSITIVE_INFINITY
-      : worstCaseToFinish(from, meta, seconds ?? 0, saved, at);
-  // An unknown length is priced as none here: this only decides whether to offer
-  // the run, and the run reserves the real length before its first call.
-  const first = firstCallCeiling(from, meta, seconds ?? 0, saved, at);
-  const left = await remainingByLimit(meta.id).catch(() => null);
-  if (!left) {
-    // Unreadable ledger: the run would be refused at its first call anyway.
-    return { maxUsd: toUsd(Math.min(worst, Math.round(config.spend.meetingUsd * 1e9))), blockedBy: null };
-  }
-  const blockedBy: SpendBlock | null =
-    left.month < first ? 'month' : left.day < first ? 'day' : left.meeting < first ? 'meeting' : null;
-  return { maxUsd: toUsd(Math.min(worst, left.meeting, left.month)), blockedBy };
 }
 
 // Says nothing about what to do next: a failed meeting shows a Try again
@@ -1088,8 +1137,12 @@ async function resumeIfStalled(seen: MeetingMeta): Promise<void> {
   const id = seen.id;
   let slot = false;
   try {
-    await takeSlot();
-    slot = true;
+    // Converting an upload calls no model and needs no slot; it should not
+    // wait behind two long transcriptions to be ready.
+    if (seen.status !== 'converting') {
+      await takeSlot();
+      slot = true;
+    }
     // Read again under the claim and the slot: the copy passed in can predate a
     // run that has finished since.
     const meta = await store.readMeta(id);
@@ -1100,6 +1153,11 @@ async function resumeIfStalled(seen: MeetingMeta): Promise<void> {
     const decision = await resumeDecision(meta);
     if (decision.action === 'leave') return;
     const { stage } = decision;
+    // The archived copy can be at a paid stage where this one said converting.
+    if (stage !== 'converting' && !slot) {
+      await takeSlot();
+      slot = true;
+    }
 
     // The archived run's documents, over whatever older copies are here. If
     // they cannot be fetched, the older copies are removed rather than left to
@@ -1132,7 +1190,9 @@ async function resumeIfStalled(seen: MeetingMeta): Promise<void> {
     await underLease(id, () =>
       stage === 'drafting'
         ? runDrafting(id)
-        : runTranscription(id, { reuseTranscript: stage === 'identifying' }),
+        : stage === 'converting'
+          ? uploads.convert(id)
+          : runTranscription(id, { reuseTranscript: stage === 'identifying' }),
     );
   } catch (err) {
     console.error(`[pipeline] could not resume ${id}:`, err);
@@ -1144,6 +1204,7 @@ async function resumeIfStalled(seen: MeetingMeta): Promise<void> {
 
 /** What each stage reads that an earlier stage made. */
 const STAGE_DOCUMENTS: Record<FailedStage, readonly string[]> = {
+  converting: ['usage.jsonl'],
   transcribing: ['usage.jsonl'],
   identifying: ['usage.jsonl', 'transcript.json'],
   drafting: ['usage.jsonl', 'transcript.json', 'speakers.json', 'minutes.json', 'minutes.md'],
@@ -1295,6 +1356,24 @@ async function runTranscription(
       // Into the bucket before identification starts, so an interruption from
       // here on resumes with this transcript instead of paying for another.
       await archive(id);
+      // Only once the transcript is certainly kept -- here, and in the bucket
+      // if there is one -- are the pieces it was made from finished with: the
+      // saved parts, and the recording's pieces in the bucket. archive() never
+      // fails, so it cannot say that; the bucket's copy is compared with this
+      // one instead. An instance lost after discarding them without a
+      // transcript in the bucket would pay for every piece again.
+      // Not fatal either way: pieces left behind are only reused for this
+      // same recording.
+      const kept = await gcs.documentArchived(id, store.meetingDir(id), 'transcript.json').catch((err) => {
+        console.warn(`[pipeline] could not check the archived transcript of ${id}:`, err);
+        return false;
+      });
+      if (!kept) console.warn(`[pipeline] transcript of ${id} not confirmed in the bucket; keeping its pieces`);
+      if (kept) {
+        await discardTranscriptPieces(id).catch((err) =>
+          console.warn(`[pipeline] could not discard the transcript's pieces for ${id}:`, err),
+        );
+      }
     }
 
     const speakers = await identifySpeakers(
@@ -1413,6 +1492,9 @@ const wss = new WebSocketServer({ server, path: '/ws', maxPayload: MAX_FRAME_BYT
 
 // Chunk sizing lives in config.ts so it can be tested without booting a server.
 
+/** Statuses in which a microphone meeting's socket may write audio. */
+const RECORDING_STATUSES: ReadonlySet<MeetingStatus> = new Set(['setup', 'roll_call', 'recording', 'paused']);
+
 wss.on('connection', (ws: WebSocket, req) => {
   const url = new URL(req.url ?? '/', 'http://localhost');
   const requested = url.searchParams.get('meeting');
@@ -1427,142 +1509,9 @@ wss.on('connection', (ws: WebSocket, req) => {
     if (ws.readyState === ws.OPEN) ws.send(JSON.stringify(event));
   };
 
-  /**
-   * Tell the client once per kind of limit, not once per refused chunk. True if
-   * the error was a limit. The audio is unaffected either way: it was written
-   * before any of this.
-   */
-  const limitsReported = new Set<SpendScope>();
-  const reportLimit = (err: unknown): boolean => {
-    if (!(err instanceof SpendLimitError)) return false;
-    if (!limitsReported.has(err.scope)) {
-      limitsReported.add(err.scope);
-      console.warn(`[spend] ${meetingId}: ${err.message}`);
-      send({ type: 'spend_limit', scope: err.scope, message: err.message });
-    }
-    return true;
-  };
-
-  let pending: Buffer[] = [];
-  let pendingBytes = 0;
-  let chunkIndex = 0;
-  let tail = '';
-  /** Serialises live transcriptions so chunks come back in order. */
-  let liveQueue: Promise<void> = Promise.resolve();
-
-  // Roll-call state. The phase ends by itself; the button is only a shortcut.
-  let rollCallText: string[] = [];
-  let rollCallChecking = false;
-  let rollCallDone = false;
-
-  /**
-   * Watch the opening of the meeting and move on once the introductions have
-   * clearly finished, so nobody has to press anything mid-roll-call.
-   */
-  const maybeEndRollCall = async (nowSeconds: number) => {
-    if (rollCallDone || rollCallChecking) return;
-    // Hard stop. If the check keeps saying "not yet" -- a rambling chair, a
-    // transcript too poor to read -- the meeting still has to start, and the
-    // identification step works from the whole recording regardless. Checked
-    // on every frame of audio, so it fires on time even when no live text is
-    // coming back (a spending limit, or the live model failing).
-    const overrun = nowSeconds >= config.rollCall.maxSeconds;
-    if (!overrun && rollCallText.length === 0) return;
-
-    // Taken before the first await. Set after it, two frames a second apart
-    // could both pass the check above while the meta read was out, and the roll
-    // call would end twice, the second time moving rollCallEndedAt.
-    rollCallChecking = true;
-    try {
-      const meta = await store.readMeta(meetingId).catch(() => null);
-      // A transient read failure is not evidence the roll call ended, and
-      // neither is a pause. Latching on either would disable auto-detection for
-      // the rest of the meeting and leave rollCallEndedAt unset.
-      if (!meta) return;
-      if (meta.status === 'paused') return;
-      if (meta.status !== 'roll_call') {
-        rollCallDone = true;
-        return;
-      }
-
-      const verdict = overrun
-        ? { finished: true, namesHeard: [], reason: 'time limit reached' }
-        : await checkRollCall(rollCallText.join('\n'), meta.expectedAttendees, meetingId);
-
-      if (!verdict.finished) return;
-
-      rollCallDone = true;
-      const updated = await store.patchMeta(meetingId, {
-        status: 'recording',
-        rollCallEndedAt: nowSeconds,
-      });
-      // Count, not names. Cloud Logging retains for 30 days by default and is
-      // readable by anyone with project viewer -- a wider audience than the
-      // meeting had. This was the only line putting attendees' names there,
-      // which sits badly next to an app that asks the room for consent and
-      // deletes the recording on a schedule.
-      console.log(
-        `[roll-call] ended at ${nowSeconds.toFixed(0)}s (${verdict.reason}); ` +
-          `${verdict.namesHeard.length} name(s) heard`,
-      );
-      send({ type: 'roll_call_ended', at: nowSeconds, namesHeard: verdict.namesHeard });
-      void updated;
-    } catch (err) {
-      // Never let this block the meeting. Worst case the chair taps the button.
-      if (!reportLimit(err)) console.warn('[roll-call] check failed:', err);
-    } finally {
-      rollCallChecking = false;
-    }
-  };
-
-  // Rolling summary state.
-  let digestBuffer: string[] = [];
-  let digestFrom = 0;
-  let digestHeadings: string[] = [];
-  let digestRunning = false;
-
-  /**
-   * Fold everything transcribed since the last block into a summary block.
-   * Runs off the live transcript rather than the audio, so it costs almost
-   * nothing on top of a pass that was happening anyway.
-   */
-  const maybeDigest = async (nowSeconds: number, force = false) => {
-    if (digestRunning || digestBuffer.length === 0) return;
-    const elapsed = nowSeconds - digestFrom;
-    if (!force && elapsed < config.digestIntervalSeconds) return;
-    // A forced flush of a few seconds of speech is not worth a summary block.
-    if (force && elapsed < 45) return;
-
-    digestRunning = true;
-    const text = digestBuffer.join('\n');
-    const from = digestFrom;
-    digestBuffer = [];
-    digestFrom = nowSeconds;
-
-    try {
-      const block = await buildDigest({
-        text,
-        recentHeadings: digestHeadings.slice(-3),
-        fromSeconds: from,
-        toSeconds: nowSeconds,
-        meetingId,
-      });
-      digestHeadings.push(block.heading);
-      await store.appendDigest(meetingId, block);
-      send({ type: 'digest', block });
-    } catch (err) {
-      // The summary is a convenience, but losing the window silently is not:
-      // digestFrom has already advanced, so the gap would be invisible. Put the
-      // text back so the next block covers it.
-      if (!reportLimit(err)) {
-        console.warn('[digest] block failed, folding the window into the next one:', err);
-      }
-      digestBuffer = [...text.split('\n'), ...digestBuffer];
-      digestFrom = Math.min(digestFrom, from);
-    } finally {
-      digestRunning = false;
-    }
-  };
+  // Live text, the roll call and the summaries. Per connection, as before: a
+  // reconnect starts a new live chunk and a new summary window.
+  const live = createLiveSession({ meetingId, send });
 
   /**
    * Frames that arrive before the meeting is confirmed to exist. Held, not
@@ -1586,7 +1535,16 @@ wss.on('connection', (ws: WebSocket, req) => {
 
   store
     .readMeta(meetingId)
-    .then(() => {
+    .then((meta) => {
+      // Only a microphone meeting that is being recorded takes audio. An
+      // upload's audio.pcm is the converted file, priced and agreed to as it
+      // is, and a finished meeting's recording is finished. `setup` too: the
+      // web app opens the socket, and starts sending, before it calls /start.
+      if (meta.source === 'upload' || !RECORDING_STATUSES.has(meta.status)) {
+        early = [];
+        ws.close(1008, 'meeting is not recording');
+        return;
+      }
       confirmed = true;
       const backlog = early;
       early = [];
@@ -1616,44 +1574,11 @@ wss.on('connection', (ws: WebSocket, req) => {
       try {
         await store.appendPcm(meetingId, data);
         if (socketClosed) return;
-        pending.push(data);
-        pendingBytes += data.length;
+        live.hold(data);
 
         const seconds = await store.recordedSeconds(meetingId);
-        send({ type: 'chunk_ack', index: chunkIndex, seconds });
-
-        if (!rollCallDone && seconds >= config.rollCall.maxSeconds) {
-          void maybeEndRollCall(seconds);
-        }
-
-        if (pendingBytes < liveChunkBytes(seconds)) return;
-
-        const chunk = Buffer.concat(pending);
-        const endsAt = seconds;
-        const startsAt = Math.max(0, endsAt - pcmDurationSeconds(chunk.length));
-        const index = chunkIndex++;
-        pending = [];
-        pendingBytes = 0;
-
-        liveQueue = liveQueue.then(async () => {
-          try {
-            const text = await transcribeChunk(chunk, tail, meetingId);
-            if (!text) return;
-            tail = text.slice(-240);
-            await store.appendLive(meetingId, { start: startsAt, end: endsAt, text });
-            send({ type: 'live', start: startsAt, end: endsAt, text });
-
-            rollCallText.push(text);
-            void maybeEndRollCall(endsAt);
-
-            digestBuffer.push(text);
-            void maybeDigest(endsAt);
-          } catch (err) {
-            // A failed live chunk is cosmetic -- the audio is already safe on
-            // disk and the real transcript is built from that at the end.
-            if (!reportLimit(err)) console.warn(`[live] chunk ${index} failed:`, err);
-          }
-        });
+        send({ type: 'chunk_ack', index: live.chunkIndex, seconds });
+        live.reached(seconds);
       } catch (err) {
         console.error('[ws] failed to persist audio chunk:', err);
         send({ type: 'error', message: 'Failed to save audio' });
@@ -1664,15 +1589,14 @@ wss.on('connection', (ws: WebSocket, req) => {
   ws.on('close', () => {
     socketClosed = true;
     // Nothing to salvage from the audio: every frame was written to disk the
-    // moment it arrived. `pending` only buffers toward the next live
+    // moment it arrived. The held audio only buffers toward the next live
     // transcription, which is disposable -- the real transcript comes from the
     // file. But flush the trailing summary block so the last stretch of the
     // meeting is not missing from the scrollback.
-    pending = [];
-    pendingBytes = 0;
+    live.discardPending();
     void store
       .recordedSeconds(meetingId)
-      .then((seconds) => maybeDigest(seconds, true))
+      .then((seconds) => live.flushDigest(seconds))
       .catch(() => {});
   });
 });

@@ -1,4 +1,4 @@
-import type { FailedStage, SpendBlock, SpendStage } from '../types';
+import type { FailedStage, SpendBlock, SpendScope, SpendStage } from '../types';
 
 const dollars = new Intl.NumberFormat('en-US', {
   style: 'currency',
@@ -49,6 +49,8 @@ export function stageName(stage: SpendStage): string {
 /** Where a retry picks up, in the words the failed screen uses. */
 export function retryFromText(from: FailedStage): string {
   switch (from) {
+    case 'converting':
+      return 'Nothing is spent: you will be asked to confirm before anything is processed.';
     case 'transcribing':
       return 'Starts again from transcription.';
     case 'identifying':
@@ -91,3 +93,16 @@ export function runCostText(offer: { maxUsd: number; blockedBy: SpendBlock | nul
 /** A run is offered only when its first call fits under every limit now. */
 export const runBlocked = (offer: { maxUsd: number; blockedBy: SpendBlock | null }): boolean =>
   Boolean(offer.blockedBy) || !(offer.maxUsd > 0);
+
+/** Which limit stopped live text during an uploaded recording, in words. */
+export function liveLimitText(scope: SpendScope): string {
+  const limit =
+    scope === 'live'
+      ? 'live text’s share of the meeting'
+      : scope === 'meeting'
+        ? 'meeting'
+        : scope === 'day'
+          ? 'daily'
+          : 'monthly';
+  return `Live text stopped at the ${limit} limit. The transcript and minutes still run.`;
+}

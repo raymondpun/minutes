@@ -1,5 +1,8 @@
-import 'dotenv/config';
 import path from 'node:path';
+import { loadEnv } from './env.js';
+
+// Before anything below reads process.env.
+loadEnv();
 
 function required(name: string): string {
   const v = process.env[name];
@@ -64,6 +67,11 @@ export function parseSpendLimit(raw: string | undefined, fallback: number, name 
     return fallback;
   }
   return Number(text);
+}
+
+function nonNegativeNumber(raw: string | undefined, fallback: number): number {
+  const n = Number(raw);
+  return raw !== undefined && raw.trim() !== '' && Number.isFinite(n) && n >= 0 ? n : fallback;
 }
 
 function positiveNumber(raw: string | undefined, fallback: number): number {
@@ -139,12 +147,27 @@ export const config = {
    * already been told was too big.
    *
    * Shorter segments mean more seams and slightly more speaker-label drift.
-   * The real fix is a GCS bucket, which sends the meeting in one pass.
+   * The real fix is a GCS bucket, which sends up to an hour in one request
+   * (see transcribePieceSeconds below).
    */
   segmentSeconds: Math.floor((MAX_INLINE_AUDIO_BYTES - WAV_HEADER_BYTES) / bytesPerSecond),
 
   /** Overlap between segments so a sentence split across the seam survives. */
   segmentOverlapSeconds: 10,
+
+  /**
+   * Longest piece of a recording transcribed in one request when it goes by
+   * reference through the bucket. Not a request-size limit but an output one:
+   * the transcript comes back as one JSON reply capped at 65,536 tokens, and a
+   * real recording used about 12.6 tokens a second of continuous speech, so a
+   * single reply runs out somewhere between 1.5 and 2.3 hours. An hour leaves
+   * room for faster speech. Longer recordings go in pieces of at most this
+   * length, overlapping like the segments above. At least a minute.
+   */
+  transcribePieceSeconds: Math.max(
+    60,
+    Math.floor(positiveNumber(process.env.TRANSCRIBE_PIECE_SECONDS, 3_600)),
+  ),
 
   /**
    * The live pass batches audio before transcribing it, and the batch size
@@ -210,6 +233,37 @@ export const config = {
   rollCall: {
     /** Give up waiting for introductions to end and start the meeting anyway. */
     maxSeconds: Number(process.env.ROLL_CALL_MAX_SECONDS ?? 240),
+  },
+
+  /**
+   * Using a recording instead of the microphone. The file is sent in pieces
+   * small enough to retry on a phone connection, kept on this instance's disk
+   * until ffmpeg has turned it into the microphone's format, then deleted.
+   */
+  upload: {
+    /** Largest file accepted. 500 MB is a three hour video call at a high bitrate. */
+    maxBytes: Math.floor(positiveNumber(process.env.UPLOAD_MAX_BYTES, 500_000_000)),
+    /** Longest recording accepted, which also bounds what it can cost. */
+    maxSeconds: positiveNumber(process.env.UPLOAD_MAX_SECONDS, 14_400),
+    /**
+     * Free space kept back where the meetings are stored: an upload piece or a
+     * conversion that would leave less is refused (507). On Cloud Run that
+     * space is the instance's memory, shared with any meeting being recorded;
+     * the default is about four hours of a live meeting's audio.
+     */
+    minFreeBytes: Math.floor(nonNegativeNumber(process.env.UPLOAD_MIN_FREE_BYTES, 500_000_000)),
+    /** One upload request. Fixed: the web app sends pieces of exactly this size. */
+    chunkBytes: 8 * 1024 * 1024,
+    ffmpegPath: process.env.FFMPEG_PATH || 'ffmpeg',
+    /**
+     * Address space ffmpeg and ffprobe may use, through prlimit, so a file
+     * built to make a decoder allocate gigabytes is stopped rather than taking
+     * the instance -- and the live meetings on it -- down. Converting audio
+     * needs well under this. 0 turns the cap off: a node script standing in
+     * for ffmpeg in tests needs more than this to start.
+     */
+    memoryLimitBytes: Math.floor(nonNegativeNumber(process.env.FFMPEG_MEMORY_LIMIT_MB, 1024) * 1024 * 1024),
+    ffprobePath: process.env.FFPROBE_PATH || 'ffprobe',
   },
 } as const;
 

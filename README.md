@@ -8,6 +8,10 @@ claim so you can check the translation was fair.
 Built for **in-person** meetings conducted in **Cantonese mixed with English**.
 Runs entirely in your own Google Cloud project.
 
+No meeting to record? Choose **Use a recording** instead and upload a file
+made elsewhere. It goes through the same steps. See
+[Using a recording](#using-a-recording).
+
 ---
 
 ## What you actually do
@@ -66,11 +70,13 @@ This is the part that surprises people, so it is worth being precise.
 independently and carry no speaker identity — a chunk at 01:00:00 has no idea
 what a chunk at 00:00:30 heard. Chunked audio fundamentally cannot do this.
 
-**It happens once, at the end, over the whole recording in a single request.**
-That is the entire reason the authoritative transcript is built from the
-complete file rather than assembled from the live fragments. In that one
-request the model hears the roll call at 00:00:30 *and* the voice at 01:00:00,
-and can tell they are the same person. Two steps:
+**It happens once, at the end, over the whole recording in as few requests as
+possible.** With a bucket, a recording of up to an hour
+(`TRANSCRIBE_PIECE_SECONDS`) goes in a single request. That is the entire
+reason the authoritative transcript is built from the complete file rather
+than assembled from the live fragments. In that one request the model hears
+the roll call at 00:00:30 *and* the voice at 00:50:00, and can tell they are
+the same person. Two steps:
 
 1. **Diarization — acoustic.** The model separates the voices and labels them
    `Speaker 1`, `Speaker 2`, `Speaker 3`, consistently from the first minute to
@@ -84,10 +90,15 @@ and can tell they are the same person. Two steps:
 `我係 Raymond` · `Hi, I'm Cheryl` · `Peter here, operations` · `我叫陳大文`.
 Marking where the roll call ended just tells step 2 where to look hardest.
 
-**The one thing that weakens it:** without a `GCS_BUCKET`, long recordings are
-transcribed in 8-minute segments, and speaker labels drift across the seams.
-Known labels are carried forward to limit it, but single-pass is materially
-better. For meetings over about 40 minutes, configure the bucket.
+**The one thing that weakens it: seams.** Without a `GCS_BUCKET`, a recording
+longer than about 5½ minutes is transcribed in segments of that length,
+because each one is sent inline and a request has a size limit. With a bucket,
+a recording longer than an hour is transcribed in pieces of at most an hour,
+because one reply holds at most 65,536 tokens of transcript (see
+[Long meetings](#long-meetings)). Either way, each piece is told which speaker
+labels the pieces before it used, and speaker labels can still drift a little
+across the seams. Fewer seams is better, so for meetings over about 40
+minutes, configure the bucket.
 
 Worth noting that a dedicated speech engine cannot rescue this either. Chirp 3
 on Vertex supports streaming, and supports diarization, but
@@ -106,6 +117,8 @@ pipeline.
 **Will**
 
 - Record a long in-person meeting from a phone on the table
+- Take a recording made elsewhere (a voice memo, a video call's download) and
+  process it the same way
 - Transcribe Cantonese/English code-switching, keeping Cantonese in 口語
   (`係 唔係 嘅 咗`) and English in Latin script
 - Separate speakers and name them from the introductions at the start
@@ -140,12 +153,42 @@ npm install
 cp .env.example .env      # set GOOGLE_CLOUD_PROJECT
 gcloud auth application-default login
 gcloud services enable aiplatform.googleapis.com
+sudo apt install ffmpeg   # for Use a recording; brew install ffmpeg on a Mac
 
 npm run check             # confirm it can actually reach Vertex
 npm run dev               # server :8080, web :5173
 ```
 
 `http://localhost:5173` works on your laptop for testing.
+
+### Running locally
+
+**Where `.env` is read from.** `npm run dev` and `npm run check` read two
+files: `.env` in the repo root, and `server/.env`. Neither is required. When
+the same variable is set in more than one place, the order is:
+
+1. the real environment (`GOOGLE_CLOUD_PROJECT=x npm run dev`, or an `export`
+   in your shell) wins;
+2. then the root `.env`;
+3. then `server/.env`.
+
+So a variable exported in your shell overrides the file, which is easy to
+forget: an exported `GCS_BUCKET` beats the one in `.env`. `npm test` reads
+neither file, so a real project id, bucket or limit never reaches a test.
+
+**ffmpeg** is needed only for [Use a recording](#using-a-recording). The server
+calls `ffmpeg` and `ffprobe` from the `PATH`; set `FFMPEG_PATH` and
+`FFPROBE_PATH` to use other copies. Without them, recording from the
+microphone works, and an uploaded file is refused with "ffmpeg is not installed
+on the server, so recordings cannot be converted." On Linux the server also
+caps their memory with `prlimit`, which is part of `util-linux` and normally
+already installed. Without it they run uncapped and the server log says so.
+The Docker image has both.
+
+**The dev server listens on all interfaces.** Both Vite (`:5173`) and the API
+server (`:8080`) accept connections from any machine that can reach yours, on
+your network or through a tunnel. The app has no login, so anyone who reaches
+them can start meetings and spend from your AI budget.
 
 ### Check it works before you need it
 
@@ -178,7 +221,9 @@ Do this before a meeting that matters.
 ### Getting it onto a phone
 
 Browsers refuse microphone access outside a secure context, so a phone
-**cannot** use `http://192.168.x.x:5173`. Two options:
+**cannot** use `http://192.168.x.x:5173`. It needs HTTPS. Two options.
+
+**Deploy it:**
 
 ```bash
 ./deploy.sh YOUR_PROJECT_ID europe-west1     # Cloud Run, real HTTPS, ~5 min
@@ -192,11 +237,25 @@ project setup, billing, the bucket, where configuration actually lives (on the
 Cloud Run service, not in a file), why there are no API keys, locking the URL
 down, rolling back, cost, and a troubleshooting table.
 
-or, for a quick test against your laptop:
+**Or, to test against your laptop, use a private tunnel.** A private tunnel
+gives the dev server an HTTPS address that only your own devices can open.
+Tailscale Serve is one: with Tailscale on the laptop and the phone, serve
+port 5173 to your tailnet, for example `tailscale serve --bg 5173`. Vite then
+refuses requests for that host name until you allow it, so start the dev
+server with the host name the tunnel gives you in place of `<host>`:
 
 ```bash
-cloudflared tunnel --url http://localhost:8080
+__VITE_ADDITIONAL_SERVER_ALLOWED_HOSTS=<host> npm run dev
 ```
+
+It has to be in the shell, not in `.env`: Vite reads it from its own
+environment, and the `.env` files are read by the API server only. Vite passes
+`/api` and the audio websocket on to the server on `:8080`, so one tunnel to
+5173 is enough.
+
+**Do not use a public tunnel** (cloudflared quick tunnels, ngrok, Tailscale
+Funnel) while the app has no login. Anyone with the address can start meetings
+and use up the AI budget, and hear the recordings.
 
 Then open the HTTPS URL on the phone and add it to the home screen — iOS
 `Share → Add to Home Screen`, Android `menu → Install app`. Running from the
@@ -219,10 +278,180 @@ gcloud storage buckets create gs://your-minutes-audio --location=europe-west1
 echo "GCS_BUCKET=your-minutes-audio" >> .env
 ```
 
-Without a bucket, recordings over ~8 minutes are transcribed in overlapping
-segments and stitched. That works, but speaker labels drift a little across
-seams. With a bucket the whole meeting goes to Gemini in one request and the
-labels stay stable start to finish.
+Without a bucket, recordings over about 5½ minutes are transcribed in
+overlapping segments and stitched. That works, but speaker labels drift a
+little across seams.
+
+With a bucket, the recording is uploaded to it and Gemini reads it from there.
+Up to `TRANSCRIBE_PIECE_SECONDS` (default 3600, one hour) it goes in one
+request, and the labels stay stable start to finish.
+
+**Longer than that, it goes in pieces.** The transcript of one request comes
+back as one reply of at most 65,536 tokens. A 164-second test recording of one
+person speaking Cantonese without a break produced 2,073 tokens of transcript,
+about 12.6 a second, so continuous speech fills a reply in about an hour and a
+half. So a longer recording is cut into pieces of at most an hour, spread
+evenly and overlapping by 10 seconds, and each piece is told which speaker
+labels the ones before it used. A 90-minute meeting is two pieces of about 45
+minutes. The overlaps count towards the hour, so a meeting of exactly two hours
+is three pieces of about 40 minutes.
+
+- **Each piece is its own object** in the bucket,
+  `meetings/<id>/pieces/NN.audio.wav`, streamed from a byte range of the
+  recording on disk, or of the archived `audio.wav` after a cold start, so the
+  whole recording is never held in memory. They are deleted once the
+  transcript is saved, and with the recording. Any that a failed run leaves
+  behind end in `audio.wav`, so the bucket's lifecycle rule for recordings
+  removes them too (see [Retention](#retention)).
+- **Each finished piece is saved** as `transcript-pieces/NN.json`, in the
+  meeting folder and in the bucket, before the next one starts. A run that is
+  resumed or tried again uses those and pays only for the pieces not yet done.
+  They are deleted once the whole transcript is saved, and before a re-process
+  from scratch. The segments of a recording without a bucket are saved the
+  same way, in the meeting folder.
+
+`TRANSCRIBE_PIECE_SECONDS` can be lowered for faster speakers. It is at least
+60.
+
+## Using a recording
+
+**Use a recording** takes an audio file instead of the microphone, and makes
+minutes from it in the same way. It is for two things:
+
+- **Testing without a live meeting.** Record a few minutes on your phone once,
+  then put the same file through the app as often as you like.
+- **A recording made elsewhere.** A phone's voice memo, a video call's
+  download, a dictaphone.
+
+### What you see
+
+1. **Choose the file.** New meeting → **Use a recording**. Fill in the meeting
+   details as for a live meeting: only the title is required, and the
+   attendee list helps the names. The roll call parts are not shown. Choose
+   the file, then **Upload recording**.
+2. **Upload.** The file goes to the server in 8 MiB pieces, with a progress
+   bar in MB and per cent. A piece that fails is tried again up to three
+   times. If the upload stops (the connection drops, the phone locks, you
+   press **Stop and finish later**), open the meeting from the list and choose
+   the same file again. It carries on from where the server got to, as long
+   as the file is the same size.
+3. **Converting (free).** The server checks the file with `ffprobe`, then
+   converts it with `ffmpeg` into the audio the microphone sends: 16 kHz mono.
+   No AI call is made, and nothing is spent. Once the conversion is complete
+   the uploaded file is deleted from the server. It never goes to the bucket.
+4. **Confirm.** The screen shows the recording's real length, measured on the
+   converted audio, and "AI cost: at most $X (estimated)". If a spending limit
+   leaves no room, it names that limit instead. **Process recording** stays
+   disabled until you tick "Everyone in this recording agreed to it being
+   recorded and turned into minutes." The server refuses to start without
+   that confirmation, and records when it was given.
+5. **Reading through.** The converted audio goes through the live steps of a
+   meeting, so the live text and the summary blocks appear on screen as they
+   would during the meeting. There is no roll call: nobody marked where the
+   introductions ended. It runs as fast as the model answers, each chunk
+   waiting for the one before, and shows "Reading through the recording: 34 of
+   120 min".
+6. **Transcript, names, minutes.** Then exactly what happens after Stop. The
+   names come from introductions and from how people address each other,
+   wherever they are in the recording.
+
+You can leave the screen at any point after the upload and come back to it.
+The home screen marks the meeting "Uploaded".
+
+### Formats
+
+The server accepts these containers, as `ffprobe` names them: mp4, m4a, mov
+and 3gp; mp3; wav; ogg; webm and mkv; flac; aac. It uses the first audio
+stream, so the sound of a video works too. The file picker offers audio files
+(M4A, MP3, WAV, AAC, OGG, WebM, FLAC).
+
+Refused, with a reason: any other format, including playlists and lists of
+other files; a file with no sound in it; a recording shorter than a second;
+one longer than `UPLOAD_MAX_SECONDS`. A recording that turns out to be too long
+while it is converted is refused too. It is never cut short, because minutes
+of the first four hours would read as if that were the whole meeting.
+
+### Limits
+
+| Variable | Default | What it does |
+| --- | --- | --- |
+| `UPLOAD_MAX_BYTES` | `500000000` (500 MB) | Largest file accepted, from the size the browser declares before any of it is stored |
+| `UPLOAD_MAX_SECONDS` | `14400` (4 hours) | Longest recording, measured on the converted audio. This also bounds what processing it can cost |
+| `UPLOAD_MIN_FREE_BYTES` | `500000000` | Free space kept back in `DATA_DIR`. A piece of an upload, or a conversion, that would leave less is refused with "The server does not have enough free space…". On Cloud Run that space is the instance's memory (see [DEPLOY.md](DEPLOY.md#uploaded-recordings-on-cloud-run)) |
+| `FFMPEG_MEMORY_LIMIT_MB` | `1024` | Memory `ffmpeg` and `ffprobe` may reserve, enforced with `prlimit`. A file built to make a decoder allocate gigabytes is stopped instead of taking the server down. `0` turns it off |
+| `FFMPEG_PATH`, `FFPROBE_PATH` | `ffmpeg`, `ffprobe` | The programs the server runs |
+
+One recording is checked or converted at a time on a server. A second
+conversion waits, and says "Waiting for another recording to finish
+converting". Checking a newly uploaded file waits at most 20 seconds for its
+turn; after that the upload screen says "Another recording is being converted
+on the server just now. Try again in a minute."
+
+`ffmpeg` must be installed where the server runs. Locally:
+`sudo apt install ffmpeg` (or `brew install ffmpeg`). The Docker image
+installs it, and `prlimit` with it.
+
+### Spending limits on a recording
+
+The [spending limits](#spending-limits) apply as for any meeting.
+
+- **Uploading, checking and converting are free.** No AI call, and no run
+  slot.
+- **The at-most cost** on the confirm screen is priced on the converted
+  length: live text over the whole recording, in the chunk sizes a live
+  meeting uses, plus the summary blocks, the transcript, the names and the
+  minutes, with every call retried to its last attempt. The live part is
+  capped at live text's half of the meeting limit. The total is capped at
+  what the meeting and monthly limits still allow.
+- **Process recording takes a run slot.** With two meetings already being
+  processed, it is refused with "2 meetings are already being processed on
+  this server".
+- **A limit during the read-through is not a failure.** Live text stops,
+  the rest of the read-through is skipped, and the screen says "Live text
+  stopped at the … limit. The transcript and minutes still run." They do, if
+  the meeting, daily and monthly limits leave room for them.
+
+### When conversion fails
+
+The meeting shows as failed, with the reason: the file would not decode, the
+server is short of free space, or `ffmpeg` is not installed. **Try again**
+converts the uploaded file again. It is free: no AI call, no run slot, and it
+ends at the confirm screen, never at a paid step. If the uploaded file has
+gone (the server restarted), Try again sends you back to choose the same file
+again. **Re-process the recording from scratch** is refused for a recording
+nobody has confirmed.
+
+### If the server restarts
+
+A restart is the server process stopping: a deploy, a crash, or Cloud Run
+replacing the instance, which empties its disk. Run locally, the files on disk
+survive it.
+
+| Where it had got to | Running locally | On Cloud Run, with a bucket |
+| --- | --- | --- |
+| Uploading | The part already sent is kept. Open the meeting and choose the same file: it carries on | The meeting is only on the instance, so it goes with it. Start a new one |
+| Converting | Converted again from the uploaded file once the server finds the run stalled ([at start-up or when the meeting is opened](#when-processing-is-interrupted)) | The uploaded file went with the instance. The meeting goes back to the upload screen with "The server restarted before the recording was ready…": choose the same file again |
+| Waiting for you to confirm | Nothing changes | The converted audio was saved to the bucket as `audio.wav` before the confirm screen, and **Process recording** fetches it back. With `RETAIN_AUDIO_DAYS=0` it was not saved there, so you are sent back to choose the file again |
+| Reading through | Carries on from transcription. The read-through is not repeated: that would pay for live text twice | The same. The audio is in the bucket by then |
+| Transcription and after | As for a recorded meeting: [When processing is interrupted](#when-processing-is-interrupted) | The same |
+
+Without a bucket on Cloud Run nothing survives a restart, uploaded recordings
+included. Run it locally instead.
+
+**Why `RETAIN_AUDIO_DAYS=0` changes this.** Saved before you confirm, the
+converted audio is an ordinary `audio.wav`, under the bucket's lifecycle rule,
+so a recording nobody confirms is deleted after `RETAIN_AUDIO_DAYS` days. With
+`0`, `deploy.sh` sets no lifecycle rule, and a recording nobody confirmed would
+stay in the bucket. So with `0` it goes to the bucket only once you confirm,
+and drafting deletes it, as it does every recording with that setting.
+
+### Abandoned uploads stay until deleted
+
+A meeting left part-way through its upload keeps the part received (up to
+`UPLOAD_MAX_BYTES`) in its folder. One left at the confirm screen keeps its
+converted audio, about 115 MB an hour. Nothing removes them yet; that is
+issue #13. On Cloud Run that space is memory. Delete the meetings you will not
+finish: deleting a meeting removes its uploaded file and its audio.
 
 ## Getting good results
 
@@ -258,7 +487,8 @@ Auto-Lock → Never**, and do not switch apps.
   [Retention](#retention).
 - The app makes you confirm you have told the room before it will start. You are
   recording colleagues; under the PDPO they are entitled to know what is being
-  collected and why.
+  collected and why. For an uploaded recording, you confirm that everyone in it
+  agreed before anything is spent on it.
 - No voiceprints are computed or stored, so nobody is identifiable across
   meetings.
 
@@ -278,9 +508,13 @@ delete, which is the right shape for recordings of real people.
 ```
 data/meetings/<meeting-id>/
   meta.json          title, attendees, agenda, status, pause marks
+  upload.src         an uploaded file as it arrived, until it is converted.
+                     Always this name; the file's own name is for display only
   audio.pcm          raw 16 kHz mono PCM, deleted after drafting
   live.jsonl         the rough live transcript, one line per chunk
   digest.jsonl       the rolling summary blocks
+  transcript-pieces/ NN.json per finished piece of a transcript made in
+                     several requests, until the whole transcript is saved
   transcript.json    the verbatim diarized transcript (口語 Cantonese)
   speakers.json      voice → name mapping, with the evidence for each
   minutes.json       the structured minutes
@@ -331,7 +565,12 @@ somebody made rather than a default nobody noticed.
 
 Retention is enforced by the bucket, never by application code: a deletion that
 depends on the app remembering to run is a deletion that eventually does not
-happen. Only `audio.wav` ages out — minutes and transcripts are always kept.
+happen. Only objects whose names end in `audio.wav` age out — minutes and
+transcripts are always kept. That includes the pieces of a long recording,
+`meetings/<id>/pieces/NN.audio.wav`, which the app deletes itself once the
+transcript is saved; the rule catches any a failed run leaves behind. It also
+includes the converted audio of an uploaded recording that was never confirmed
+(see [If the server restarts](#if-the-server-restarts)).
 
 Whatever you set, the consent announcement on the pre-flight screen reads the
 configured value, so it never tells the room something untrue.
@@ -350,14 +589,54 @@ evidence on a claim  { time: 912, quote: "我 second 呢個 motion" }
         byte offset = seconds × 32000   (16 kHz × 1 channel × 2 bytes)
 ```
 
-`GET /api/meetings/<id>/clip?at=912&pad=6` reads that byte range — from local
+`GET /api/meetings/<id>/clip?at=912` reads that byte range — from local
 disk, or a ranged read straight out of Cloud Storage — and returns a few seconds
 as a standalone WAV. A phone fetches kilobytes, not the 230 MB file.
+
+**What a clip plays.** A quote carries only its start, so the server looks up
+the transcript sentence (segment) it belongs to: the one that contains `at`,
+or starts or ends within a second of it. The clip plays that sentence, from a
+second before it to a second after, and at most 30 seconds. A quote late in a
+long sentence starts a second before the quote instead, so the clip always
+contains it. With no transcript, or no sentence near `at`, it plays `pad`
+seconds either side (default 6, 2 to 30).
 
 So every quote in the minutes, and every line of the transcript, has a play
 button. That matters because the minutes are in English and the meeting was not:
 the English is a translation nobody can check from the page. The quote lets you
 check the words; the audio lets you check the quote.
+
+### Transcript timing
+
+The play buttons are only as good as the transcript's times, and the model's
+times drift. On a 164-second test recording, the transcript ran from 0 to 176
+seconds while the speech ran from 3.4 to 162.7: 4 seconds early at 80 seconds,
+14 seconds late at 152. A clip cut by those times played the sentence next to
+the quote.
+
+So once the transcript is made, the server fits its times to the recording.
+No model call is made; it costs nothing.
+
+1. **The live text is the anchor.** Each live chunk was cut from the recording
+   at a known time. The server matches the transcript's words to the live
+   text's words. Where they match at one of the first or last four words of a
+   live chunk, two words in a row, that point of the transcript is pinned to
+   the chunk's time. Times between pins are scaled evenly between them.
+2. **Without live text,** or when too little of it matches, a fit to the
+   speech in the audio. Older meetings have no live text, and a spending limit
+   can stop it. The transcript's first start goes to the first speech in the
+   recording and its last end to the last speech, with everything between
+   scaled evenly. The fit is skipped when it would stretch the timeline by
+   more than 25% or shrink it by more than 20%, because then the ends probably
+   do not correspond.
+3. **Then each boundary moves to the speech.** Speech is found from the
+   signal level of every 100 ms of audio, against the recording's own
+   background level. Each start moves to the nearest place speech begins, and
+   each end to the nearest place it stops, within a second, without running
+   into the next sentence.
+
+This needs the recording on the server's disk. A transcript made from the
+bucket's copy after a cold start keeps the model's own times.
 
 **One caveat.** Timestamps are *recording* seconds, not wall-clock. If you paused
 for ten minutes, the timeline compresses and `01:00:00` in the minutes is not an
@@ -417,10 +696,26 @@ These are estimates at the prices that apply **from 1 January 2027**:
 Until 31 December 2026 the total is about $0.40. Halve it for a one-hour
 meeting. Without the chunk ramp the live pass alone would be about $0.20.
 
+**The transcript row may be low.** It allows about 28,000 tokens of transcript
+out for two hours. The one measurement so far is higher: a 164-second test
+recording of one person speaking Cantonese without a break produced 2,073
+transcript tokens, about 12.6 a second. At that rate two hours of continuous
+speech is about 91,000 tokens, which makes that row about $0.30 and the total
+about **$0.62** from January. A meeting with pauses produces less. The names
+and the minutes read the transcript, so a longer one costs a little more there
+too; that is not counted here.
+
+The whole of that three-minute test meeting cost $0.031 at list prices, and
+Google's token counts matched the app's own record of it.
+
 The figures leave out thinking tokens, which are billed as output, and the
-Chinese half of bilingual minutes. What those add is not yet measured; the app
-now records the real cost per meeting, so check the **AI cost** line on a
-finished meeting rather than this table.
+Chinese half of bilingual minutes. The app records the real cost per meeting
+from Google's token counts, so check the **AI cost** line on a finished meeting
+rather than this table.
+
+An uploaded recording costs the same as a meeting of its length, less the roll
+call detection. The confirm screen shows the most it can cost before anything
+is spent.
 
 Prices per 1M tokens on the global endpoint, from
 [Google's pricing page](https://cloud.google.com/model-garden/pricing), checked
@@ -435,7 +730,8 @@ Prices per 1M tokens on the global endpoint, from
 Any endpoint other than global costs 10% more per token.
 
 The setting that changes the total most is `MODEL_TRANSCRIBE=gemini-3.8-flash`,
-which adds about $0.43 from January and takes the total to **~$0.88**. See
+which adds about $0.43 from January and takes the total to **~$0.88**. At the
+measured rate of continuous speech it adds about $0.73, to about $1.35. See
 [Models](#models).
 
 Context caching would be the obvious fix for the repeated prompt —
@@ -508,7 +804,9 @@ The defaults are about GBP 3, 4 and 10.
   never waits on it.
 - **Live text pauses.** The recording screen shows "Live text has paused.
   Recording continues." and which limit was reached. Summary blocks stop too.
-  The roll call still ends by itself after `ROLL_CALL_MAX_SECONDS`.
+  The roll call still ends by itself after `ROLL_CALL_MAX_SECONDS`. For an
+  uploaded recording, the rest of the read-through is skipped and the
+  transcript starts (see [Spending limits on a recording](#spending-limits-on-a-recording)).
 - **Transcription, name matching and drafting stop with a message** that names
   the limit, the amount spent, the limit itself and the variable that sets it.
   The meeting shows as failed. A redraft that hits a limit keeps the earlier
@@ -598,7 +896,13 @@ again) has its one automatic resume.
 The transcript is saved, and archived, before name matching starts. A run
 interrupted during name matching or drafting therefore resumes with it rather
 than paying to transcribe again. A run interrupted during transcription
-transcribes again from the start.
+transcribes again, but a recording transcribed in several requests (segments
+without a bucket, pieces over an hour with one) keeps each finished part, and
+pays only for the rest (see [Long meetings](#long-meetings)).
+
+An uploaded recording interrupted while it is converted or read through is
+covered in [If the server restarts](#if-the-server-restarts). A conversion is
+resumed in the same way, at most once, but takes no run slot.
 
 **The lease.** While a run is going, the server writes a heartbeat into
 `meta.json` and archives it every `RUN_HEARTBEAT_SECONDS` (default 60). Another
@@ -622,17 +926,18 @@ the new revision leaves alone a run the old one is still doing.
 | | Try again | Re-process the recording from scratch |
 | --- | --- | --- |
 | Endpoint | `POST /api/meetings/<id>/retry` | `POST /api/meetings/<id>/retranscribe` |
-| Allowed when | the meeting failed | the meeting failed, is complete, or is waiting for speaker names |
-| Starts from | the stage that failed, with the saved transcript and names. No saved transcript: transcription. No saved speaker list: name matching | transcription |
+| Allowed when | the meeting failed | the meeting failed, is complete, or is waiting for speaker names; never for an uploaded recording nobody confirmed |
+| Starts from | the stage that failed, with the saved transcript and names. No saved transcript: transcription. No saved speaker list: name matching. A failed conversion: converting, which is free and ends at the confirm screen | transcription |
 | Speaker names corrected by a person | kept when it carries on from drafting | replaced |
 | Needs the recording | only if it has to transcribe | always |
-| Cost shown | "at most $X": every remaining call retried to its last attempt, capped at what the meeting and monthly limits still allow | none |
+| Cost shown | "at most $X": every remaining call retried to its last attempt, capped at what the meeting and monthly limits still allow. A failed conversion: "Nothing is spent" | none |
 | After a resume on another instance | carries on from the stage saved in the bucket, never an earlier one | transcription |
 
 **At most two runs at once.** Two transcriptions or drafts can run at once on a
 server process — on the service as a whole, given `--max-instances 1`. A third
 that a person starts is refused with "2 meetings are already being processed on
-this server" and changes nothing. Pressing Stop is never refused: its
+this server" and changes nothing. Converting an uploaded recording, and
+converting it again, take no slot. Pressing Stop is never refused: its
 transcription waits for a free slot, as automatic resumes do. Starting a run on
 a meeting that is already being processed — on this instance, or on another one
 whose heartbeat is recent — is refused with "already being processed".
@@ -696,26 +1001,36 @@ rejects it, the app sends `LOW` instead.
 server/src/
   index.ts            HTTP + websocket, job orchestration
   config.ts           all env and audio constants
+  env.ts              reads .env from the repo root and server/
+  live-session.ts     the live steps: live text, summaries, roll call
+  upload.ts           Use a recording: upload, convert, confirm, read through
+  convert.ts          ffprobe and ffmpeg, run without a shell
+  align.ts            fits transcript times to the recording
+  http-errors.ts      error answers in plain English
   store.ts            one directory per meeting, no database
   wav.ts              PCM framing
   gemini.ts           Vertex client, retries, JSON coercion
   spend.ts            reserve before each call, settle after, usage.jsonl
   ledger.ts           the monthly spending record and the limit checks
   pricing.ts          list prices per model
-  estimate.ts         the most finishing a failed meeting can cost
+  estimate.ts         the most a run can cost: a failed meeting finishing, or
+                        an uploaded recording
   prompts.ts          ← the actual product. Language rules, grounding rules,
                         formal-minutes house style.
   pipeline/
     live.ts           20s chunk → rough text
-    transcribe.ts     full recording → diarized transcript
+    transcribe.ts     full recording → diarized transcript, in pieces if long
     identify.ts       roll-call → real names
     minutes.ts        transcript → formal minutes + markdown
 web/src/
   lib/recorder.ts     AudioWorklet → 16 kHz PCM (see the comment on why not
                       MediaRecorder)
   lib/uplink.ts       websocket with reconnect and a bounded backlog
+  lib/upload.ts       sending a file in 8 MiB pieces, with retries and resume
   lib/wakeLock.ts     keeping the phone awake
-  screens/            setup → preflight → recording → speakers → minutes
+  components/LiveFeed.tsx  live text and summaries, for both kinds of meeting
+  screens/            setup → preflight → recording → speakers → minutes, or
+                      setup → upload → confirm → processing → speakers → minutes
 ```
 
 ```bash
@@ -724,16 +1039,18 @@ npm run typecheck
 npm run check    # the only thing that talks to Vertex
 ```
 
-Four suites, none of which touch Vertex. `npm test` runs them through
+Five suites, none of which touch Vertex. `npm test` runs them through
 `server/scripts/test.mjs`, which loads `no-network.mjs` into every process,
 including the smoke test's server, and fails the run if anything tries to
-connect off this machine:
+connect off this machine. It also sets `MINUTES_IGNORE_DOTENV=1`, so neither
+`.env` file is read:
 
 | Suite | What it exercises |
 | --- | --- |
-| `units.mjs` | WAV framing byte by byte, sample-boundary offsets, the chunk ramp, the Markdown renderer, and the Word document — inflated from the zip and asserted against parsed XML, because grepping compressed bytes proves nothing about what Word opens. |
-| `pipeline.mjs` | The model stubbed out, so everything *downstream* of a Gemini call runs: shifting segment timestamps into meeting time, de-duplicating the overlap seam, carrying speaker labels between segments, rejecting a hallucinated speaker, backfilling the minutes header, and raising a review flag for every unnamed voice, unowned action and unclear vote. |
+| `units.mjs` | WAV framing byte by byte, sample-boundary offsets, the chunk ramp, finding speech in the audio and fitting transcript times to it, the Markdown renderer, and the Word document — inflated from the zip and asserted against parsed XML, because grepping compressed bytes proves nothing about what Word opens. |
+| `pipeline.mjs` | The model stubbed out, so everything *downstream* of a Gemini call runs: shifting segment timestamps into meeting time, de-duplicating the overlap seam, carrying speaker labels between segments, rejecting a hallucinated speaker, backfilling the minutes header, raising a review flag for every unnamed voice, unowned action and unclear vote, and a long recording transcribed in pieces, resumed and tried again. |
 | `spend.mjs` | Spending limits, settlement, the monthly record (with conflicts and storage failures forced), automatic resume and Try again, with the model call stubbed and any connection off this machine refused. |
+| `upload.mjs` | Use a recording and the `.env` loading: every upload route, the conversion, the read-through, resume and Try again, with small fake `ffprobe` and `ffmpeg` programs, so neither needs to be installed. A last part runs the real programs over files they make themselves, when they are installed. |
 | `smoke.mjs` | A real server, real HTTP, a real websocket carrying real synthetic PCM. Audio lands on disk to the byte, roll call / pause / resume move the state machine correctly, clips extract at the right offsets, traversal is refused. |
 
 **What none of them can tell you** is whether the prompts work — whether Gemini
@@ -751,7 +1068,12 @@ and it should be the first thing you run.
   to Cloud Storage instead.
 - **Reloading the page mid-meeting loses the session.** The recording on the
   server is safe, but the browser cannot re-attach to it; you would need to stop
-  and start a new one.
+  and start a new one. An uploaded recording is different: reload, open the
+  meeting, and choose the same file to carry on the upload.
+- **Abandoned uploads stay until deleted.** See
+  [Using a recording](#abandoned-uploads-stay-until-deleted).
+- **An uploaded recording is at most four hours** (`UPLOAD_MAX_SECONDS`) and
+  500 MB (`UPLOAD_MAX_BYTES`).
 - **Cloud Run cuts a request at 60 minutes**, and a websocket is one request. A
   longer meeting sees a reconnect on the hour — the client buffers across it, so
   no audio is lost, but you will see the status pill flicker.

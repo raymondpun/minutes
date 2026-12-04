@@ -53,6 +53,11 @@ const paths = {
   minutesJson: (id: string) => path.join(dir(id), 'minutes.json'),
   minutesMd: (id: string) => path.join(dir(id), 'minutes.md'),
   usage: (id: string) => path.join(dir(id), 'usage.jsonl'),
+  /**
+   * An uploaded recording as it arrived, until it is converted. Always this
+   * name: the one the browser reported is for display only.
+   */
+  upload: (id: string) => path.join(dir(id), 'upload.src'),
 };
 
 export async function createMeeting(
@@ -290,6 +295,62 @@ export async function readPcmRange(
   }
 }
 
+/* --------------------------------------------------------------- upload --- */
+
+export const uploadPath = paths.upload;
+
+export async function uploadSize(id: string): Promise<number> {
+  try {
+    return (await fsp.stat(paths.upload(id))).size;
+  } catch {
+    return 0;
+  }
+}
+
+/**
+ * Write one piece of an upload at its offset, and cut the file there.
+ *
+ * At the offset rather than appended: a piece whose write landed but whose
+ * receivedBytes did not (a restart between the two) is simply sent and written
+ * again, over the same bytes, and nothing beyond it survives.
+ */
+export async function writeUploadPiece(id: string, offset: number, data: Buffer): Promise<void> {
+  const handle = await fsp.open(paths.upload(id), offset === 0 ? 'w' : 'r+');
+  try {
+    let done = 0;
+    while (done < data.length) {
+      const { bytesWritten } = await handle.write(data, done, data.length - done, offset + done);
+      done += bytesWritten;
+    }
+    await handle.truncate(offset + data.length);
+  } finally {
+    await handle.close();
+  }
+}
+
+/**
+ * Remove audio.pcm.*.tmp files: a conversion writes into one and renames it,
+ * so one still here was left by a process killed in the middle. Only called
+ * under the meeting's claim, when no conversion of it is running.
+ */
+export async function removeStaleTemps(id: string): Promise<void> {
+  let names: string[];
+  try {
+    names = await fsp.readdir(dir(id));
+  } catch {
+    return;
+  }
+  await Promise.all(
+    names
+      .filter((name) => /^audio\.pcm\..+\.tmp$/.test(name))
+      .map((name) => fsp.rm(path.join(dir(id), name), { force: true })),
+  );
+}
+
+export async function deleteUpload(id: string): Promise<void> {
+  await fsp.rm(paths.upload(id), { force: true });
+}
+
 export const pcmPath = paths.pcm;
 export const wavPath = paths.wav;
 export const meetingDir = dir;
@@ -365,6 +426,49 @@ export async function readSavedTranscript(id: string): Promise<TranscriptSegment
   const segments = JSON.parse(raw) as unknown;
   if (!Array.isArray(segments)) throw new Error(`The saved transcript for ${id} is not a list`);
   return segments as TranscriptSegment[];
+}
+
+/* ----------------------------------------------------- transcript pieces --- */
+
+/**
+ * The finished pieces of a transcript made in several requests, one file each,
+ * so that a run resumed or tried again does not pay for them twice. Only there
+ * while a transcript is being made: discarded once it is saved, and when the
+ * meeting is re-processed from scratch.
+ */
+export const transcriptPiecesDir = (id: string) => path.join(dir(id), 'transcript-pieces');
+
+/** A piece's file name without its extension: its number, zero-padded. */
+const PIECE_KEY = /^\d{2,4}$/;
+
+function piecePath(id: string, key: string): string {
+  if (!PIECE_KEY.test(key)) throw new Error(`Not a transcript piece: ${key}`);
+  return path.join(transcriptPiecesDir(id), `${key}.json`);
+}
+
+export async function writeTranscriptPiece(id: string, key: string, text: string): Promise<void> {
+  const file = piecePath(id, key);
+  await fsp.mkdir(path.dirname(file), { recursive: true });
+  const tmp = `${file}.${process.pid}.${crypto.randomBytes(4).toString('hex')}.tmp`;
+  await fsp.writeFile(tmp, text);
+  await fsp.rename(tmp, file);
+}
+
+/**
+ * A saved piece, or null if there is none or it cannot be read. Unreadable is
+ * treated as missing here, unlike the transcript: the cost is one piece made
+ * again, never the meeting.
+ */
+export async function readTranscriptPiece(id: string, key: string): Promise<unknown> {
+  try {
+    return JSON.parse(await fsp.readFile(piecePath(id, key), 'utf8')) as unknown;
+  } catch {
+    return null;
+  }
+}
+
+export async function discardTranscriptPieces(id: string): Promise<void> {
+  await fsp.rm(transcriptPiecesDir(id), { recursive: true, force: true });
 }
 
 /**
@@ -457,6 +561,8 @@ export async function deleteAudio(id: string): Promise<void> {
   await Promise.allSettled([
     fsp.rm(paths.pcm(id), { force: true }),
     fsp.rm(paths.wav(id), { force: true }),
+    // An uploaded file not yet converted is the same recording.
+    fsp.rm(paths.upload(id), { force: true }),
   ]);
 }
 
@@ -469,7 +575,20 @@ export async function discardDocuments(id: string, names: readonly string[]): Pr
   );
 }
 
+/** Whether the meeting is still there: false once it has been deleted. */
+export async function meetingExists(id: string): Promise<boolean> {
+  try {
+    await fsp.access(paths.meta(id));
+    return true;
+  } catch {
+    return false;
+  }
+}
+
 export async function deleteMeeting(id: string): Promise<void> {
   await closePcm(id);
+  // By name first, so the recording goes even if the folder cannot (a file
+  // still held open elsewhere on some filesystems).
+  await fsp.rm(paths.upload(id), { force: true });
   await fsp.rm(dir(id), { recursive: true, force: true });
 }

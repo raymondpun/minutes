@@ -1,4 +1,6 @@
-import { useEffect, useMemo, useRef, useState } from 'react';
+import { useEffect, useRef, useState } from 'react';
+import LiveFeed, { type FeedTab } from '../components/LiveFeed';
+import { formatElapsed } from '../lib/time';
 import type { DigestBlock, LiveLine, MeetingMeta, SpendScope } from '../types';
 
 export type Phase = 'roll_call' | 'recording' | 'paused';
@@ -7,6 +9,12 @@ export type Phase = 'roll_call' | 'recording' | 'paused';
 export interface SpendLimitNotice {
   scope: SpendScope;
   message: string;
+}
+
+/** The server stopped taking audio for this meeting. */
+export interface RecordingEnded {
+  /** What the meeting is doing now, once reloaded; null while that loads. */
+  now: string | null;
 }
 
 interface Props {
@@ -23,11 +31,15 @@ interface Props {
   wakeLockHeld: boolean;
   wakeLockSupported: boolean;
   spendLimit: SpendLimitNotice | null;
+  ended: RecordingEnded | null;
   busy: boolean;
   onRollCallDone: () => void;
   onPause: () => void;
   onResume: () => void;
   onStop: () => void;
+  onOpenMeeting: () => void;
+  /** Back to the list. Offered only once recording has ended. */
+  onLeave: () => void;
 }
 
 const BARS = 32;
@@ -46,78 +58,72 @@ export default function Recording({
   wakeLockHeld,
   wakeLockSupported,
   spendLimit,
+  ended,
   busy,
   onRollCallDone,
   onPause,
   onResume,
   onStop,
+  onOpenMeeting,
+  onLeave,
 }: Props) {
   const feedRef = useRef<HTMLDivElement>(null);
   const pinnedToBottom = useRef(true);
   const [history, setHistory] = useState<number[]>(() => new Array(BARS).fill(0));
-  const [tab, setTab] = useState<'summary' | 'transcript'>('summary');
+  // Held here, not in the feed, so a pause does not reset the tab or search.
+  const [tab, setTab] = useState<FeedTab>('summary');
   const [query, setQuery] = useState('');
-  const [atBottom, setAtBottom] = useState(true);
 
   useEffect(() => {
     setHistory((prev) => [...prev.slice(1), phase === 'paused' ? 0 : level]);
   }, [level, phase]);
 
-  const searching = query.trim().length > 0;
-
-  const visibleLines = useMemo(() => {
-    const q = query.trim().toLowerCase();
-    if (!q) return liveLines;
-    return liveLines.filter((l) => l.text.toLowerCase().includes(q));
-  }, [liveLines, query]);
-
-  // The level meter updates ten times a second, and each update re-renders this
-  // component. Reconciling a two hour transcript at that rate is sustained
-  // main-thread work on the same thread feeding the audio worklet. Only the
-  // recent tail is mounted; a search still looks at every line, and the whole
-  // transcript is safe on the server either way.
-  const TAIL = 250;
-  const truncated = !searching && visibleLines.length > TAIL;
-  const rendered = truncated ? visibleLines.slice(-TAIL) : visibleLines;
-
-  const lineElements = useMemo(
-    () =>
-      rendered.map((line, i) => (
-        <p className="live-line" key={`${line.start}-${i}`}>
-          <span className="live-time">{formatElapsed(line.start)}</span>
-          {searching ? highlight(line.text, query.trim()) : line.text}
-        </p>
-      )),
-    [rendered, searching, query],
-  );
-
-  // Follow along, but never while the chair is reading back through it. Being
-  // yanked to the bottom mid-sentence is exactly when this feature fails.
+  // The roll call feed follows along unless someone has scrolled back up.
   useEffect(() => {
     const el = feedRef.current;
-    if (el && pinnedToBottom.current && !searching) el.scrollTop = el.scrollHeight;
-  }, [visibleLines, digest, searching, tab]);
+    if (el && pinnedToBottom.current) el.scrollTop = el.scrollHeight;
+  }, [liveLines]);
 
   const onScroll = () => {
     const el = feedRef.current;
     if (!el) return;
-    const bottom = el.scrollHeight - el.scrollTop - el.clientHeight < 60;
-    pinnedToBottom.current = bottom;
-    setAtBottom(bottom);
-  };
-
-  const backToLive = () => {
-    setQuery('');
-    pinnedToBottom.current = true;
-    requestAnimationFrame(() => {
-      const el = feedRef.current;
-      if (el) el.scrollTop = el.scrollHeight;
-      setAtBottom(true);
-    });
+    pinnedToBottom.current = el.scrollHeight - el.scrollTop - el.clientHeight < 60;
   };
 
   const quiet = phase !== 'paused' && elapsed > 25 && history.every((v) => v < 0.02);
-  const rewound = searching || !atBottom;
+
+  /* --------------------------------------------------------------- ended -- */
+
+  if (ended) {
+    return (
+      <div className="recording">
+        <div className="timer-block">
+          <div className="timer">{formatElapsed(elapsed)}</div>
+          <div className="timer-label">{meta.title}</div>
+        </div>
+
+        <div className="paused-state" role="alert">
+          <span className="paused-mark">Not recording</span>
+          <p className="sub" style={{ textAlign: 'center' }}>
+            This meeting is no longer recording, so the microphone has been turned off. It
+            may have been ended on another phone or in another tab.
+          </p>
+          <p className="hint" style={{ textAlign: 'center' }}>
+            {ended.now ?? 'Checking the meeting…'}
+          </p>
+        </div>
+
+        <div className="stack">
+          <button className="btn-primary" onClick={onOpenMeeting} disabled={ended.now === null}>
+            Open the meeting
+          </button>
+          <button className="btn-ghost" onClick={onLeave}>
+            All meetings
+          </button>
+        </div>
+      </div>
+    );
+  }
 
   /* ------------------------------------------------------------ roll call - */
 
@@ -256,79 +262,16 @@ export default function Recording({
 
       <Notices spendLimit={spendLimit} />
 
-      <div className="tabs" role="tablist">
-        <button
-          role="tab"
-          aria-selected={tab === 'summary'}
-          className={tab === 'summary' ? 'tab on' : 'tab'}
-          onClick={() => setTab('summary')}
-        >
-          Summary{digest.length > 0 && ` (${digest.length})`}
-        </button>
-        <button
-          role="tab"
-          aria-selected={tab === 'transcript'}
-          className={tab === 'transcript' ? 'tab on' : 'tab'}
-          onClick={() => setTab('transcript')}
-        >
-          Transcript
-        </button>
-      </div>
-
-      {tab === 'transcript' && liveLines.length > 2 && (
-        <div className="feed-search">
-          <input
-            type="search"
-            value={query}
-            onChange={(e) => setQuery(e.target.value)}
-            placeholder="Search what has been said…"
-            aria-label="Search the live transcript"
-          />
-          {searching && (
-            <span className="feed-count">
-              {visibleLines.length} {visibleLines.length === 1 ? 'match' : 'matches'}
-            </span>
-          )}
-        </div>
-      )}
-
-      <div className="feed-wrap">
-        <div className="live-feed" ref={feedRef} onScroll={onScroll}>
-          {tab === 'summary' ? (
-            digest.length === 0 ? (
-              <p className="feed-empty">
-                A summary of each topic appears here every few minutes, so you can
-                look back at what was covered without reading the whole transcript.
-              </p>
-            ) : (
-              digest.map((block, i) => (
-                <Block block={block} key={`${block.start}-${i}`} />
-              ))
-            )
-          ) : visibleLines.length === 0 ? (
-            <p className="feed-empty">
-              {searching
-                ? `Nothing matching “${query.trim()}” yet.`
-                : 'The raw transcript appears here as the meeting runs.'}
-            </p>
-          ) : (
-            <>
-              {truncated && (
-                <p className="feed-truncated">
-                  Showing the last {TAIL} lines. Search to reach anything earlier.
-                </p>
-              )}
-              {lineElements}
-            </>
-          )}
-        </div>
-
-        {rewound && (tab === 'summary' ? digest.length > 0 : liveLines.length > 0) && (
-          <button className="back-to-live" onClick={backToLive}>
-            ↓ Back to live
-          </button>
-        )}
-      </div>
+      <LiveFeed
+        liveLines={liveLines}
+        digest={digest}
+        tab={tab}
+        onTabChange={setTab}
+        query={query}
+        onQueryChange={setQuery}
+        summaryEmpty="A summary of each topic appears here every few minutes, so you can look back at what was covered without reading the whole transcript."
+        transcriptEmpty="The raw transcript appears here as the meeting runs."
+      />
 
       <div className="controls">
         <button className="btn-secondary" onClick={onPause} disabled={busy}>
@@ -397,60 +340,6 @@ function Meter({
       </div>
     </div>
   );
-}
-
-function Block({ block }: { block: DigestBlock }) {
-  return (
-    <section className="digest-block">
-      <header className="digest-head">
-        <span className="digest-time">
-          {formatElapsed(block.start)}–{formatElapsed(block.end)}
-        </span>
-        <h3 className="digest-heading">
-          {block.continuesPrevious && <span className="digest-cont">↳ </span>}
-          {block.heading}
-        </h3>
-      </header>
-      <ul className="digest-bullets">
-        {block.bullets.map((b, i) => (
-          <li key={i}>{b}</li>
-        ))}
-      </ul>
-      {block.decisions.length > 0 && (
-        <div className="digest-decisions">
-          <span className="digest-decisions-label">Sounded decided</span>
-          <ul>
-            {block.decisions.map((d, i) => (
-              <li key={i}>{d}</li>
-            ))}
-          </ul>
-        </div>
-      )}
-    </section>
-  );
-}
-
-/** Mark the matched span so a hit is findable inside a long block of text. */
-function highlight(text: string, query: string) {
-  const index = text.toLowerCase().indexOf(query.toLowerCase());
-  if (index === -1) return text;
-  return (
-    <>
-      {text.slice(0, index)}
-      <mark>{text.slice(index, index + query.length)}</mark>
-      {text.slice(index + query.length)}
-    </>
-  );
-}
-
-function formatElapsed(seconds: number): string {
-  const total = Math.floor(seconds);
-  const h = Math.floor(total / 3600);
-  const m = Math.floor((total % 3600) / 60);
-  const s = total % 60;
-  const mm = m.toString().padStart(2, '0');
-  const ss = s.toString().padStart(2, '0');
-  return h > 0 ? `${h}:${mm}:${ss}` : `${mm}:${ss}`;
 }
 
 function formatBacklog(bytes: number): string {

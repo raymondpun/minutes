@@ -1,9 +1,28 @@
 import type {
   MeetingMeta,
   MeetingSnapshot,
+  MeetingSource,
   MonthUsage,
   SpeakerIdentification,
+  UploadOffer,
 } from '../types';
+
+/**
+ * A request the server answered and refused. A request that never got an
+ * answer (offline, dropped connection) throws fetch's own TypeError instead.
+ * `receivedBytes` comes with a 409 from the upload route: where the server's
+ * copy of the file has got to.
+ */
+export class ApiError extends Error {
+  constructor(
+    message: string,
+    readonly status: number,
+    readonly receivedBytes?: number,
+  ) {
+    super(message);
+    this.name = 'ApiError';
+  }
+}
 
 async function request<T>(path: string, init?: RequestInit): Promise<T> {
   const response = await fetch(path, {
@@ -11,8 +30,14 @@ async function request<T>(path: string, init?: RequestInit): Promise<T> {
     headers: { 'Content-Type': 'application/json', ...(init?.headers ?? {}) },
   });
   if (!response.ok) {
-    const body = await response.json().catch(() => ({}) as { error?: string });
-    throw new Error(body.error ?? `${response.status} ${response.statusText}`);
+    const body = await response
+      .json()
+      .catch(() => ({}) as { error?: string; receivedBytes?: number });
+    throw new ApiError(
+      body.error ?? `${response.status} ${response.statusText}`,
+      response.status,
+      typeof body.receivedBytes === 'number' ? body.receivedBytes : undefined,
+    );
   }
   return response.json() as Promise<T>;
 }
@@ -27,6 +52,8 @@ export interface CreateMeetingInput {
   expectedAttendees: string[];
   apologies: string[];
   agenda: string[];
+  /** Defaults to 'microphone' on the server. */
+  source?: MeetingSource;
 }
 
 export const api = {
@@ -82,6 +109,52 @@ export const api = {
   /** Carry on a failed meeting from the stage that failed, reusing saved work. */
   retry: (id: string) =>
     request<MeetingMeta>(`/api/meetings/${id}/retry`, { method: 'POST' }),
+
+  /**
+   * Send one piece of an uploaded file. `offset` must be where the server's
+   * copy has got to; if not, the 409 carries `receivedBytes` (see ApiError).
+   */
+  uploadChunk: (
+    id: string,
+    offset: number,
+    total: number,
+    name: string,
+    blob: Blob,
+    signal?: AbortSignal,
+  ) => {
+    const query = new URLSearchParams({
+      offset: String(offset),
+      total: String(total),
+      name,
+    });
+    return request<{ receivedBytes: number; totalBytes: number }>(
+      `/api/meetings/${id}/upload?${query.toString()}`,
+      {
+        method: 'PUT',
+        headers: { 'Content-Type': 'application/octet-stream' },
+        body: blob,
+        signal,
+      },
+    );
+  },
+
+  /**
+   * Every byte is in: the server checks the file and answers 202 with the
+   * meeting in `converting`. It becomes `uploaded` once the converted audio is
+   * ready and priced, or `failed` if it cannot be converted.
+   */
+  finishUpload: (id: string) =>
+    request<MeetingMeta>(`/api/meetings/${id}/upload/finish`, { method: 'POST' }),
+
+  /** What processing costs, for a meeting in `uploaded` (409 before then). */
+  uploadOffer: (id: string) => request<UploadOffer>(`/api/meetings/${id}/upload/offer`),
+
+  /** Start converting and processing an uploaded recording. */
+  processUpload: (id: string) =>
+    request<MeetingMeta>(`/api/meetings/${id}/upload/process`, {
+      method: 'POST',
+      body: JSON.stringify({ consent: true }),
+    }),
 
   /** This month's estimated AI spend. 503 when the record cannot be read. */
   usage: () => request<MonthUsage>('/api/usage'),

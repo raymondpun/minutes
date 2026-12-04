@@ -1,5 +1,6 @@
 /**
- * Unit checks for the pure logic: WAV framing and the formal-minutes renderer.
+ * Unit checks for the pure logic: WAV framing, the formal-minutes renderer and
+ * transcript timing.
  * Runs against dist/, so `npm -w server run build` first.
  */
 // config.js validates env at import time, so this must be set before the
@@ -19,6 +20,9 @@ const { renderMarkdown } = await import('../dist/pipeline/minutes.js');
 const { liveChunkBytes, config } = await import('../dist/config.js');
 const { renderDocx } = await import('../dist/pipeline/docx.js');
 const { resolveThinkingLevel } = await import('../dist/gemini.js');
+const { alignSegments, alignTranscript, readSpeechActivity, speechSpans, tokenize } = await import(
+  '../dist/align.js'
+);
 const { ThinkingLevel } = await import('@google/genai');
 
 let failures = 0;
@@ -426,6 +430,248 @@ console.log('\n8. Model per stage');
     check('empty MODEL_* variables fall back to the defaults', same(blank, expected), JSON.stringify(blank));
   } finally {
     fs.rmSync(cwd, { recursive: true, force: true });
+  }
+}
+
+console.log('\n9. Transcript timing fitted to the audio');
+{
+  // Speech-like bursts: a tone with a 4 Hz syllable envelope that dips to a
+  // tenth of its level, over steady low noise. Deterministic, so a failure
+  // reproduces.
+  let seed = 7;
+  const random = () => ((seed = (seed * 1664525 + 1013904223) >>> 0) / 2 ** 32);
+  const noise = () => (random() + random() + random() + random() - 2) * Math.sqrt(3);
+  function synth(seconds, bursts, { noiseRms = 60 } = {}) {
+    const pcm = Buffer.alloc(seconds * 32_000);
+    for (let i = 0; i < pcm.length / 2; i++) {
+      const t = i / 16_000;
+      let v = noise() * noiseRms;
+      const b = bursts.find((x) => t >= x.start && t < x.end);
+      if (b) v += (b.level ?? 3000) * (0.55 + 0.45 * Math.sin(2 * Math.PI * 4 * (t - b.start))) * Math.sin(2 * Math.PI * 180 * t) * Math.SQRT2;
+      pcm.writeInt16LE(Math.max(-32768, Math.min(32767, Math.round(v))), i * 2);
+    }
+    return pcm;
+  }
+  // Varied lengths, 0.3–1.5 s apart, speech starting 3.4 s in as in the issue,
+  // off the 100 ms frame grid so that the frame rounding shows.
+  const truth = [];
+  for (let t = 3.43, i = 0; t < 110; i++) {
+    const length = 0.8 + ((i * 37) % 60) / 10; // 0.8–6.7 s
+    truth.push({ start: t, end: t + length, level: 1200 + ((i * 53) % 30) * 100 });
+    t += length + 0.3 + ((i * 29) % 13) / 10; // 0.3–1.5 s gap
+  }
+  const seconds = Math.ceil(truth.at(-1).end + 2);
+  const dir = fs.mkdtempSync(path.join(os.tmpdir(), 'minutes-align-'));
+  const file = path.join(dir, 'audio.pcm');
+  fs.writeFileSync(file, synth(seconds, truth));
+  const seg = (start, end, i) => ({ start, end, speaker: 'Speaker 1', text: `sentence ${i}` });
+  const worst = (segments, against = truth) =>
+    Math.max(...segments.map((s, i) => Math.max(Math.abs(s.start - against[i].start), Math.abs(s.end - against[i].end))));
+
+  try {
+    const spans = await readSpeechActivity(file);
+    check('one stretch of speech per burst', spans.length === truth.length, `${spans.length} spans for ${truth.length} bursts`);
+    check(
+      'speech found where it is, to the frame',
+      spans.length === truth.length && worst(spans) <= 0.11,
+      `worst ${worst(spans).toFixed(3)} s`,
+    );
+
+    const window = { start: 0, end: seconds };
+    // The drift measured on a real recording: about 7% long, and early at the start.
+    const drifted = truth.map((b, i) => seg(Math.max(0, b.start * 1.07 - 3), b.end * 1.07 - 3, i));
+    const aligned = alignSegments(drifted, spans, window);
+    check(
+      'stretched 7% and shifted 3 s: every boundary back within 0.5 s',
+      worst(aligned) <= 0.5,
+      `${worst(drifted).toFixed(1)} s before, ${worst(aligned).toFixed(3)} s after`,
+    );
+
+    const accurate = truth.map((b, i) => seg(b.start, b.end, i));
+    const kept = alignSegments(accurate, spans, window);
+    check('an accurate transcript stays within 0.2 s', worst(kept) <= 0.2, `${worst(kept).toFixed(3)} s`);
+
+    // 40% long is outside 0.8–1.25: no fit, so a start more than 1 s from
+    // any speech onset keeps the model's time.
+    const wild = truth.map((b, i) => seg(b.start * 1.4, b.end * 1.4, i));
+    const unfitted = alignSegments(wild, spans, window);
+    const farFromSpeech = (t) => spans.every((s) => Math.abs(s.start - t) > 1) && t < spans.at(-1).end;
+    const untouched = wild.filter((s) => farFromSpeech(s.start));
+    check(
+      'scale out of range: no fit, far boundaries left alone',
+      untouched.length > 0 &&
+        untouched.every((s) => Math.abs(unfitted.find((u) => u.text === s.text).start - s.start) < 0.001),
+      `${untouched.length} far starts`,
+    );
+
+    check('no speech: segments unchanged', JSON.stringify(alignSegments(drifted, [], window)) === JSON.stringify(drifted));
+    check('no segments: nothing invented', alignSegments([], spans, window).length === 0);
+    check('input not modified', drifted[0].start === Math.max(0, truth[0].start * 1.07 - 3));
+
+    // One unbroken stretch of speech holding two segments (a speaker change
+    // with no pause): both would snap to the same onset.
+    const oneSpan = [{ start: 10, end: 20 }];
+    const twoInOne = alignSegments(
+      [seg(10.2, 14, 0), seg(14.5, 19.8, 1)],
+      oneSpan,
+      { start: 9, end: 21 },
+    );
+    check(
+      'starts stay in order and each end after its start',
+      twoInOne[0].start === 10 &&
+        twoInOne[1].start > twoInOne[0].start &&
+        twoInOne.every((s) => s.end > s.start),
+      JSON.stringify(twoInOne.map((s) => [s.start, s.end])),
+    );
+
+    const windowSpans = await readSpeechActivity(file, 40, 70);
+    check(
+      'a window of the file is read in recording time',
+      windowSpans.length > 0 && windowSpans[0].start >= 40 && windowSpans.at(-1).end <= 70,
+      `${windowSpans[0]?.start}–${windowSpans.at(-1)?.end}`,
+    );
+
+    // The model often gives one sentence's end as the next one's start. The
+    // pause between belongs to neither, so the clip of the first stops where
+    // its speech does.
+    const touching = alignSegments([seg(10.1, 13.2, 0), seg(13.2, 15, 1)], [{ start: 10, end: 12 }, { start: 13, end: 15 }], { start: 0, end: 20 });
+    check(
+      'an end that runs into the next start stops at the speech before it',
+      touching[0].end === 12 && touching[1].start === 13,
+      JSON.stringify(touching.map((s) => [s.start, s.end])),
+    );
+
+    check(
+      'words for matching: characters, Latin words, no punctuation or case',
+      JSON.stringify(tokenize('我係 Raymond，OK！3月20號')) === JSON.stringify(['我', '係', 'raymond', 'ok', '3', '月', '20', '號']),
+      JSON.stringify(tokenize('我係 Raymond，OK！3月20號')),
+    );
+
+    // Live text. Each burst is a sentence of Chinese characters said at an even
+    // pace; the live text has them in 20 s chunks at exact times, with every
+    // 9th character misheard and every 13th dropped, as live text does. The
+    // transcript's times drift the way the real one did -- not steadily: a
+    // little early, then increasingly late -- and the transcript mishears too.
+    const character = () => String.fromCodePoint(0x4e00 + Math.floor(random() * 3000));
+    const said = truth.map((b) => Array.from({ length: Math.max(2, Math.round((b.end - b.start) * 5)) }, character));
+    const every20 = Array.from({ length: Math.ceil(seconds / 20) + 1 }, (_, c) => Math.min(seconds, c * 20));
+    const liveFor = ({ skip = -1, missed = -1, edges = every20 } = {}) => {
+      const lines = [];
+      for (let c = 0; c + 1 < edges.length; c++) {
+        const start = edges[c];
+        const end = edges[c + 1];
+        if (c === skip) continue;
+        let n = 0;
+        const words = [];
+        said.forEach((words_, i) =>
+          words_.forEach((w, k) => {
+            const t = truth[i].start + ((truth[i].end - truth[i].start) * (k + 0.5)) / words_.length;
+            if (t < start || t >= end || i === missed) return;
+            n++;
+            if (n % 13 === 0) return;
+            words.push(n % 9 === 0 ? character() : w);
+          }),
+        );
+        lines.push({ start, end, text: words.join('') });
+      }
+      return lines;
+    };
+    const bend = [[0, -3.4], [3.4, 0], [60, 56], [100, 114], [seconds, seconds + 18]];
+    const drift = (t) => {
+      let k = 1;
+      while (k < bend.length - 1 && bend[k][0] < t) k++;
+      const [a, fa] = bend[k - 1];
+      const [b, fb] = bend[k];
+      return fa + ((t - a) * (fb - fa)) / (b - a);
+    };
+    const heard = said.map((words) => words.map((w, k) => (k % 17 === 5 ? character() : w)).join(''));
+    const bent = truth.map((b, i) => ({ start: Math.max(0, drift(b.start)), end: drift(b.end), speaker: 'Speaker 1', text: heard[i] }));
+    const startError = (segments) => Math.max(...segments.map((s, i) => Math.abs(s.start - truth[i].start)));
+    const tidy = (segments) =>
+      segments.every((s, i) => s.end > s.start && (i === 0 || (s.start > segments[i - 1].start && segments[i - 1].end <= s.start)));
+
+    const byLive = alignTranscript(bent, spans, liveFor(), window);
+    check(
+      'drift that is not a steady stretch: every start back within 0.5 s by the live text',
+      byLive.method === 'live' && startError(byLive.segments) <= 0.5,
+      `${byLive.method}, ${startError(bent).toFixed(1)} s before, ${startError(byLive.segments).toFixed(2)} s after`,
+    );
+    check('in order, no overlaps, each end after its start', tidy(byLive.segments));
+
+    const gap = alignTranscript(bent, spans, liveFor({ skip: 2 }), window);
+    check(
+      'a live chunk missing: its sentences placed between their neighbours, within 2 s',
+      gap.method === 'live' && startError(gap.segments) <= 2 && tidy(gap.segments),
+      `${startError(gap.segments).toFixed(2)} s`,
+    );
+
+    // Live text missed the first sentence of a chunk entirely, so the chunk's
+    // first live word is mid-chunk, not at its start. The chunk starts in the
+    // pause before that sentence.
+    const missed = truth.findIndex((b) => b.start >= 45);
+    const edge = truth[missed].start - 0.15;
+    const late = alignTranscript(bent, spans, liveFor({ missed, edges: [0, 20, 40, edge, edge + 20, edge + 40, seconds] }), window);
+    const after = late.segments[missed + 1];
+    check(
+      'a chunk whose first sentence the live text missed: the next sentence is not pulled back to its start',
+      // Pinned to the chunk's start it would be 2.5 s early; placed between
+      // pins, it is out by what the drift does between them.
+      Math.abs(after.start - truth[missed + 1].start) <= 1.5 && tidy(late.segments),
+      `chunk from ${edge.toFixed(2)} s, next sentence ${after.start} s for ${truth[missed + 1].start.toFixed(2)} s`,
+    );
+    check(
+      'and the missed sentence is placed between its neighbours, within 2.5 s',
+      startError(late.segments) <= 2.5,
+      `${startError(late.segments).toFixed(2)} s`,
+    );
+
+    // Beside a missing chunk, the last live word before it can align to the
+    // same character said again inside it at the same cost. A single matched
+    // character is no pin; without that rule the middle sentence was squeezed
+    // into the first chunk.
+    const repeat = alignTranscript(
+      [
+        { start: 0.5, end: 9.5, speaker: 'Speaker 1', text: '甲乙丙丁戊' },
+        { start: 10.5, end: 19.5, speaker: 'Speaker 1', text: '己戊己己己' },
+        { start: 20.5, end: 29.5, speaker: 'Speaker 1', text: '庚辛壬癸子' },
+      ],
+      [{ start: 0.5, end: 9.5 }, { start: 10.5, end: 19.5 }, { start: 20.5, end: 29.5 }],
+      [{ start: 0, end: 10, text: '甲乙丙丁戊' }, { start: 20, end: 30, text: '庚辛壬癸子' }],
+      { start: 0, end: 30 },
+    );
+    check(
+      'a character repeated beside a missing chunk does not pin it',
+      repeat.method === 'live' && repeat.segments[1].start === 10.5 && repeat.segments[0].end === 9.5,
+      JSON.stringify(repeat.segments.map((s) => [s.start, s.end])),
+    );
+
+    const byFit = alignTranscript(bent, spans, [], window);
+    check(
+      'no live text: the linear fit, still in order without overlaps',
+      byFit.method === 'fit' && tidy(byFit.segments),
+      `${byFit.method}, ${startError(byFit.segments).toFixed(1)} s`,
+    );
+    const unrelated = alignTranscript(bent, spans, [{ start: 0, end: 20, text: 'nothing in common here at all' }], window);
+    check('live text that matches nothing: the linear fit', unrelated.method === 'fit', unrelated.method);
+    check(
+      'no live text and no speech: unchanged',
+      alignTranscript(bent, [], [], window).method === 'unchanged',
+    );
+
+    // Levels alone: no recording level to speak of is silence, not speech.
+    check('a silent recording has no speech', speechSpans(new Float64Array(600)).length === 0);
+    const levels = new Float64Array(100).fill(50);
+    levels.fill(3000, 20, 40); // 2 s of speech
+    levels[30] = 50; // a 100 ms gap between words: joined
+    levels[60] = 3000; // a 100 ms click: dropped
+    const found = speechSpans(levels, 5);
+    check(
+      'gaps between words joined, clicks dropped, offset applied',
+      found.length === 1 && found[0].start === 7 && found[0].end === 9,
+      JSON.stringify(found),
+    );
+  } finally {
+    fs.rmSync(dir, { recursive: true, force: true });
   }
 }
 
