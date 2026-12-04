@@ -530,6 +530,9 @@ export function registerUploadRoutes(app: Express, deps: UploadDeps): Uploads {
           })
           .catch(() => {});
       });
+      // ffmpeg is done: the next conversion need not wait for the upload to
+      // the bucket below, which is network time, not CPU or memory.
+      release();
 
       const bytes = await store.pcmSize(id);
       if (archiveBeforeConsent()) {
@@ -559,6 +562,7 @@ export function registerUploadRoutes(app: Express, deps: UploadDeps): Uploads {
       }
       await deps.recordFailure(id, 'converting', forThePerson(err));
     } finally {
+      // On any way out before that. Giving it up twice is harmless.
       release?.();
     }
   }
