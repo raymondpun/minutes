@@ -358,11 +358,20 @@ export default function App() {
     try {
       // Stop the mic first so no new audio arrives, then let the backlog drain
       // before telling the server the meeting is over -- otherwise it starts
-      // transcribing while the last minute is still in flight.
+      // transcribing while the last minute is still in flight. The drain has
+      // to come before the uplink is closed: teardown() closes it, and a
+      // closed uplink drops its queue, which during a reconnect is up to five
+      // minutes of the meeting. The server refuses audio once /stop has closed
+      // the recording file, so the socket is closed, and its close answered,
+      // before /stop is sent.
+      await recorderRef.current?.stop().catch(() => {});
+      recorderRef.current = null;
+      const uplink = uplinkRef.current;
+      if (uplink) {
+        await uplink.drain();
+        await uplink.closeAndWait();
+      }
       await teardown();
-      await uplinkRef.current?.drain();
-      uplinkRef.current?.close();
-      uplinkRef.current = null;
 
       await api.stopMeeting(meta.id);
       setView('review');

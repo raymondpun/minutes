@@ -157,4 +157,23 @@ export class Uplink {
     this.socket?.close();
     this.socket = null;
   }
+
+  /**
+   * Close, and wait until the server has answered the close. The close frame
+   * travels behind every audio frame already sent, so once it is answered the
+   * server has received all of them -- which matters before /stop, as the
+   * server refuses audio once the recording file is closed.
+   */
+  async closeAndWait(timeoutMs = 5_000): Promise<void> {
+    const socket = this.socket;
+    this.close();
+    if (!socket || socket.readyState === WebSocket.CLOSED) return;
+    await new Promise<void>((resolve) => {
+      const timer = window.setTimeout(resolve, timeoutMs);
+      socket.addEventListener('close', () => {
+        window.clearTimeout(timer);
+        resolve();
+      });
+    });
+  }
 }
