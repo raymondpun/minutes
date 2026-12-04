@@ -2553,8 +2553,11 @@ try {
         const u2 = await api('POST', `/api/meetings/${unread}/upload/process`, { consent: true });
         metaReadFails = null;
         check(
-          'the bucket\'s record unreadable when checked for having moved on: 503, nothing changed',
-          u2.status === 503 && /Could not check whether this recording is already being processed/.test(u2.body?.error) && metaOf(unread).status === 'uploaded' && callsOf(unread).length === 0,
+          // The moved-on check reads first (a failure there is the 503 above);
+          // the lease check reads second and, like every other route, answers
+          // a failed read with 409 "wait a moment".
+          'the bucket\'s record readable for the moved-on check but not for the lease check: 409, nothing changed',
+          u2.status === 409 && /Could not check whether this meeting is already being processed/.test(u2.body?.error) && metaOf(unread).status === 'uploaded' && callsOf(unread).length === 0,
           `${short(u2)}; ${reads} reads`,
         );
       }

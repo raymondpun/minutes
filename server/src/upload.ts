@@ -436,8 +436,10 @@ export function registerUploadRoutes(app: Express, deps: UploadDeps): Uploads {
           requireStatus(meta, 'process the recording of', ['uploaded']);
           // This copy says `uploaded`; another instance may already have
           // taken the recording on from there.
-          await deps.notRunningElsewhere(id);
+          // This one first: an unreadable bucket is a 503 (try again), which
+          // notRunningElsewhere would report as a 409 (busy).
           await notProcessedElsewhere(id);
+          await deps.notRunningElsewhere(id);
           // If Cloud Run has replaced the instance since conversion, the local
           // audio is gone. The bucket's copy is fetched by the run; without
           // one, back to setup, where the same file can be chosen again,
