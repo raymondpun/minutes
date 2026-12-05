@@ -838,6 +838,122 @@ try {
     const [fLine] = usageLines(f);
     check('and logs it as assumed', fLine?.assumed === true && fLine.noResponse === true, JSON.stringify(fLine));
 
+    // A request that never left this machine cannot have been billed (#21);
+    // one that failed after it was sent may have been. Shaped as fetch throws
+    // them: a TypeError with no status, the reason in the cause.
+    const fetchFailed = (cause, message = 'fetch failed') => new TypeError(message, { cause });
+    const sysErr = (message, code, syscall, extra = {}) =>
+      Object.assign(new Error(message), { code, ...(syscall ? { syscall } : {}), ...extra });
+    const undiciErr = (name, message, code) => Object.assign(new Error(message), { name, code });
+    // One made for real: a port on this machine with nothing listening.
+    const closedPort = await freePort();
+    const realRefused = await fetch(`http://127.0.0.1:${closedPort}/`).then(
+      () => null,
+      (err) => err,
+    );
+    const preSend = [
+      ['ECONNREFUSED, made for real', realRefused],
+      ['EAI_AGAIN', fetchFailed(sysErr('getaddrinfo EAI_AGAIN europe-west4-aiplatform.googleapis.com', 'EAI_AGAIN', 'getaddrinfo'))],
+      ['ENOTFOUND', fetchFailed(sysErr('getaddrinfo ENOTFOUND europe-west99-aiplatform.googleapis.com', 'ENOTFOUND', 'getaddrinfo'))],
+      ['UND_ERR_CONNECT_TIMEOUT', fetchFailed(undiciErr('ConnectTimeoutError', 'Connect Timeout Error (attempted address: x:443, timeout: 10000ms)', 'UND_ERR_CONNECT_TIMEOUT'))],
+      ['ETIMEDOUT on connect', fetchFailed(sysErr('connect ETIMEDOUT 142.250.0.1:443', 'ETIMEDOUT', 'connect'))],
+      ['ETIMEDOUT on connect, every address (AggregateError)', fetchFailed(Object.assign(
+        new AggregateError([sysErr('connect ETIMEDOUT 142.250.0.1:443', 'ETIMEDOUT', 'connect'), sysErr('connect ETIMEDOUT [2a00::1]:443', 'ETIMEDOUT', 'connect')]),
+        { code: 'ETIMEDOUT' },
+      ))],
+    ];
+    const afterSend = [
+      ['ECONNRESET on read', fetchFailed(sysErr('read ECONNRESET', 'ECONNRESET', 'read'))],
+      ['UND_ERR_SOCKET', fetchFailed(undiciErr('SocketError', 'other side closed', 'UND_ERR_SOCKET'))],
+      ['terminated partway through the body', fetchFailed(sysErr('read ECONNRESET', 'ECONNRESET', 'read'), 'terminated')],
+      ['ETIMEDOUT on read', fetchFailed(sysErr('read ETIMEDOUT', 'ETIMEDOUT', 'read'))],
+      ['no code at all', new Error('socket hang up')],
+    ];
+    check(
+      'the real refused connection is shaped as expected',
+      realRefused instanceof TypeError && realRefused.cause?.code === 'ECONNREFUSED' && realRefused.cause?.syscall === 'connect',
+      `${realRefused?.message} ${realRefused?.cause?.code} ${realRefused?.cause?.syscall}`,
+    );
+    for (const [what, err] of preSend) {
+      const m = id();
+      const n = requests.length;
+      sdk = () => {
+        throw err;
+      };
+      await settled(textCall(m));
+      const s = await charged(L, m);
+      check(
+        `never sent, ${what}: nothing booked, nothing logged`,
+        requests.length > n && s.nano === 0 && s.calls === 0 && usageLines(m).length === 0 && docOf(S, MONTH).reservations.length === 0,
+        `${requests.length - n} attempt(s), ${s.nano} nano, ${s.calls} call(s), ${usageLines(m).length} line(s)`,
+      );
+    }
+    for (const [what, err] of afterSend) {
+      const m = id();
+      const n = requests.length;
+      sdk = () => {
+        throw err;
+      };
+      await settled(textCall(m));
+      const tries = requests.length - n;
+      const s = await charged(L, m);
+      const lines = usageLines(m);
+      check(
+        `maybe sent, ${what}: every attempt booked in full, marked assumed`,
+        tries >= 1 && s.nano === tries * WORST && s.calls === tries && s.assumed === true &&
+          lines.length === tries && lines.every((l) => l.assumed === true && l.noResponse === true),
+        `${tries} attempt(s), ${s.nano} nano of ${tries * WORST}, ${lines.length} line(s)`,
+      );
+    }
+
+    // End to end: three refused attempts, then an answer. Only the answer is booked.
+    const r1 = id();
+    const nr1 = requests.length;
+    sdk = (_req, i) => {
+      if (i - nr1 < 3) throw realRefused;
+      return okText();
+    };
+    const recovered = await settled(textCall(r1));
+    const r1Spend = await charged(L, r1);
+    check(
+      'refused three times, then answered: only the answer is booked',
+      recovered.value === 'ok' && requests.length - nr1 === 4 && r1Spend.nano === SETTLED && r1Spend.calls === 1 && usageLines(r1).length === 1 && !usageLines(r1)[0].assumed,
+      `${requests.length - nr1} attempt(s), ${r1Spend.nano} nano, ${r1Spend.calls} call(s), ${usageLines(r1).length} line(s)`,
+    );
+    // Refused every time: nothing booked, and every limit has the room it had.
+    const r2 = id();
+    const nr2 = requests.length;
+    const before = { month: await L.month(), left: await L.remaining(r2) };
+    sdk = () => {
+      throw realRefused;
+    };
+    const down = await settled(textCall(r2));
+    const after = { month: await L.month(), left: await L.remaining(r2) };
+    check(
+      'refused on every attempt: tried four times, nothing booked, the limits unchanged',
+      /failed after retries: fetch failed \(ECONNREFUSED\)/.test(down.error?.message) &&
+        requests.length - nr2 === MAX_ATTEMPTS &&
+        (await charged(L, r2)).nano === 0 &&
+        usageLines(r2).length === 0 &&
+        after.month.nano === before.month.nano &&
+        after.month.dayNano === before.month.dayNano &&
+        after.left === before.left &&
+        docOf(S, MONTH).reservations.length === 0,
+      `${down.error?.message}; ${requests.length - nr2} attempt(s); month ${before.month.nano}->${after.month.nano}, day ${before.month.dayNano}->${after.month.dayNano}, room ${before.left}->${after.left}`,
+    );
+    // The test blocker's error is not taken as never sent: a leaked call is booked.
+    const leaked = id();
+    sdk = () => {
+      throw fetchFailed(Object.assign(new Error('network access blocked in tests: connect example.com:443'), { code: 'ENETBLOCKED' }));
+    };
+    const nl = requests.length;
+    await settled(textCall(leaked));
+    check(
+      "the test blocker's ENETBLOCKED: one attempt, booked as maybe sent",
+      requests.length - nl === 1 && (await charged(L, leaked)).nano === WORST,
+      `${requests.length - nl} attempt(s)`,
+    );
+
     const g = id();
     sdk = () => ok200('ok', undefined);
     await textCall(g);

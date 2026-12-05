@@ -29,6 +29,7 @@ for (const stage of ['LIVE', 'DIGEST', 'TRANSCRIBE', 'IDENTIFY', 'MINUTES']) {
 
 const { __setGeneratorForTests, ai, generate } = await import('../dist/gemini.js');
 const { ApiError, ThinkingLevel } = await import('@google/genai');
+const { networkCode, isPreSend } = await import('../dist/net-errors.js');
 const { Bucket: GcsBucket, File: GcsFile } = await import('@google-cloud/storage');
 const { buildTranscript } = await import('../dist/pipeline/transcribe.js');
 const { config } = await import('../dist/config.js');
@@ -774,6 +775,126 @@ try {
       'not retried: HTTP 400, failed at once',
       refused.requests.length === 1 && refused.delays.length === 0 && Boolean(refused.error),
       `${refused.requests.length} call(s), ${refused.error?.message ?? refused.result}`,
+    );
+
+    // A code in neither list is left to the message. gaxios times out the
+    // sign-in token fetch with code 'TimeoutError' and this message.
+    const attempts = async (err) => (await withSdk(() => {
+      throw err;
+    }, () => call())).requests.length;
+    const gaxiosTimeout = Object.assign(new Error('The operation was aborted due to timeout'), { code: 'TimeoutError' });
+    check(
+      'retried: an unfamiliar code whose message says timeout (gaxios TimeoutError)',
+      (await attempts(gaxiosTimeout)) === 4,
+    );
+    const unfamiliar = fetchFailed(causedBy('Error', 'something odd happened', { code: 'EWHATEVER' }));
+    check('not retried: an unfamiliar code whose message says nothing known', (await attempts(unfamiliar)) === 1);
+    // A code that is never retried wins over a message that would be.
+    const saysTimeout = Object.assign(new Error('upstream timeout 503 unavailable'), { code: 'UND_ERR_HEADERS_TIMEOUT' });
+    check('not retried: a never-retry code, whatever the message says', (await attempts(saysTimeout)) === 1);
+    const blockedInTests = fetchFailed(Object.assign(new Error('network access blocked in tests: connect example.com:443'), { code: 'ENETBLOCKED' }));
+    check(
+      "not retried: the test blocker's ENETBLOCKED, so a leaked call fails at once",
+      (await attempts(blockedInTests)) === 1,
+    );
+
+    // The final error, and every attempt's line in the log, say which code.
+    const warned = [];
+    const reset = await withSdk(() => {
+      throw networkErrors[1][1];
+    }, () => {
+      console.warn = (...args) => warned.push(args.join(' '));
+      return call('x');
+    });
+    check(
+      'the final error names the code: fetch failed (ECONNRESET)',
+      /^x failed after retries: fetch failed \(ECONNRESET\)$/.test(reset.error?.message),
+      reset.error?.message,
+    );
+    const attemptLines = warned.filter((l) => /attempt \d\/4 failed/.test(l));
+    check(
+      'and so does each attempt logged',
+      attemptLines.length === 4 && attemptLines.every((l) => l.endsWith('failed: fetch failed (ECONNRESET)')),
+      attemptLines.join(' | '),
+    );
+    const named = Object.assign(new Error('connect ECONNREFUSED 127.0.0.1:9'), { code: 'ECONNREFUSED', syscall: 'connect' });
+    const once = await withSdk(() => {
+      throw named;
+    }, () => call('x'));
+    check(
+      'a message that already has the code does not get it twice',
+      once.error?.message === 'x failed after retries: connect ECONNREFUSED 127.0.0.1:9',
+      once.error?.message,
+    );
+    const withStatus = await withSdk(() => {
+      throw Object.assign(new ApiError({ status: 400, message: 'bad request' }), { cause: { code: 'ECONNRESET' } });
+    }, () => call('x'));
+    check(
+      'an error with an HTTP status gets no code added',
+      withStatus.error?.message === 'x failed after retries: bad request',
+      withStatus.error?.message,
+    );
+
+    // Reading the causes is bounded, and never throws.
+    const loop = new TypeError('fetch failed');
+    loop.cause = loop;
+    const loop2 = new TypeError('fetch failed');
+    loop2.cause = new Error('inner', { cause: loop2 });
+    const throwingCause = new TypeError('fetch failed');
+    Object.defineProperty(throwingCause, 'cause', {
+      get() {
+        throw new Error('cause getter');
+      },
+    });
+    const huge = new AggregateError(Array.from({ length: 100_000 }, () => new Error('no code here')));
+    const hugeLate = new AggregateError([...Array.from({ length: 99_999 }, () => new Error('x')), Object.assign(new Error('late'), { code: 'ECONNREFUSED', syscall: 'connect' })]);
+    const odd = [
+      ['a cause that is itself', loop],
+      ['a cause that loops back two levels down', loop2],
+      ['a cause getter that throws', throwingCause],
+      ['an AggregateError of 100,000 without codes', fetchFailed(huge)],
+      ['a code past the first 50 of 100,000', fetchFailed(hugeLate)],
+      ['null', null],
+      ['undefined', undefined],
+      ['a string', 'ECONNREFUSED'],
+      ['a numeric code', Object.assign(new Error('x'), { code: 503 })],
+      ['a cause six levels down', [1, 2, 3, 4, 5, 6].reduce((e) => new Error('wrap', { cause: e }), Object.assign(new Error('deep'), { code: 'ECONNREFUSED', syscall: 'connect' }))],
+    ];
+    for (const [what, err] of odd) {
+      let result;
+      const started = performance.now();
+      try {
+        result = { code: networkCode(err), preSend: isPreSend(err) };
+      } catch (e) {
+        result = { threw: e.message };
+      }
+      const ms = performance.now() - started;
+      check(
+        `networkCode and isPreSend on ${what}: nothing found, no throw, fast`,
+        result.code === undefined && result.preSend === false && ms < 50,
+        `${JSON.stringify(result)} in ${ms.toFixed(1)}ms`,
+      );
+    }
+    // And the shapes it must find, so the bounds are not set too tight.
+    const found = [
+      ['a code two levels down', new TypeError('fetch failed', { cause: new Error('wrap', { cause: Object.assign(new Error('c'), { code: 'ECONNRESET', syscall: 'read' }) }) }), 'ECONNRESET', false],
+      ['a connect ETIMEDOUT inside an AggregateError', networkErrors.find(([w]) => /every address/.test(w))[1], 'ETIMEDOUT', true],
+      ['the code on the error itself', named, 'ECONNREFUSED', true],
+    ];
+    for (const [what, err, code, preSend] of found) {
+      check(
+        `networkCode and isPreSend find ${what}`,
+        networkCode(err) === code && isPreSend(err) === preSend,
+        `${networkCode(err)} ${isPreSend(err)}`,
+      );
+    }
+    const escaped = await withSdk(() => {
+      throw throwingCause;
+    }, () => call('x'));
+    check(
+      'a model call whose error has a throwing cause getter still ends as "failed after retries"',
+      escaped.requests.length === 1 && escaped.error?.message === 'x failed after retries: fetch failed',
+      `${escaped.requests.length} call(s), ${escaped.error?.message}`,
     );
   }
 
