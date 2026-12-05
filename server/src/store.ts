@@ -139,7 +139,11 @@ const paths = {
 export async function createMeeting(
   input: Omit<MeetingMeta, 'id' | 'status' | 'createdAt'>,
 ): Promise<MeetingMeta> {
-  const id = `${new Date().toISOString().slice(0, 10)}-${crypto.randomBytes(4).toString('hex')}`;
+  const newId = () => `${new Date().toISOString().slice(0, 10)}-${crypto.randomBytes(4).toString('hex')}`;
+  let id = newId();
+  // A deleted id refuses every write: a new meeting given one would be
+  // unusable, and its archive removed as soon as it landed.
+  while (deletedOrDeleting(id)) id = newId();
   const meta: MeetingMeta = {
     ...input,
     pauses: input.pauses ?? [],

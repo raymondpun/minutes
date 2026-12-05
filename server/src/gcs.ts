@@ -94,6 +94,18 @@ export async function tombstoned(meetingId: string): Promise<boolean> {
   return exists;
 }
 
+/**
+ * Whether the bucket has anything of the meeting: one listing of at most one
+ * object. Throws if the bucket cannot say.
+ */
+export async function hasObjects(meetingId: string): Promise<boolean> {
+  if (!config.gcsBucket) return false;
+  const [files] = await client()
+    .bucket(config.gcsBucket)
+    .getFiles({ prefix: `meetings/${meetingId}/`, maxResults: 1, autoPaginate: false });
+  return files.length > 0;
+}
+
 /** Ids of every meeting with a tombstone. */
 async function tombstonedIds(): Promise<Set<string>> {
   const files = await listUnder('deleted/', /^[a-z0-9-]{6,64}$/);
