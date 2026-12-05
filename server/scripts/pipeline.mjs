@@ -32,7 +32,7 @@ const { ApiError, ThinkingLevel } = await import('@google/genai');
 const { Bucket: GcsBucket, File: GcsFile } = await import('@google-cloud/storage');
 const { buildTranscript } = await import('../dist/pipeline/transcribe.js');
 const { config } = await import('../dist/config.js');
-const { identifySpeakers, applySpeakerNames, resolveSpeakers, speakerSamples } = await import('../dist/pipeline/identify.js');
+const { identifySpeakers, applySpeakerNames, resolveSpeakers, speakerSamples, flattenMerges, mergeTarget, MergeRefused } = await import('../dist/pipeline/identify.js');
 const { backfill, draftMinutes } = await import('../dist/pipeline/minutes.js');
 const { minutesPrompt } = await import('../dist/prompts.js');
 const { transcribeChunk } = await import('../dist/pipeline/live.js');
@@ -1487,11 +1487,60 @@ try {
       check('an empty transcript gives []', speakerSamples([]).length === 0);
     }
 
+    {
+      // A damaged transcript must not make every poll of the meeting slow. The
+      // limit is generous (each run here takes a fraction of it); without the
+      // bounds, the 60,000-sentence and the 20,000-label transcripts take seconds.
+      const LIMIT_MS = 750;
+      const timed = (transcript) => {
+        const t0 = performance.now();
+        const samples = speakerSamples(transcript);
+        return { samples, ms: performance.now() - t0 };
+      };
+      const sane = (samples) => samples.every((s) => s.clips.length <= 4 && s.talkSeconds >= 0 && s.clips.every((c) => c.end >= c.start));
+
+      // Sentences all running to the end of the meeting: each one starts inside
+      // every earlier one. 20,000 of them; and 60,000, where checking each
+      // against every later one (1.8 billion pairs) would take seconds even on
+      // a fast machine.
+      for (const N of [20_000, 60_000]) {
+        const toEnd = [];
+        for (let k = 0; k < N; k++) toEnd.push(seg(k % 3 === 2 ? 'Speaker 2' : 'Speaker 1', k, N, `t${k}`));
+        const a = timed(toEnd);
+        check(`speakerSamples: ${N} sentences all ending at the meeting's end finish in under ${LIMIT_MS} ms`, a.ms < LIMIT_MS, `${a.ms.toFixed(0)} ms`);
+        const expectTalk = (label) => toEnd.filter((s) => s.speaker === label).reduce((n, s) => n + (s.end - s.start), 0);
+        check(
+          `${N}: still one entry per label, at most 4 clips each, with the full talk time`,
+          a.samples.length === 2 && sane(a.samples) && a.samples.every((s) => s.clips.length === 4) &&
+            of(a.samples, 'Speaker 1').talkSeconds === expectTalk('Speaker 1') && of(a.samples, 'Speaker 2').talkSeconds === expectTalk('Speaker 2'),
+          a.samples.map((s) => `${s.speakerId}:${s.talkSeconds}:${s.clips.length}`).join(' '),
+        );
+        check(
+          `${N}: each clip is that label's own sentence`,
+          a.samples.every((s) => s.clips.every((c) => toEnd[c.start]?.speaker === s.speakerId && toEnd[c.start].text === c.text)),
+        );
+      }
+
+      // 20,000 labels, one sentence each.
+      const N = 20_000;
+      const many = [];
+      for (let k = 0; k < N; k++) many.push(seg(`Speaker ${k + 1}`, k * 5, k * 5 + 3, `m${k}`));
+      const b = timed(many);
+      check(`${N} distinct labels finish in under ${LIMIT_MS} ms`, b.ms < LIMIT_MS, `${b.ms.toFixed(0)} ms`);
+      check(
+        'one entry per label in number order, each with its one sentence and 3 s of talk',
+        b.samples.length === N && sane(b.samples) &&
+          b.samples.every((s, k) => s.speakerId === `Speaker ${k + 1}` && s.talkSeconds === 3 && s.clips.length === 1 && s.clips[0].text === `m${k}`),
+        `${b.samples.length} entries; first ${JSON.stringify(b.samples[0])}`,
+      );
+    }
+
     // --- resolveSpeakers / applySpeakerNames: what the minutes step is given.
     const S = (speakerId, name, extra = {}) => ({ speakerId, name, role: null, confidence: name ? 'high' : 'low', evidence: null, evidenceTime: null, segmentCount: 1, ...extra });
+    const byIdOf = (list) => Object.fromEntries(list.map((s) => [s.speakerId, s]));
     {
       const speakers = [
-        S('Speaker 1', 'Raymond Pun', { segmentCount: 5 }),
+        S('Speaker 1', 'Chan Tai Man', { segmentCount: 5 }),
         S('Speaker 2', null, { segmentCount: 3 }),
         S('Speaker 3', null, { segmentCount: 2, sameAs: 'Speaker 1' }),
         S('Speaker 4', null, { segmentCount: 4, sameAs: 'Speaker 2' }),
@@ -1519,13 +1568,13 @@ try {
 
       const transcript = speakers.map((s, k) => seg(s.speakerId, k * 10, k * 10 + 3)).concat(seg('Speaker 9', 90, 93));
       const named = applySpeakerNames(transcript, speakers).map((s) => s.speaker);
-      check('applySpeakerNames: a label merged into a named one takes that name', named[2] === 'Raymond Pun', named[2]);
+      check('applySpeakerNames: a label merged into a named one takes that name', named[2] === 'Chan Tai Man', named[2]);
       check('a label merged into an unnamed one takes that one\'s label', named[3] === 'Speaker 2', named[3]);
       check('a not-participant with a description is written as it', named[4] === 'Video clip', named[4]);
       check('a not-participant without one keeps its label', named[5] === 'Speaker 6', named[5]);
       check('a label merged into a not-participant takes its description', named[7] === 'Video clip', named[7]);
       check('an unknown sameAs is ignored: the voice keeps its own name', named[6] === 'Pat Lee', named[6]);
-      check('named and unnamed participants as before, and a label not in the list untouched', named[0] === 'Raymond Pun' && named[1] === 'Speaker 2' && named[8] === 'Speaker 9', named.join(' | '));
+      check('named and unnamed participants as before, and a label not in the list untouched', named[0] === 'Chan Tai Man' && named[1] === 'Speaker 2' && named[8] === 'Speaker 9', named.join(' | '));
       check('only the speaker changes on each line', applySpeakerNames(transcript, speakers).every((s, k) => s.start === transcript[k].start && s.end === transcript[k].end && s.text === transcript[k].text));
     }
     {
@@ -1545,11 +1594,117 @@ try {
         circled.map((s) => s.speakerId).join(),
       );
     }
+    // --- mergeTarget / flattenMerges: what confirming the names saves.
+    {
+      const known = new Set(['Speaker 1', 'Speaker 2', 'Speaker 3']);
+      const refused = (fn) => {
+        try {
+          fn();
+          return null;
+        } catch (err) {
+          return err;
+        }
+      };
+      check(
+        'mergeTarget: undefined, null and \'\' mean not merged',
+        [undefined, null, ''].every((v) => mergeTarget(v, 'Speaker 2', known) === undefined),
+      );
+      check('another label of the meeting is the target', mergeTarget('Speaker 1', 'Speaker 2', known) === 'Speaker 1');
+      const OTHER = 'A speaker can only be merged with another speaker of this meeting.';
+      for (const [why, value] of [['5', 5], ['true', true], ['a list', ['Speaker 1']], ['an object', { speakerId: 'Speaker 1' }], ['an unknown label', 'Speaker 9'], ['a label differing in case', 'speaker 1'], ['a label with a space added', 'Speaker 1 ']]) {
+        const err = refused(() => mergeTarget(value, 'Speaker 2', known));
+        check(`mergeTarget refuses ${why} with MergeRefused`, err instanceof MergeRefused && err instanceof Error && err.message === OTHER, String(err));
+      }
+      const self = refused(() => mergeTarget('Speaker 2', 'Speaker 2', known));
+      check('and itself, with its own reason', self instanceof MergeRefused && self.message === 'A speaker cannot be merged with itself.', String(self));
+
+      const chain = [
+        S('Speaker 1', 'Ann', { segmentCount: 2 }),
+        S('Speaker 2', 'Bo', { sameAs: 'Speaker 1', notParticipant: true, role: 'Clerk' }),
+        S('Speaker 3', 'Cy', { sameAs: 'Speaker 2', evidence: 'said so', evidenceTime: 4 }),
+      ];
+      const chainBefore = JSON.stringify(chain);
+      const flat = byIdOf(flattenMerges(chain));
+      check(
+        'flattenMerges: C -> B -> A is saved as C -> A and B -> A',
+        flat['Speaker 2'].sameAs === 'Speaker 1' && flat['Speaker 3'].sameAs === 'Speaker 1' && !('sameAs' in flat['Speaker 1']),
+        JSON.stringify(flattenMerges(chain)),
+      );
+      check(
+        'a merged entry: name cleared, notParticipant dropped, everything else of its own kept',
+        flat['Speaker 2'].name === null && !('notParticipant' in flat['Speaker 2']) && flat['Speaker 2'].role === 'Clerk' &&
+          flat['Speaker 3'].name === null && flat['Speaker 3'].evidence === 'said so' && flat['Speaker 3'].evidenceTime === 4,
+        JSON.stringify([flat['Speaker 2'], flat['Speaker 3']]),
+      );
+      check('the target is untouched, and so is the list passed in', flat['Speaker 1'] === chain[0] && JSON.stringify(chain) === chainBefore);
+
+      for (const [why, list] of [
+        ['two labels merged with each other', [S('Speaker 1', 'Ann'), S('Speaker 2', null, { sameAs: 'Speaker 3' }), S('Speaker 3', null, { sameAs: 'Speaker 2' })]],
+        ['a circle of three', [S('Speaker 1', null, { sameAs: 'Speaker 2' }), S('Speaker 2', null, { sameAs: 'Speaker 3' }), S('Speaker 3', null, { sameAs: 'Speaker 1' }), S('Speaker 4', 'Di')]],
+        ['a chain that ends in a circle', [S('Speaker 1', 'Ann'), S('Speaker 2', null, { sameAs: 'Speaker 3' }), S('Speaker 3', null, { sameAs: 'Speaker 4' }), S('Speaker 4', null, { sameAs: 'Speaker 3' })]],
+      ]) {
+        const err = refused(() => flattenMerges(list));
+        check(`flattenMerges refuses ${why} with MergeRefused`, err instanceof MergeRefused && err.message === 'Speakers cannot be merged in a circle.', String(err));
+        check(`and drafting ignores the same ${why}: every label stays in the roster`, resolveSpeakers(list).length === list.length);
+      }
+
+      // Only a hand-edited file holds these.
+      const unknown = flattenMerges([S('Speaker 1', 'Ann'), S('Speaker 2', 'Video', { sameAs: 'Speaker 9', notParticipant: true, segmentCount: 3 })]);
+      check(
+        'a saved sameAs naming no label of the list is dropped; the voice keeps notParticipant, its name and the rest',
+        !('sameAs' in unknown[1]) && unknown[1].notParticipant === true && unknown[1].name === 'Video' && unknown[1].segmentCount === 3,
+        JSON.stringify(unknown[1]),
+      );
+      const selfSaved = [S('Speaker 1', 'Ann'), S('Speaker 2', 'Bo', { sameAs: 'Speaker 2' }), S('Speaker 3', 'Cy', { sameAs: 'Speaker 2' })];
+      const fs2 = flattenMerges(selfSaved);
+      check(
+        'a saved merge with itself counts as unmerged: no 400, its sameAs dropped, its name kept',
+        !('sameAs' in fs2[1]) && fs2[1].name === 'Bo',
+        JSON.stringify(fs2[1]),
+      );
+      check('and another label can be merged into it', fs2[2].sameAs === 'Speaker 2' && fs2[2].name === null, JSON.stringify(fs2[2]));
+      const plain = [S('Speaker 1', 'Ann', { sameAs: null }), S('Speaker 2', 'Bo', { sameAs: '' }), S('Speaker 3', 'Cy')];
+      const nulls = flattenMerges(plain);
+      check(
+        'sameAs null or \'\' is saved as no sameAs key; an entry without one is the very same object',
+        !('sameAs' in nulls[0]) && !('sameAs' in nulls[1]) && nulls[0].name === 'Ann' && nulls[1].name === 'Bo' && nulls[2] === plain[2],
+        JSON.stringify(nulls),
+      );
+
+      // B's own sameAs is broken (names no label); C -> B. Confirming and
+      // drafting must agree that B is a voice of its own and C is B.
+      const broken = [
+        S('Speaker 1', 'Ann', { segmentCount: 1 }),
+        S('Speaker 2', 'Bo', { sameAs: 'Speaker 9', segmentCount: 2 }),
+        S('Speaker 3', 'Cy', { sameAs: 'Speaker 2', segmentCount: 4 }),
+      ];
+      const savedList = flattenMerges(broken);
+      const unmergedOnSave = savedList.filter((s) => !s.sameAs).map((s) => s.speakerId).join();
+      const roster = resolveSpeakers(broken);
+      check(
+        'a broken sameAs on B, and C -> B: flattenMerges saves B unmerged and C -> B',
+        unmergedOnSave === 'Speaker 1,Speaker 2' && savedList[2].sameAs === 'Speaker 2',
+        JSON.stringify(savedList.map((s) => [s.speakerId, s.sameAs ?? null])),
+      );
+      check(
+        'and resolveSpeakers drafts the same: B in the roster with C\'s contributions, C gone',
+        roster.map((s) => s.speakerId).join() === unmergedOnSave && byIdOf(roster)['Speaker 2'].segmentCount === 6,
+        roster.map((s) => `${s.speakerId}:${s.segmentCount}`).join(' '),
+      );
+      check(
+        'C\'s lines are under B\'s name, before and after saving',
+        applySpeakerNames([seg('Speaker 3', 0, 1)], broken)[0].speaker === 'Bo' && applySpeakerNames([seg('Speaker 3', 0, 1)], savedList)[0].speaker === 'Bo',
+      );
+      check(
+        'the saved list drafts exactly as the list it was saved from',
+        JSON.stringify(resolveSpeakers(savedList).map((s) => [s.speakerId, s.segmentCount, s.name])) === JSON.stringify(roster.map((s) => [s.speakerId, s.segmentCount, s.name])),
+      );
+    }
     {
       // Confirmed before #19: no sameAs, no notParticipant.
-      const old = [S('Speaker 1', 'Raymond Pun', { segmentCount: 3, role: 'Chair' }), S('Speaker 2', null, { segmentCount: 2 })];
+      const old = [S('Speaker 1', 'Chan Tai Man', { segmentCount: 3, role: 'Chair' }), S('Speaker 2', null, { segmentCount: 2 })];
       check('a list nobody merged comes back as the very same array', resolveSpeakers(old) === old);
-      const unset = [S('Speaker 1', 'Raymond Pun', { sameAs: null }), S('Speaker 2', null, { sameAs: '' })];
+      const unset = [S('Speaker 1', 'Chan Tai Man', { sameAs: null }), S('Speaker 2', null, { sameAs: '' })];
       check('sameAs null or empty is not a merge', resolveSpeakers(unset) === unset);
       const transcript = [seg('Speaker 1', 0, 3), seg('Speaker 2', 5, 8), seg('Speaker 3', 9, 10)];
       // What applySpeakerNames did before #19.
@@ -1582,17 +1737,17 @@ try {
     const rosterOf = (prompt) => (prompt.split('SPEAKER ROSTER\n')[1] ?? '').split('\nUse real names')[0].split('\n');
     {
       const speakers = [
-        S('Speaker 1', 'Raymond Pun', { role: 'Chair', segmentCount: 1 }),
+        S('Speaker 1', 'Chan Tai Man', { role: 'Chair', segmentCount: 1 }),
         S('Speaker 2', 'Cheryl Lau'),
         S('Speaker 3', null, { sameAs: 'Speaker 1' }),
         S('Speaker 4', 'Safety video', { notParticipant: true, confidence: 'low' }),
         S('Speaker 5', null, { notParticipant: true }),
       ];
       const { prompt, minutes } = await draftPrompt(speakers);
-      check('draft-minutes: the merged label\'s line is under the target\'s name', prompt.includes('[10.0s] Raymond Pun: second voice of the chair') && !prompt.includes('Speaker 3:') && !prompt.includes('Speaker 3 ='), prompt.match(/\[10\.0s\][^\n]*/)?.[0]);
+      check('draft-minutes: the merged label\'s line is under the target\'s name', prompt.includes('[10.0s] Chan Tai Man: second voice of the chair') && !prompt.includes('Speaker 3:') && !prompt.includes('Speaker 3 ='), prompt.match(/\[10\.0s\][^\n]*/)?.[0]);
       check(
         'the roster lists the target only, and each not-participant as one',
-        rosterOf(prompt).join('|') === '  Speaker 1 = Raymond Pun (Chair)|  Speaker 2 = Cheryl Lau|  Speaker 4 = Safety video -- NOT A PARTICIPANT|  Speaker 5 = NOT A PARTICIPANT',
+        rosterOf(prompt).join('|') === '  Speaker 1 = Chan Tai Man (Chair)|  Speaker 2 = Cheryl Lau|  Speaker 4 = Safety video -- NOT A PARTICIPANT|  Speaker 5 = NOT A PARTICIPANT',
         rosterOf(prompt).join('|'),
       );
       check('a not-participant\'s lines are under its description, or its label', prompt.includes('[15.0s] Safety video: this video explains') && prompt.includes('[20.0s] Speaker 5: more from the floor'));
@@ -1606,7 +1761,7 @@ try {
       );
       const flags = minutes.flaggedForReview.join(' | ');
       check('no review flag for the merged label or either not-participant', !/Speaker 3|Speaker 4|Speaker 5|Safety video/.test(flags), flags || 'no flags');
-      check('the fallback present lists named participants only', minutes.present.join() === 'Raymond Pun,Cheryl Lau', minutes.present.join());
+      check('the fallback present lists named participants only', minutes.present.join() === 'Chan Tai Man,Cheryl Lau', minutes.present.join());
 
       // Handed the raw list rather than the resolved one, draftMinutes resolves it itself.
       const calls = stub([MODEL_MINUTES]);
@@ -1615,9 +1770,61 @@ try {
       const rawPrompt = calls[0].parts.map((p) => p.text ?? '').join('');
       check('given the unresolved list, draftMinutes sends the same prompt and flags no merged label', rawPrompt === prompt && !/Speaker 3/.test(raw.flaggedForReview.join(' ')));
     }
+    // --- The price of drafting again: what a redraft or Try again from drafting
+    // is offered is what its draft-minutes call reserves, at every attempt.
+    {
+      const { worstCaseToFinish } = await import('../dist/estimate.js');
+      const { MAX_ATTEMPTS } = await import('../dist/gemini.js');
+      const spend = await import('../dist/spend.js');
+      const { Ledger, fileLedgerStorage } = await import('../dist/ledger.js');
+      const ledgerDir = fs.mkdtempSync(path.join(DATA, 'ledger-who-'));
+      const L = new Ledger({ storage: fileLedgerStorage(ledgerDir), limits: () => ({ meetingUsd: 100, monthUsd: 100, dayUsd: 100 }) });
+      const reserved = [];
+      const reserve = L.reserve.bind(L);
+      L.reserve = (request) => {
+        reserved.push(request);
+        return reserve(request);
+      };
+      spend.__setLedgerForTests(L);
+      try {
+        // A merged label and two not-participants: the roster the call is
+        // sent differs from the saved list.
+        const speakers = [
+          S('Speaker 1', 'Chan Tai Man', { role: 'Chair', segmentCount: 1 }),
+          S('Speaker 2', 'Cheryl Lau'),
+          S('Speaker 3', null, { sameAs: 'Speaker 1' }),
+          S('Speaker 4', 'Safety video', { notParticipant: true, confidence: 'low' }),
+          S('Speaker 5', null, { notParticipant: true }),
+        ];
+        const at = L.now();
+        // As runDrafting calls it.
+        const { error, requests } = await withSdk(
+          () => sdkOk(JSON.stringify(MODEL_MINUTES)),
+          () => draftMinutes(meta, applySpeakerNames(transcript, speakers), resolveSpeakers(speakers)),
+        );
+        const nano = reserved.map((r) => r.nano);
+        const offered = worstCaseToFinish('drafting', meta, 0, { transcript, speakers }, at);
+        check(
+          'the drafting ceiling for a merged label and not-participants is the draft-minutes reservation, at every attempt',
+          !error && requests.length === 1 && nano.length === 1 && offered === nano[0] * MAX_ATTEMPTS,
+          `${String(error ?? '')} ${requests.length} request(s); offered ${offered}, reserved ${nano.join(',')} x ${MAX_ATTEMPTS}`,
+        );
+        // The same list with nothing merged and nobody marked: a different
+        // roster, so a different price; the ceiling is worked out from the one
+        // actually sent, not the saved list.
+        const plain = speakers.map(({ sameAs: _s, notParticipant: _n, ...s }) => s);
+        check(
+          'and it differs from the ceiling for the same list with nothing merged or marked',
+          worstCaseToFinish('drafting', meta, 0, { transcript, speakers: plain }, at) !== offered,
+        );
+      } finally {
+        spend.__setLedgerForTests(undefined);
+        blockModelCalls();
+      }
+    }
     {
       // Confirmed before #19.
-      const old = [S('Speaker 1', 'Raymond Pun', { role: 'Chair' }), S('Speaker 2', 'Cheryl Lau', { confidence: 'medium' }), S('Speaker 3', null), S('Speaker 4', null), S('Speaker 5', 'Ann Ho')];
+      const old =[S('Speaker 1', 'Chan Tai Man', { role: 'Chair' }), S('Speaker 2', 'Cheryl Lau', { confidence: 'medium' }), S('Speaker 3', null), S('Speaker 4', null), S('Speaker 5', 'Ann Ho')];
       const { prompt } = await draftPrompt(old);
       check('an old-format list: no NOT A PARTICIPANT anywhere in the prompt', !/NOT A PARTICIPANT/.test(prompt));
       // What runDrafting sent before #19: names applied by the old rule, the raw list as the roster.
@@ -1633,34 +1840,34 @@ try {
     {
       const model = (extra) => ({ items: [], flaggedForReview: [], present: [], ...extra });
       const roster = [
-        S('Speaker 1', 'Raymond Pun'),
+        S('Speaker 1', 'Chan Tai Man'),
         S('Speaker 2', 'Video clip', { notParticipant: true, confidence: 'low', evidence: 'maybe' }),
         S('Speaker 3', null, { notParticipant: true }),
       ];
-      const out = backfill(model({ present: ['Raymond Pun', 'Video clip'], inAttendance: ['Video clip', 'Clerk'] }), meta, roster);
-      check('backfill: a not-participant\'s name is taken out of present', out.present.join() === 'Raymond Pun', out.present.join());
+      const out = backfill(model({ present: ['Chan Tai Man', 'Video clip'], inAttendance: ['Video clip', 'Clerk'] }), meta, roster);
+      check('backfill: a not-participant\'s name is taken out of present', out.present.join() === 'Chan Tai Man', out.present.join());
       check('and out of inAttendance', out.inAttendance.join() === 'Clerk', out.inAttendance.join());
       check('no "never identified" or "inferred" flag for a not-participant', out.flaggedForReview.length === 0, out.flaggedForReview.join(' | '));
       const onlyVideo = backfill(model({ present: ['Video clip'] }), meta, roster);
-      check('present that held only the not-participant falls back to the named participants', onlyVideo.present.join() === 'Raymond Pun', onlyVideo.present.join());
+      check('present that held only the not-participant falls back to the named participants', onlyVideo.present.join() === 'Chan Tai Man', onlyVideo.present.join());
       const fallback = backfill(model({ present: [] }), meta, roster);
-      check('the fallback present leaves not-participants out', fallback.present.join() === 'Raymond Pun', fallback.present.join());
+      check('the fallback present leaves not-participants out', fallback.present.join() === 'Chan Tai Man', fallback.present.join());
       const shared = backfill(
-        model({ present: ['Pat Lee', 'Raymond Pun'], inAttendance: ['Pat Lee'] }),
+        model({ present: ['Pat Lee', 'Chan Tai Man'], inAttendance: ['Pat Lee'] }),
         meta,
-        [S('Speaker 1', 'Raymond Pun'), S('Speaker 2', 'Pat Lee'), S('Speaker 3', 'Pat Lee', { notParticipant: true })],
+        [S('Speaker 1', 'Chan Tai Man'), S('Speaker 2', 'Pat Lee'), S('Speaker 3', 'Pat Lee', { notParticipant: true })],
       );
-      check('a name a participant also has is kept, in both lists', shared.present.join() === 'Pat Lee,Raymond Pun' && shared.inAttendance.join() === 'Pat Lee', `${shared.present.join()} / ${shared.inAttendance.join()}`);
-      const near = backfill(model({ present: ['Raymond Pun', 'video clip', 'Video clip (shown)'] }), meta, roster);
-      check('only an exact match is taken out', near.present.join() === 'Raymond Pun,video clip,Video clip (shown)', near.present.join());
-      const noAttendance = backfill(model({ present: ['Raymond Pun'] }), meta, roster);
+      check('a name a participant also has is kept, in both lists', shared.present.join() === 'Pat Lee,Chan Tai Man' && shared.inAttendance.join() === 'Pat Lee', `${shared.present.join()} / ${shared.inAttendance.join()}`);
+      const near = backfill(model({ present: ['Chan Tai Man', 'video clip', 'Video clip (shown)'] }), meta, roster);
+      check('only an exact match is taken out', near.present.join() === 'Chan Tai Man,video clip,Video clip (shown)', near.present.join());
+      const noAttendance = backfill(model({ present: ['Chan Tai Man'] }), meta, roster);
       check('inAttendance missing from the model\'s answer is still []', Array.isArray(noAttendance.inAttendance) && noAttendance.inAttendance.length === 0);
-      const merged = backfill(model({ present: ['Raymond Pun'] }), meta, resolveSpeakers([S('Speaker 1', 'Raymond Pun'), S('Speaker 2', null, { sameAs: 'Speaker 1' })]));
+      const merged = backfill(model({ present: ['Chan Tai Man'] }), meta, resolveSpeakers([S('Speaker 1', 'Chan Tai Man'), S('Speaker 2', null, { sameAs: 'Speaker 1' })]));
       check('no flag for a merged label (the resolved roster no longer has it)', merged.flaggedForReview.length === 0, merged.flaggedForReview.join(' | '));
-      const participants = backfill(model({ present: [] }), meta, [S('Speaker 1', 'Raymond Pun', { confidence: 'medium' }), S('Speaker 2', null, { segmentCount: 4 })]);
+      const participants = backfill(model({ present: [] }), meta, [S('Speaker 1', 'Chan Tai Man', { confidence: 'medium' }), S('Speaker 2', null, { segmentCount: 4 })]);
       check(
         'participants are flagged as before: unnamed and less than high confidence',
-        participants.flaggedForReview.some((f) => /^Speaker 2 was never identified \(4 contributions\)/.test(f)) && participants.flaggedForReview.some((f) => /"Raymond Pun" was inferred with medium confidence/.test(f)),
+        participants.flaggedForReview.some((f) => /^Speaker 2 was never identified \(4 contributions\)/.test(f)) && participants.flaggedForReview.some((f) => /"Chan Tai Man" was inferred with medium confidence/.test(f)),
         participants.flaggedForReview.join(' | '),
       );
     }
