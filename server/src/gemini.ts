@@ -115,7 +115,6 @@ const RETRYABLE_CODES = new Set([
   'EAI_AGAIN',
   'UND_ERR_SOCKET',
   'UND_ERR_CONNECT_TIMEOUT',
-  'UND_ERR_BODY_TIMEOUT',
 ]);
 
 /**
@@ -123,10 +122,14 @@ const RETRYABLE_CODES = new Set([
  *
  * ENOTFOUND is a host name that does not exist: a mistyped
  * GOOGLE_CLOUD_LOCATION fails the same way every time. An abort is ours or the
- * caller's, not the network's. UND_ERR_HEADERS_TIMEOUT: we set no request
- * timeout, so that is undici's own five minutes without an answer. Google may
- * still be working on, and billing, that request, and the same request again
- * would likely take as long at the same cost, up to four times over.
+ * caller's, not the network's.
+ *
+ * The two undici timeouts: we set no request timeout, so each is undici's own
+ * five minutes of silence. UND_ERR_HEADERS_TIMEOUT is five minutes without an
+ * answer: Google may still be working on, and billing, that request.
+ * UND_ERR_BODY_TIMEOUT comes after the 200 headers, so Google has answered and
+ * billed it. Either way the same request again would likely take as long at
+ * the same cost, up to four times over.
  *
  * A code in neither set (gaxios's 'TimeoutError' when the sign-in token fetch
  * times out, say) is left to the message check, as before codes were read.
@@ -134,6 +137,7 @@ const RETRYABLE_CODES = new Set([
 const NEVER_RETRY_CODES = new Set([
   'ENOTFOUND',
   'UND_ERR_HEADERS_TIMEOUT',
+  'UND_ERR_BODY_TIMEOUT',
   'ABORT_ERR',
   'AbortError',
 ]);
