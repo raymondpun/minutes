@@ -763,15 +763,19 @@ export async function restoreMeeting(meetingId: string, dir: string): Promise<nu
 
 /* ---------------------------------------------------- guarded objects --- */
 
-/** An object and the generation it was read at, or null if there is none. */
+/**
+ * An object and the generation it was read at, or null if there is none.
+ * `updated` is when that generation was written, as the bucket gives it.
+ */
 export async function readVersioned(
   objectName: string,
-): Promise<{ text: string; version: string } | null> {
+): Promise<{ text: string; version: string; updated?: string } | null> {
   if (!config.gcsBucket) throw new Error('GCS_BUCKET is not configured');
   const file = conditionalClient().bucket(config.gcsBucket).file(objectName);
   let generation: unknown;
+  let updated: unknown;
   try {
-    [{ generation }] = await file.getMetadata();
+    [{ generation, updated }] = await file.getMetadata();
   } catch (err) {
     if ((err as { code?: unknown }).code === 404) return null;
     throw err;
@@ -782,7 +786,11 @@ export async function readVersioned(
   // Downloaded after the generation was read, so it is that version or newer.
   // Newer makes the guarded write below fail and be redone, which is safe.
   const [contents] = await file.download();
-  return { text: contents.toString('utf8'), version: String(generation) };
+  return {
+    text: contents.toString('utf8'),
+    version: String(generation),
+    ...(typeof updated === 'string' ? { updated } : {}),
+  };
 }
 
 /**

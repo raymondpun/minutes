@@ -285,6 +285,14 @@ export const abandonedUpload = (hours: number) =>
   `This upload was left unfinished for over ${hours} hours, so the part received was removed. ` +
   'Choose the same file again to upload it.';
 
+/**
+ * How long after a meeting's local record is written its archive can land:
+ * archive() queues per meeting and retries for a few seconds, each attempt a
+ * read and a guarded write of up to 15 seconds. An archived record written
+ * later than this after the local one was written by someone else.
+ */
+const ARCHIVE_LAG_MS = 10 * 60_000;
+
 /** Whether `file` was last written before `cutoff` (ms). A missing file is not. */
 async function writtenBefore(file: string, cutoff: number): Promise<boolean> {
   try {
@@ -694,6 +702,9 @@ export function registerUploadRoutes(app: Express, deps: UploadDeps): Uploads {
 
     if (meta.status === 'setup' || (meta.status === 'failed' && meta.failedStage === 'converting')) {
       if (!(await writtenBefore(store.uploadPath(id), cutoff))) return [];
+      // startAgain removes the bucket's recording and the archive below
+      // replaces its record: only if no other instance has moved on since.
+      if (!(await archivedCopyAllows(id, meta, { required: false }))) return [];
       await store.deleteUpload(id);
       console.log(`[sweep] removed the abandoned upload of ${id}`);
       await startAgain(id, abandonedUpload(hours));
@@ -706,6 +717,7 @@ export function registerUploadRoutes(app: Express, deps: UploadDeps): Uploads {
       // removed on the strength of the bucket's copy being the same audio:
       // processing then fetches it from there.
       if (!gcs.enabled() || !(await writtenBefore(store.pcmPath(id), cutoff))) return [];
+      if (!(await archivedCopyAllows(id, meta, { required: true }))) return [];
       const bytes = await store.pcmSize(id);
       const kept = await gcs.audioMatchesFile(id, store.pcmPath(id), bytes).catch((err) => {
         console.warn(`[sweep] could not compare the archived audio of ${id}; keeping it here:`, err);
@@ -717,6 +729,39 @@ export function registerUploadRoutes(app: Express, deps: UploadDeps): Uploads {
       return [`${id}/audio.pcm`];
     }
     return [];
+  }
+
+  /**
+   * Whether the bucket's record of the meeting lets the sweep act on this
+   * instance's copy, which is never fetched again once on disk: another
+   * instance may have taken the meeting on since, and the leases this copy
+   * holds say nothing of that. Without a bucket there is no other copy.
+   *
+   * The archived record must be absent (unless `required`), or agree with this
+   * copy -- the same status, stage, run and consent -- with no lease held
+   * elsewhere, and not written after this copy. This instance's own archive
+   * of it lands a little after the local write; ARCHIVE_LAG_MS allows for
+   * that. Throws if the bucket cannot say; the sweep then leaves the meeting.
+   */
+  async function archivedCopyAllows(
+    id: string,
+    mine: MeetingMeta,
+    { required }: { required: boolean },
+  ): Promise<boolean> {
+    if (!gcs.enabled()) return true;
+    const stored = await gcs.readVersioned(`meetings/${id}/meta.json`);
+    if (!stored) return !required;
+    const theirs = JSON.parse(stored.text) as MeetingMeta;
+    const agrees =
+      theirs.status === mine.status &&
+      theirs.failedStage === mine.failedStage &&
+      theirs.runId === mine.runId &&
+      Boolean(theirs.consentedAt) === Boolean(mine.consentedAt);
+    if (!agrees || deps.leaseHeld(theirs)) return false;
+    // An object without an update time is taken as newer: nothing says not.
+    const archivedAt = Date.parse(stored.updated ?? '');
+    const writtenHere = (await fsp.stat(store.metaPath(id))).mtimeMs;
+    return archivedAt <= writtenHere + ARCHIVE_LAG_MS;
   }
 
   latestSweep = sweep;

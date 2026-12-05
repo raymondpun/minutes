@@ -3311,10 +3311,13 @@ process.stdout.write(JSON.stringify(out));
       createReadStream: proto.createReadStream,
       getFiles: GcsBucket.prototype.getFiles,
     };
+    /** When each object was last written, as the real metadata's updated. */
+    const writtenAt = new Map();
     const stored = (name, sent) => {
       const contents = onStore ? onStore(name, sent) : sent;
       bucket.set(name, contents);
       generations.set(name, generation(name) + 1);
+      writtenAt.set(name, new Date().toISOString());
       let status;
       if (name.endsWith('/meta.json')) {
         try {
@@ -3361,6 +3364,7 @@ process.stdout.write(JSON.stringify(out));
         return [{
           size: contents.length,
           generation: String(generation(this.name)),
+          updated: writtenAt.get(this.name),
           ...(noMd5 ? {} : { md5Hash: createHash('md5').update(contents).digest('base64') }),
         }];
       };
@@ -3807,6 +3811,8 @@ process.stdout.write(JSON.stringify(out));
         const staleUploaded = async (bytes = file) => {
           const { id: sid } = await uploaded(bytes);
           age(metaFileOf(sid), pcmOf(sid));
+          // Its archived record, written when this one was, untouched as long.
+          writtenAt.set(metaName(sid), new Date(Date.now() - 25 * 3_600_000).toISOString());
           return sid;
         };
         const kept = (sid) => fs.existsSync(pcmOf(sid)) && metaOf(sid).status === 'uploaded';
