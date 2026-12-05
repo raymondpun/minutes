@@ -718,23 +718,31 @@ export function registerUploadRoutes(app: Express, deps: UploadDeps): Uploads {
       // and staying there: processing then fetches it from there.
       if (!gcs.enabled() || !(await writtenBefore(store.pcmPath(id), cutoff))) return [];
       if (!(await archivedCopyAllows(id, meta, { required: true }))) return [];
-      const bytes = await store.pcmSize(id);
-      const same = await gcs.audioMatchesFile(id, store.pcmPath(id), bytes, { strict: true }).catch((err) => {
-        console.warn(`[sweep] could not compare the archived audio of ${id}; keeping it here:`, err);
-        return false;
-      });
-      if (!same) return [];
+      // Asked once, for both checks below.
+      let archived: gcs.AudioObject | null;
+      try {
+        archived = await gcs.audioObject(id);
+      } catch (err) {
+        console.warn(`[sweep] could not read the archived audio of ${id}; keeping it here:`, err);
+        return [];
+      }
+      if (!archived) return [];
       // The lifecycle rule removes the bucket's copy RETAIN_AUDIO_DAYS after
       // it was written. If that comes before the next sweep could look again,
-      // this one is about to be the only copy.
-      const expires = await gcs.audioExpiresAt(id).catch((err) => {
-        console.warn(`[sweep] could not read when the archived audio of ${id} expires; keeping it here:`, err);
-        return Number.NaN;
-      });
-      if (!(expires > now + hours * 3_600_000)) {
+      // this one is about to be the only copy. Checked first: it costs
+      // nothing, where the comparison reads the whole file.
+      if (!(gcs.audioExpiresAt(archived) > now + hours * 3_600_000)) {
         console.log(`[sweep] keeping the local audio of ${id}: the bucket's copy may expire before long`);
         return [];
       }
+      const bytes = await store.pcmSize(id);
+      const same = await gcs
+        .audioMatchesFile(id, store.pcmPath(id), bytes, { strict: true, object: archived })
+        .catch((err) => {
+          console.warn(`[sweep] could not compare the archived audio of ${id}; keeping it here:`, err);
+          return false;
+        });
+      if (!same) return [];
       await store.deletePcm(id);
       console.log(`[sweep] removed the local audio of ${id}, unconfirmed for over ${hours} hours; the bucket has it`);
       return [`${id}/audio.pcm`];

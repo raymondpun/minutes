@@ -367,21 +367,19 @@ export async function deleteTranscriptPieces(meetingId: string): Promise<void> {
  * `strict`: only the MD5 confirms it, and an object without one is not
  * confirmed. For deciding whether the local copy may be removed, where a
  * wrong yes loses the recording rather than costing an upload.
+ *
+ * `object`: the audio's metadata as audioObject already read it, for a caller
+ * that needs it for more than this, so the bucket is not asked twice.
  */
 export async function audioMatchesFile(
   meetingId: string,
   pcmPath: string,
   totalBytes: number,
-  { strict = false }: { strict?: boolean } = {},
+  { strict = false, object }: { strict?: boolean; object?: AudioObject | null } = {},
 ): Promise<boolean> {
   if (!config.gcsBucket) return false;
-  let metadata: { size?: unknown; md5Hash?: unknown };
-  try {
-    [metadata] = await client().bucket(config.gcsBucket).file(`meetings/${meetingId}/audio.wav`).getMetadata();
-  } catch (err) {
-    if ((err as { code?: unknown }).code === 404) return false;
-    throw err;
-  }
+  const metadata = object === undefined ? await audioObject(meetingId) : object;
+  if (!metadata) return false;
   if (Number(metadata.size) !== totalBytes + WAV_HEADER_BYTES) return false;
   if (typeof metadata.md5Hash !== 'string') return !strict;
   const hash = crypto.createHash('md5').update(wavHeader(totalBytes));
@@ -393,19 +391,39 @@ export async function audioMatchesFile(
   return hash.digest('base64') === metadata.md5Hash;
 }
 
+/** What the bucket says of a meeting's audio.wav, as the checks here need it. */
+export interface AudioObject {
+  size?: unknown;
+  md5Hash?: unknown;
+  timeCreated?: unknown;
+}
+
+/**
+ * The metadata of a meeting's audio.wav in the bucket; null when there is no
+ * such object. Throws if the bucket cannot say.
+ */
+export async function audioObject(meetingId: string): Promise<AudioObject | null> {
+  if (!config.gcsBucket) throw new Error('GCS_BUCKET is not configured');
+  try {
+    const [metadata] = await client()
+      .bucket(config.gcsBucket)
+      .file(`meetings/${meetingId}/audio.wav`)
+      .getMetadata();
+    return metadata;
+  } catch (err) {
+    if ((err as { code?: unknown }).code === 404) return null;
+    throw err;
+  }
+}
+
 /**
  * When the bucket's lifecycle rule may remove the recording (ms): its
  * creation plus RETAIN_AUDIO_DAYS. Infinity when it is kept forever, NaN when
- * the object gives no creation time. Throws if there is no recording.
+ * the object gives no creation time.
  */
-export async function audioExpiresAt(meetingId: string): Promise<number> {
-  if (!config.gcsBucket) throw new Error('GCS_BUCKET is not configured');
-  const [metadata] = await client()
-    .bucket(config.gcsBucket)
-    .file(`meetings/${meetingId}/audio.wav`)
-    .getMetadata();
+export function audioExpiresAt(object: AudioObject): number {
   if (!Number.isFinite(config.retainAudioDays)) return Number.POSITIVE_INFINITY;
-  return Date.parse(String(metadata?.timeCreated)) + config.retainAudioDays * 86_400_000;
+  return Date.parse(String(object.timeCreated)) + config.retainAudioDays * 86_400_000;
 }
 
 /** Called when retention is off -- the recording should not outlive its purpose. */
