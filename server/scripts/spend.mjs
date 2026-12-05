@@ -3683,6 +3683,96 @@ try {
           `delete ${delR4.status}; local meta ${fs.existsSync(path.join(meetingDir(R4), 'meta.json'))}; ` +
             `bucket ${shortNames(R4) === beforeR4 ? 'intact' : shortNames(R4)}; ${marks(R4)}`,
         );
+        check(
+          'and its answer does not say the meeting was kept: the bucket could not say whether the tombstone landed (#9)',
+          typeof delR4.body?.error === 'string' && !/kept/.test(delR4.body.error) && /could not be deleted just now/.test(delR4.body.error),
+          JSON.stringify(delR4.body),
+        );
+        check(
+          'while a 503 for a tombstone the bucket confirms is not there still says the meeting was kept (#9)',
+          /kept/.test(del6.body?.error ?? '') && /kept/.test(delR1Done?.body?.error ?? ''),
+          `${JSON.stringify(del6.body)}; ${JSON.stringify(delR1Done?.body)}`,
+        );
+
+        // R4b. The tombstone lands but its write reports a failure, and the
+        //      bucket cannot be asked whether it is there.
+        const R4b = '2026-12-05-delnochb';
+        archivedMeeting(R4b, 'UNCHECKED-FOUR-B');
+        await api(base11, 'GET', `/api/meetings/${R4b}`);
+        saveThenFail.add(tombName(R4b));
+        failExists.add(tombName(R4b));
+        let delR4b;
+        try {
+          delR4b = await api(base11, 'DELETE', `/api/meetings/${R4b}`);
+        } finally {
+          saveThenFail.clear();
+          failExists.clear();
+        }
+        const landedR4b = bucket.has(tombName(R4b));
+        check(
+          'a tombstone that landed though its write failed, and cannot be checked: 503 that does not say kept (#9)',
+          delR4b.status === 503 &&
+            landedR4b &&
+            typeof delR4b.body?.error === 'string' &&
+            !/kept/.test(delR4b.body.error) &&
+            /could not be deleted just now/.test(delR4b.body.error) &&
+            !store.deletedOrDeleting(R4b),
+          `delete ${delR4b.status} ${JSON.stringify(delR4b.body)}; tombstone ${landedR4b}; ${marks(R4b)}`,
+        );
+        // Finished, so no later restore finds it half deleted.
+        await api(base11, 'DELETE', `/api/meetings/${R4b}`);
+
+        // R4c. A redraft refused while that delete is tried: what it records
+        //      promises nothing either.
+        const R4c = '2026-12-05-delnochc';
+        seedMeeting(R4c, { status: 'complete' }, fullMeeting);
+        const tombR4c = deferred();
+        let delR4c = null;
+        let refusedR4c = false;
+        let callsR4c = 0;
+        sdk = (req) => {
+          callsR4c++;
+          if (callsR4c === 1) throw new ApiError({ status: 503, message: 'overloaded' });
+          return pipelineSdk()(req);
+        };
+        onBackoff = async () => {
+          onBackoff = null;
+          const n = saveAttempts.length;
+          holdSave.set(tombName(R4c), tombR4c.promise);
+          delR4c = api(base11, 'DELETE', `/api/meetings/${R4c}`);
+          await until(() => triedSaving(n, tombName(R4c)) > 0);
+          refusedR4c = true;
+        };
+        let regenR4c;
+        let delR4cDone = null;
+        try {
+          regenR4c = await api(base11, 'POST', `/api/meetings/${R4c}/minutes/regenerate`);
+          await until(() => refusedR4c, 5_000);
+          await sleep(150);
+          failExists.add(tombName(R4c));
+          holdSave.delete(tombName(R4c));
+          tombR4c.reject(unavailable());
+          delR4cDone = delR4c ? await delR4c : null;
+        } finally {
+          failExists.clear();
+          holdSave.delete(tombName(R4c));
+          onBackoff = null;
+        }
+        await until(() => metaOf(R4c).status !== 'drafting', 3_000);
+        sdk = pipelineSdk();
+        const localR4c = metaOf(R4c);
+        check(
+          'a redraft refused while an unconfirmed delete was tried records STOPPED_FOR_DELETE, which does not say kept (#9)',
+          regenR4c.status === 200 &&
+            delR4cDone?.status === 503 &&
+            !/kept/.test(delR4cDone.body?.error ?? 'kept') &&
+            localR4c.status === 'complete' &&
+            localR4c.error === STOPPED_FOR_DELETE &&
+            !/kept/.test(localR4c.error) &&
+            !store.deletedOrDeleting(R4c),
+          `regenerate ${regenR4c.status}; delete ${delR4cDone?.status} ${JSON.stringify(delR4cDone?.body)}; ` +
+            `here ${localR4c.status} ${JSON.stringify(localR4c.error)}; ${marks(R4c)}`,
+        );
 
         // R5. Two DELETEs of the same meeting at once share one attempt.
         const R5 = '2026-12-05-deltwin1';
@@ -3879,6 +3969,188 @@ try {
           getAsk.status === 200 && getAsk.body?.meta?.id === ASK,
           `GET ${getAsk.status} ${getAsk.body?.meta?.status ?? getAsk.body?.error ?? ''}`,
         );
+
+        /* -- A stage refused while deleting waits for the decision, not the clearing away (#9) -- */
+        /** 'settled' if `p` settles within `ms`, else 'pending'. */
+        const within = (p, ms = 40) => Promise.race([p.then(() => 'settled'), sleep(ms).then(() => 'pending')]);
+        /**
+         * A redraft of `id` whose paid call fails once; during its backoff a
+         * DELETE starts whose tombstone write waits for `tomb`. Resolves once
+         * the retry has been refused and is waiting on the delete.
+         */
+        const redraftRefusedWhileDeleting = async (base, id, tomb) => {
+          let calls = 0;
+          let refused = false;
+          const run = { del: null, delDone: null, regen: null };
+          sdk = (req) => {
+            calls++;
+            if (calls === 1) throw new ApiError({ status: 503, message: 'overloaded' });
+            return pipelineSdk()(req);
+          };
+          onBackoff = async () => {
+            onBackoff = null;
+            const n = saveAttempts.length;
+            holdSave.set(tombName(id), tomb.promise);
+            run.del = api(base, 'DELETE', `/api/meetings/${id}`).then((r) => (run.delDone = r));
+            await until(() => triedSaving(n, tombName(id)) > 0);
+            refused = true;
+          };
+          try {
+            run.regen = await api(base, 'POST', `/api/meetings/${id}/minutes/regenerate`);
+            await until(() => refused, 5_000);
+            await sleep(200);
+          } finally {
+            onBackoff = null;
+          }
+          sdk = pipelineSdk();
+          return run;
+        };
+
+        // R11. One run at a time. The tombstone lands; clearing the meeting's
+        //      objects from the bucket is held. The refused redraft lets go of
+        //      its run slot before that clearing is done.
+        {
+          const F = '2026-12-05-delslot1';
+          const G = '2026-12-05-delslot2';
+          seedMeeting(F, { status: 'complete' }, fullMeeting);
+          seedMeeting(G, { status: 'complete' }, fullMeeting);
+          const tombF = deferred();
+          const clearingF = deferred();
+          let holdClearing = false;
+          let clearingReached = false;
+          const realGetFiles = GcsBucket.prototype.getFiles;
+          GcsBucket.prototype.getFiles = async function (query = {}) {
+            if (holdClearing && query.prefix === `meetings/${F}/`) {
+              clearingReached = true;
+              await clearingF.promise;
+            }
+            return realGetFiles.call(this, query);
+          };
+          config.run.maxConcurrent = 1;
+          let runF = null;
+          let statusWaiting;
+          let slotWaiting;
+          let slotDecided;
+          let delPending;
+          let delF = null;
+          try {
+            runF = await redraftRefusedWhileDeleting(base12, F, tombF);
+            statusWaiting = metaOf(F).status;
+            slotWaiting = await api(base12, 'POST', `/api/meetings/${G}/minutes/regenerate`);
+            holdClearing = true;
+            holdSave.delete(tombName(F));
+            tombF.resolve();
+            await until(() => clearingReached && store.isDeleted(F), 3_000);
+            await sleep(200);
+            delPending = runF.delDone === null;
+            slotDecided = await api(base12, 'POST', `/api/meetings/${G}/minutes/regenerate`);
+          } finally {
+            clearingF.resolve();
+            holdSave.delete(tombName(F));
+            delF = runF?.del ? await runF.del : null;
+            GcsBucket.prototype.getFiles = realGetFiles;
+            config.run.maxConcurrent = DEFAULT_RUN.maxConcurrent;
+          }
+          await until(() => metaOf(G).status === 'complete', 3_000);
+          check(
+            'a redraft refused while deleting holds its run slot while the delete is undecided (#9)',
+            runF?.regen?.status === 200 && statusWaiting === 'drafting' && slotWaiting?.status === 409,
+            `regenerate ${runF?.regen?.status}; status while deleting ${statusWaiting}; another meeting's redraft ${slotWaiting?.status}`,
+          );
+          check(
+            'once the tombstone lands it lets go of the slot without waiting for the bucket to be cleared (#9)',
+            clearingReached && delPending === true && slotDecided?.status === 200,
+            `clearing held ${clearingReached}; delete still answering ${delPending}; ` +
+              `another meeting's redraft ${slotDecided?.status} ${slotDecided?.body?.error ?? ''}`,
+          );
+          check(
+            'and the delete then finishes: 200, nothing of the meeting left here or in the bucket (#9)',
+            delF?.status === 200 && objectsOf(F).length === 0 && !hasLocal(F) && store.isDeleted(F),
+            `delete ${delF?.status}; local ${hasLocal(F)}; left: ${shortNames(F) || 'none'}; ${marks(F)}`,
+          );
+        }
+
+        // R12. The tombstone lands, then the local folder cannot be removed:
+        //      the delete fails after it is decided. The refused redraft still
+        //      ends quietly, its failure neither thrown nor unhandled.
+        {
+          const F2 = '2026-12-05-delrmfl1';
+          seedMeeting(F2, { status: 'complete' }, fullMeeting);
+          const tombF2 = deferred();
+          const realRm = fsp.rm;
+          const folderF2 = path.resolve(meetingDir(F2));
+          let rmRefused = 0;
+          const logged = [];
+          const quietError = console.error;
+          console.error = (...args) => {
+            logged.push(args.map((a) => (a instanceof Error ? a.message : String(a))).join(' '));
+            quietError(...args);
+          };
+          let runF2 = null;
+          let delF2 = null;
+          try {
+            runF2 = await redraftRefusedWhileDeleting(base12, F2, tombF2);
+            fsp.rm = function (target, ...rest) {
+              if (path.resolve(String(target)) === folderF2) {
+                rmRefused++;
+                return Promise.reject(Object.assign(new Error(`EACCES: permission denied, rmdir '${target}'`), { code: 'EACCES' }));
+              }
+              return realRm.call(this, target, ...rest);
+            };
+            holdSave.delete(tombName(F2));
+            tombF2.resolve();
+            delF2 = runF2.del ? await runF2.del : null;
+            await sleep(300);
+          } finally {
+            fsp.rm = realRm;
+            console.error = quietError;
+            holdSave.delete(tombName(F2));
+          }
+          const thrown = logged.filter((l) => l.includes(`run for ${F2} failed`) || l.startsWith('[fatal]') || l.includes(`could not record the failure for ${F2}`));
+          check(
+            'the delete failing after its tombstone landed: the redraft refused meanwhile ends without a throw or an unhandled rejection (#9)',
+            runF2?.regen?.status === 200 && rmRefused > 0 && delF2 !== null && store.isDeleted(F2) && thrown.length === 0,
+            `regenerate ${runF2?.regen?.status}; folder removal refused ${rmRefused}x; delete ${delF2?.status}; ${marks(F2)}; ` +
+              `${thrown.join(' | ') || 'nothing thrown'}`,
+          );
+          // The folder can go now.
+          await api(base12, 'DELETE', `/api/meetings/${F2}`);
+        }
+
+        // R13. store.deletingDecided itself.
+        {
+          const D1 = '2026-12-05-decided1';
+          const D2 = '2026-12-05-decided2';
+          const unmarked = await within(store.deletingDecided(D1));
+          store.markDeleting(D1);
+          const onD1 = store.deletingDecided(D1);
+          const whileDeleting = await within(onD1);
+          store.unmarkDeleting(D1);
+          const afterUnmark = await within(onD1);
+          store.markDeleting(D2);
+          const onD2 = store.deletingDecided(D2);
+          // Given up, and another delete started in the same moment.
+          store.unmarkDeleting(D2);
+          store.markDeleting(D2);
+          const afterRestart = await within(onD2);
+          store.markDeleted(D2);
+          const afterDeleted = await within(onD2);
+          check(
+            'deletingDecided: at once for a meeting not being deleted (#9)',
+            unmarked === 'settled',
+            unmarked,
+          );
+          check(
+            'deletingDecided: pending while deleting, settled when the delete is given up (#9)',
+            whileDeleting === 'pending' && afterUnmark === 'settled',
+            `while deleting ${whileDeleting}; after unmarkDeleting ${afterUnmark}`,
+          );
+          check(
+            'deletingDecided: given up and started again, it waits on until markDeleted (#9)',
+            afterRestart === 'pending' && afterDeleted === 'settled',
+            `after unmark and mark again ${afterRestart}; after markDeleted ${afterDeleted}`,
+          );
+        }
       }
     } finally {
       config.gcsBucket = undefined;

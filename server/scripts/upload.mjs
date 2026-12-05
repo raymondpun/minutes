@@ -3285,6 +3285,8 @@ process.stdout.write(JSON.stringify(out));
     const writes = [];
     const rangeReads = [];
     const downloads = [];
+    /** The name of every object whose metadata was asked for, in order. */
+    const metadataReads = [];
     let failExists = false;
     /** Called on each read of a meta.json's generation; true makes that read fail. */
     let metaReadFails = null;
@@ -3355,6 +3357,7 @@ process.stdout.write(JSON.stringify(out));
         this.metadata = { ...(this.metadata ?? {}), generation: String(generation(this.name)) };
       };
       proto.getMetadata = async function () {
+        metadataReads.push(this.name);
         if (metaReadFails && this.name.endsWith('/meta.json') && metaReadFails(this.name)) {
           throw Object.assign(new Error('storage unavailable'), { code: 503 });
         }
@@ -3830,7 +3833,9 @@ process.stdout.write(JSON.stringify(out));
         const unreadable = await staleUploaded();
         const archivedFirst = bucket.has(audioName(same));
         metadataFails = (n) => n === audioName(unreadable);
+        const readsBefore = metadataReads.length;
         const swept = await sweep();
+        const readsAfter = metadataReads.length;
         metadataFails = null;
         check(
           'a stale uploaded meeting whose audio the bucket has: local audio.pcm removed, still uploaded (#13)',
@@ -3841,6 +3846,12 @@ process.stdout.write(JSON.stringify(out));
         check('the bucket\'s copy the same size with another MD5: kept (#13)', kept(md5Off) && !swept.includes(`${md5Off}/audio.pcm`), shown(md5Off));
         check('the comparison failing: kept (#13)', kept(unreadable) && !swept.includes(`${unreadable}/audio.pcm`), shown(unreadable));
         check('the sweep removed only the confirmed copy (#13)', swept.length === 1, swept.join(',') || 'nothing');
+        const audioReads = (sid) => metadataReads.slice(readsBefore, readsAfter).filter((n) => n === audioName(sid)).length;
+        check(
+          "the sweep asks the bucket for each uploaded meeting's audio.wav metadata once, for both its checks (#13)",
+          [same, sizeOff, md5Off, unreadable].every((sid) => audioReads(sid) === 1),
+          [same, sizeOff, md5Off, unreadable].map((sid) => `${sid.slice(-8)} ${audioReads(sid)}`).join(', '),
+        );
         for (const sid of [sizeOff, md5Off, unreadable]) await api('DELETE', `/api/meetings/${sid}`);
 
         age(metaFileOf(same));
@@ -4041,6 +4052,121 @@ process.stdout.write(JSON.stringify(out));
         check('a finite retention and no creation time on the bucket copy: kept (#13)', unknown.kept, unknown.detail);
         const none = await expiry('0 days', { days: 0 });
         check('RETAIN_AUDIO_DAYS=0: kept (#13)', none.kept, none.detail);
+        // A copy about to expire decides before the comparison, which reads the
+        // whole of the local audio.
+        {
+          const realCreateReadStream = fs.createReadStream;
+          const fileReads = [];
+          fs.createReadStream = function (file, ...rest) {
+            fileReads.push(path.resolve(String(file)));
+            return realCreateReadStream.call(this, file, ...rest);
+          };
+          const readsOf = (sid, from) => fileReads.slice(from).filter((f) => f === path.resolve(pcmOf(sid))).length;
+          let expiring;
+          let sweptExpiring;
+          let expiringReads;
+          let expiringLog;
+          let expiringKept;
+          let expiringShown;
+          let lasting;
+          let sweptLasting;
+          let lastingReads;
+          try {
+            expiring = await staleUploaded();
+            const mark = serverLog.length;
+            const from = fileReads.length;
+            config.retainAudioDays = 1;
+            try {
+              sweptExpiring = await sweep();
+            } finally {
+              config.retainAudioDays = 30;
+            }
+            expiringReads = readsOf(expiring, from);
+            expiringLog = serverLog.slice(mark).filter((l) => l.includes(expiring));
+            expiringKept = kept(expiring);
+            expiringShown = shown(expiring);
+            // The same, with a copy that lasts: the comparison does read it.
+            lasting = await staleUploaded();
+            const fromLasting = fileReads.length;
+            sweptLasting = await sweep();
+            lastingReads = readsOf(lasting, fromLasting);
+          } finally {
+            fs.createReadStream = realCreateReadStream;
+          }
+          check(
+            'a bucket copy about to expire: kept, and the local audio is never read to compare it (#13)',
+            expiringKept &&
+              !sweptExpiring.includes(`${expiring}/audio.pcm`) &&
+              expiringReads === 0 &&
+              !expiringLog.some((l) => /could not compare/.test(l)) &&
+              expiringLog.some((l) => /may expire before long/.test(l)),
+            `${expiringShown}; read ${expiringReads}x; log: ${expiringLog.join(' | ') || 'nothing'}`,
+          );
+          check(
+            'while one that lasts is read to compare it, and removed here (#13)',
+            lastingReads > 0 && sweptLasting.includes(`${lasting}/audio.pcm`) && !fs.existsSync(pcmOf(lasting)),
+            `read ${lastingReads}x; swept ${sweptLasting.join(',') || 'nothing'}; ${shown(lasting)}`,
+          );
+          for (const sid of [expiring, lasting]) await api('DELETE', `/api/meetings/${sid}`);
+        }
+
+        /* -- A removal that leaves the file is not reported as one (#13). -- */
+        {
+          // upload.src a directory with something in it: store.deleteAudio
+          // settles each removal, so this one fails without a word.
+          const stuckSrc = staleSetup('2026-12-05-swpstuck', { updatedHoursAgo: 25 - 2 / 60 });
+          fs.rmSync(srcOf(stuckSrc));
+          fs.mkdirSync(srcOf(stuckSrc));
+          fs.writeFileSync(path.join(srcOf(stuckSrc), 'held'), 'x');
+          age(srcOf(stuckSrc));
+          const markSrc = serverLog.length;
+          let sweptSrc;
+          let srcLeft;
+          try {
+            sweptSrc = await sweep();
+            srcLeft = fs.existsSync(srcOf(stuckSrc));
+          } finally {
+            fs.rmSync(srcOf(stuckSrc), { recursive: true, force: true });
+          }
+          const srcLog = serverLog.slice(markSrc).filter((l) => l.includes(stuckSrc));
+          check(
+            'an abandoned upload.src the sweep could not remove is not in what it reports removed (#13)',
+            !sweptSrc.includes(`${stuckSrc}/upload.src`) && srcLeft && srcLog.some((l) => /could not remove the abandoned upload/.test(l)),
+            `swept ${sweptSrc.join(',') || 'nothing'}; upload.src still here ${srcLeft}; log: ${srcLog.join(' | ') || 'nothing'}`,
+          );
+          await api('DELETE', `/api/meetings/${stuckSrc}`);
+
+          // audio.pcm whose removal reports success and leaves it.
+          const stuckPcm = await staleUploaded();
+          const realRm = fsp.rm;
+          let rmSkipped = 0;
+          fsp.rm = function (file, ...rest) {
+            if (path.resolve(String(file)) === path.resolve(pcmOf(stuckPcm))) {
+              rmSkipped++;
+              return Promise.resolve();
+            }
+            return realRm.call(this, file, ...rest);
+          };
+          const markPcm = serverLog.length;
+          let sweptPcm;
+          try {
+            sweptPcm = await sweep();
+          } finally {
+            fsp.rm = realRm;
+          }
+          const pcmLog = serverLog.slice(markPcm).filter((l) => l.includes(stuckPcm));
+          check(
+            'a local audio.pcm still there after its removal is not in what the sweep reports removed (#13)',
+            rmSkipped > 0 &&
+              !sweptPcm.includes(`${stuckPcm}/audio.pcm`) &&
+              fs.existsSync(pcmOf(stuckPcm)) &&
+              pcmLog.some((l) => /could not remove the local audio/.test(l)) &&
+              !pcmLog.some((l) => /removed the local audio/.test(l)),
+            `removal skipped ${rmSkipped}x; swept ${sweptPcm.join(',') || 'nothing'}; ${shown(stuckPcm)}; log: ${pcmLog.join(' | ') || 'nothing'}`,
+          );
+          await api('DELETE', `/api/meetings/${stuckPcm}`);
+        }
+
         // Last: a sweep told it is a month on finds every other upload here stale.
         const late = await expiry('30 days, swept 29.5 days on', { days: 30, later: 29.5 * 86_400_000 });
         check('RETAIN_AUDIO_DAYS=30, swept 29.5 days after it was written: kept, measured from the sweep\'s now (#13)', late.kept, late.detail);
