@@ -641,6 +641,119 @@ try {
       recovered.requests.length === 2 && recovered.result === 'second time',
       `${recovered.requests.length} call(s), ${recovered.result}`,
     );
+
+    // A dropped connection (#6). @google/genai 1.52 calls the global fetch with
+    // no retry options of its own and rethrows what fetch throws unchanged, so
+    // the error is undici's: a TypeError with no status, "fetch failed" (or
+    // "terminated" if the body was cut off), and the reason only in cause.code.
+    // The first four below are made for real against a socket on this machine;
+    // the rest cannot be made on loopback and copy the shape those have.
+    const listenOnce = (onData) =>
+      new Promise((resolve) => {
+        const server = net.createServer((socket) => socket.once('data', () => onData(socket)));
+        server.listen(0, '127.0.0.1', () => resolve(server));
+      });
+    const realFetchError = async (onData) => {
+      let url;
+      let server;
+      if (onData) {
+        server = await listenOnce(onData);
+        url = `http://127.0.0.1:${server.address().port}/`;
+      } else {
+        // A port nothing is listening on.
+        server = await new Promise((resolve) => {
+          const probe = net.createServer().listen(0, '127.0.0.1', () => resolve(probe));
+        });
+        url = `http://127.0.0.1:${server.address().port}/`;
+        await new Promise((resolve) => server.close(resolve));
+        server = undefined;
+      }
+      try {
+        const response = await fetch(url, { method: 'POST', body: '{}' });
+        await response.json();
+        return new Error(`expected ${url} to fail`);
+      } catch (err) {
+        return err;
+      } finally {
+        server?.close();
+      }
+    };
+    const PARTIAL = 'HTTP/1.1 200 OK\r\ncontent-type: application/json\r\ncontent-length: 1000\r\n\r\n{"candidates":[';
+    const causedBy = (name, message, fields) =>
+      Object.assign(Object.assign(new Error(message), fields), name === 'Error' ? {} : { name });
+    const fetchFailed = (cause, message = 'fetch failed') => new TypeError(message, { cause });
+    const networkErrors = [
+      ['ECONNREFUSED', await realFetchError()],
+      ['ECONNRESET before an answer', await realFetchError((s) => s.resetAndDestroy())],
+      ['UND_ERR_SOCKET, closed before an answer', await realFetchError((s) => s.end())],
+      ['ECONNRESET partway through the body', await realFetchError((s) => {
+        s.write(PARTIAL);
+        setTimeout(() => s.resetAndDestroy(), 20);
+      })],
+      ['ETIMEDOUT on read', fetchFailed(causedBy('Error', 'read ETIMEDOUT', { errno: -110, code: 'ETIMEDOUT', syscall: 'read' }))],
+      ['ETIMEDOUT on connect, every address', fetchFailed(Object.assign(
+        new AggregateError([causedBy('Error', 'connect ETIMEDOUT 142.250.0.1:443', { errno: -110, code: 'ETIMEDOUT', syscall: 'connect' })]),
+        { code: 'ETIMEDOUT' },
+      ))],
+      ['EAI_AGAIN', fetchFailed(causedBy('Error', 'getaddrinfo EAI_AGAIN europe-west4-aiplatform.googleapis.com', { errno: -3001, code: 'EAI_AGAIN', syscall: 'getaddrinfo', hostname: 'europe-west4-aiplatform.googleapis.com' }))],
+      ['UND_ERR_CONNECT_TIMEOUT', fetchFailed(causedBy('ConnectTimeoutError', 'Connect Timeout Error (attempted address: europe-west4-aiplatform.googleapis.com:443, timeout: 10000ms)', { code: 'UND_ERR_CONNECT_TIMEOUT' }))],
+      ['UND_ERR_HEADERS_TIMEOUT', fetchFailed(causedBy('HeadersTimeoutError', 'Headers Timeout Error', { code: 'UND_ERR_HEADERS_TIMEOUT' }))],
+      ['UND_ERR_BODY_TIMEOUT', fetchFailed(causedBy('BodyTimeoutError', 'Body Timeout Error', { code: 'UND_ERR_BODY_TIMEOUT' }), 'terminated')],
+    ];
+    for (const [what, err] of networkErrors) {
+      check(
+        `the ${what} error is shaped as fetch throws it`,
+        err instanceof TypeError && err.status === undefined && /^(?:fetch failed|terminated)$/.test(err.message) && typeof err.cause?.code === 'string',
+        `${err?.constructor?.name}: ${err?.message}, cause ${err?.cause?.code}`,
+      );
+      const run = await withSdk(
+        (_request, i) => {
+          if (i === 0) throw err;
+          return sdkOk('after the network came back');
+        },
+        () => call(),
+      );
+      check(
+        `retried: a dropped connection, ${what}`,
+        run.requests.length === 2 && run.result === 'after the network came back' && run.delays.join() === '2000',
+        `${run.requests.length} call(s), waits ${run.delays.join('/')}ms, ${run.error?.message ?? run.result}`,
+      );
+    }
+    const down = await withSdk(() => {
+      throw networkErrors[1][1];
+    }, () => call());
+    check(
+      'a connection that keeps dropping is tried four times, then fails',
+      down.requests.length === 4 && down.delays.join() === '2000,4000,8000' && /failed after retries/.test(down.error?.message),
+      `${down.requests.length} call(s), waits ${down.delays.join('/')}ms, ${down.error?.message}`,
+    );
+
+    // Not every error without a status is the network's. A host name that does
+    // not exist (a mistyped GOOGLE_CLOUD_LOCATION) will not exist in 2 seconds
+    // either, and each attempt would be charged its whole reservation for a
+    // request that never left this machine.
+    const notFound = fetchFailed(causedBy('Error', 'getaddrinfo ENOTFOUND europe-west99-aiplatform.googleapis.com', { errno: -3008, code: 'ENOTFOUND', syscall: 'getaddrinfo', hostname: 'europe-west99-aiplatform.googleapis.com' }));
+    const typo = await withSdk(() => {
+      throw notFound;
+    }, () => call());
+    check(
+      'not retried: ENOTFOUND, a host name that does not exist',
+      typo.requests.length === 1 && Boolean(typo.error),
+      `${typo.requests.length} call(s)`,
+    );
+    // And a refusal is still final, network errors retried or not.
+    const refused = await withSdk(
+      (_request, i) => {
+        if (i === 0) throw new ApiError({ status: 400, message: '{"error":{"code":400,"message":"Request contains an invalid argument.","status":"INVALID_ARGUMENT"}}' });
+        return sdkOk('should not get here');
+      },
+      () => call(),
+    );
+    check(
+      'not retried: HTTP 400, failed at once',
+      refused.requests.length === 1 && refused.delays.length === 0 && Boolean(refused.error),
+      `${refused.requests.length} call(s), ${refused.error?.message ?? refused.result}`,
+    );
   }
 
   /* ----------------------------------------------- failure and restart --- */
