@@ -730,14 +730,27 @@ export async function restoreIndex(meetingsRoot: string): Promise<number> {
  *
  * Nothing for a deleted meeting, and no folder made for it: the routes then
  * answer as for a meeting that never existed. A meeting deleted on another
- * instance is found by its tombstone, and this instance's copy goes too.
+ * instance is found by its tombstone, and this instance's copy goes too, as do
+ * the objects that instance could not know to keep out of the bucket. Nothing
+ * either while a delete is being tried here: it may yet succeed.
  */
 export async function restoreMeeting(meetingId: string, dir: string): Promise<number> {
   if (!config.gcsBucket) return 0;
-  if (store.deletedOrDeleting(meetingId)) return 0;
+  if (store.isDeleted(meetingId)) {
+    // A folder can be left behind: a restore already writing when the delete
+    // landed, or a removal that failed. It goes now rather than being served.
+    await store.deleteMeeting(meetingId);
+    return 0;
+  }
+  if (store.isDeleting(meetingId)) return 0;
   if (await tombstoned(meetingId)) {
     store.markDeleted(meetingId);
     await store.deleteMeeting(meetingId);
+    // In the background: the request need not wait for the bucket, and the
+    // recording should not wait for the next boot to go.
+    void deleteMeetingObjects(meetingId).catch((err) =>
+      console.warn(`[archive] could not remove the objects of deleted ${meetingId}:`, err),
+    );
     return 0;
   }
   const results = await Promise.all(

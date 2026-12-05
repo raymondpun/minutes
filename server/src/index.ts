@@ -135,7 +135,9 @@ app.get(
     // local list is empty or partial. Waiting is invisible; an empty history
     // is alarming. See the boot block for the promise.
     await indexRestored;
-    res.json(await store.listMeetings());
+    // A deleted meeting whose folder is still going, or came back from a
+    // write that was already under way, is not shown.
+    res.json((await store.listMeetings()).filter((m) => !store.isDeleted(m.id)));
   }),
 );
 
