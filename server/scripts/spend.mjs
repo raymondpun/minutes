@@ -2867,6 +2867,101 @@ try {
         `stale copies archived: ${staleArchived.join(', ') || 'none'}`,
       );
 
+      /* ---- drafting on a cold instance (#5) ---- */
+      // Reported: boot restored only meta.json, so a resumed draft found no
+      // transcript and failed with "the transcript is empty", although the
+      // bucket had it. Each case below starts with nothing here but meta.json.
+      const COLD_TRANSCRIPT = [
+        { start: 0, end: 4, speaker: 'Speaker 1', text: 'COLDFIVE-ALPHA we open the meeting' },
+        { start: 5, end: 9, speaker: 'Speaker 2', text: 'COLDFIVE-BRAVO the budget is late' },
+      ];
+      const coldDraft = (id, status, extra = {}, { bucketMeta = true } = {}) => {
+        stalled(id, { status, runId: `run-${id.slice(-4)}`, ...extra });
+        put(`meetings/${id}/transcript.json`, JSON.stringify(COLD_TRANSCRIPT));
+        put(`meetings/${id}/speakers.json`, JSON.stringify(SPEAKERS));
+        // Only the meeting index here, as after a cold start.
+        seedMeeting(id, stored(id));
+        if (!bucketMeta) {
+          // Never archived: as Cloud Storage sees it, no generation either.
+          bucket.delete(`meetings/${id}/meta.json`);
+          generations.delete(`meetings/${id}/meta.json`);
+        }
+        return requests.length;
+      };
+      const draftedFrom = (n) => requests.slice(n).filter((r) => JSON.stringify(r.contents).includes('COLDFIVE'));
+      const draftText = (n) => draftedFrom(n)[0]?.contents[0].parts[0].text ?? '';
+      const onlyMetaHere = (id) => fs.readdirSync(meetingDir(id)).join();
+
+      // Opened (GET): the bucket and this copy both say drafting, the lease is
+      // another instance's and stale.
+      const D1 = '2026-12-05-colddrf1';
+      sdk = pipelineSdk();
+      const nD1 = coldDraft(D1, 'drafting', stale);
+      const hereD1 = onlyMetaHere(D1);
+      await api(base4, 'GET', `/api/meetings/${D1}`);
+      await until(() => ['complete', 'failed'].includes(stored(D1).status));
+      check(
+        'a draft interrupted on another instance resumes when opened on a cold one (#5)',
+        hereD1 === 'meta.json' &&
+          stored(D1).status === 'complete' &&
+          !stored(D1).error &&
+          callsSince(nD1).join() === 'minutes' &&
+          draftText(nD1).includes('Cheryl Lau: COLDFIVE-BRAVO'),
+        `here before: ${hereD1}; ${stored(D1).status} ${stored(D1).error ?? ''}; calls ${callsSince(nD1).join() || 'none'}`,
+      );
+
+      // No meta.json in the bucket, so nothing is adopted and resumeIfStalled
+      // fetches nothing; and the open's own restore of the transcript fails.
+      // Only runDrafting's restore can bring it.
+      const D2 = '2026-12-05-colddrf2';
+      const nD2 = coldDraft(D2, 'drafting', stale, { bucketMeta: false });
+      failDownloadOnce.add(`meetings/${D2}/transcript.json`);
+      await api(base4, 'GET', `/api/meetings/${D2}`);
+      await until(() => ['complete', 'failed'].includes(metaOf(D2).status));
+      failDownloadOnce.clear();
+      check(
+        'a resumed draft fetches the transcript itself when nothing else did (#5)',
+        metaOf(D2).status === 'complete' &&
+          !metaOf(D2).error &&
+          callsSince(nD2).join() === 'minutes' &&
+          draftText(nD2).includes('Cheryl Lau: COLDFIVE-BRAVO'),
+        `${metaOf(D2).status} ${metaOf(D2).error ?? ''}; calls ${callsSince(nD2).join() || 'none'}`,
+      );
+
+      // Redraft, asked for by a person, on an instance that has not opened it.
+      const D3 = '2026-12-05-colddrf3';
+      const nD3 = coldDraft(D3, 'complete');
+      put(`meetings/${D3}/minutes.json`, JSON.stringify({ minutes: MINUTES, markdown: '# earlier' }));
+      put(`meetings/${D3}/minutes.md`, '# earlier');
+      const r3 = await api(base4, 'POST', `/api/meetings/${D3}/minutes/regenerate`);
+      await until(() => stored(D3).status !== 'drafting' && callsSince(nD3).length > 0);
+      check(
+        'a redraft on a cold instance drafts from the saved transcript and names (#5)',
+        r3.status === 200 &&
+          stored(D3).status === 'complete' &&
+          !stored(D3).error &&
+          callsSince(nD3).join() === 'minutes' &&
+          draftText(nD3).includes('Cheryl Lau: COLDFIVE-BRAVO'),
+        `${r3.status} ${JSON.stringify(r3.body)}; ${stored(D3).status} ${stored(D3).error ?? ''}; calls ${callsSince(nD3).join() || 'none'}`,
+      );
+
+      // Names confirmed on an instance that has not opened the meeting.
+      const D4 = '2026-12-05-colddrf4';
+      const nD4 = coldDraft(D4, 'awaiting_speakers');
+      const r4 = await api(base4, 'PUT', `/api/meetings/${D4}/speakers`, {
+        speakers: [{ speakerId: 'Speaker 2', name: 'Cheryl Lau-Chan' }],
+      });
+      await until(() => ['complete', 'failed'].includes(stored(D4).status));
+      check(
+        'confirming names on a cold instance drafts with them (#5)',
+        r4.status === 200 &&
+          stored(D4).status === 'complete' &&
+          !stored(D4).error &&
+          callsSince(nD4).join() === 'minutes' &&
+          draftText(nD4).includes('Cheryl Lau-Chan: COLDFIVE-BRAVO'),
+        `${r4.status} ${JSON.stringify(r4.body)?.slice(0, 120)}; ${stored(D4).status} ${stored(D4).error ?? ''}; calls ${callsSince(nD4).join() || 'none'}`,
+      );
+
       // meta.json goes up last.
       const L10 = '2026-12-02-archive1';
       seedMeeting(L10, { status: 'complete' }, {
@@ -2908,6 +3003,27 @@ try {
           uploaded.readUInt32LE(40) === 200_000 &&
           !uploaded.subarray(44).includes(9),
         `${uploaded?.length} bytes uploaded of a ${fs.statSync(pcmFile).size}-byte file`,
+      );
+
+      // The case as reported (#5): a cold start, where boot restores only the
+      // meeting index and its stall scan resumes the draft -- nobody opens it.
+      const D5 = '2026-12-05-colddrf5';
+      stalled(D5, { status: 'drafting', runId: 'run-drf5', ...stale });
+      put(`meetings/${D5}/transcript.json`, JSON.stringify(COLD_TRANSCRIPT));
+      put(`meetings/${D5}/speakers.json`, JSON.stringify(SPEAKERS));
+      sdk = pipelineSdk();
+      const nD5 = requests.length;
+      await coldStart();
+      await until(() => ['complete', 'failed'].includes(stored(D5).status));
+      check(
+        'after a cold start the boot scan resumes the draft with the bucket transcript (#5)',
+        stored(D5).status === 'complete' &&
+          !stored(D5).error &&
+          draftedFrom(nD5).length === 1 &&
+          !requests.slice(nD5).some((r) => JSON.stringify(r.contents).includes(`meetings/${D5}/audio`)) &&
+          draftedFrom(nD5).every((r) => stageOfRequest(r) === 'minutes') &&
+          draftText(nD5).includes('Cheryl Lau: COLDFIVE-BRAVO'),
+        `${stored(D5).status} ${stored(D5).error ?? ''}; ${draftedFrom(nD5).map(stageOfRequest).join() || 'no calls'} for this meeting`,
       );
     } finally {
       config.gcsBucket = undefined;
