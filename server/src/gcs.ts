@@ -673,18 +673,39 @@ export async function restoreIndex(meetingsRoot: string): Promise<number> {
   if (!config.gcsBucket) return 0;
 
   // Listed once, not asked per meeting: a deleted meeting is never restored,
-  // so neither listed nor resumed by the boot scan that follows.
+  // so neither listed nor resumed by the boot scan that follows. If that
+  // listing fails, each meeting is asked about instead, rather than restoring
+  // none of them -- or all of them, the deleted ones included.
   const [[files], deleted] = await Promise.all([
     client().bucket(config.gcsBucket).getFiles({ prefix: 'meetings/', matchGlob: '**/meta.json' }),
-    tombstonedIds(),
+    tombstonedIds().catch((err) => {
+      console.warn('[boot] could not list the deleted meetings; asking about each meeting instead:', err);
+      return null;
+    }),
   ]);
+
+  /** Whether the meeting is deleted; undefined if the bucket cannot say. */
+  const isTombstoned = async (meetingId: string): Promise<boolean | undefined> => {
+    if (deleted) return deleted.has(meetingId);
+    try {
+      return await tombstoned(meetingId);
+    } catch (err) {
+      // Left out of this boot's index rather than risk bringing back a
+      // deleted meeting. Opening its link still restores it, once the same
+      // question has an answer.
+      console.warn(`[boot] could not check whether ${meetingId} is deleted; not restoring it now:`, err);
+      return undefined;
+    }
+  };
 
   const results = await Promise.all(
     files.map(async (file) => {
       const match = /^meetings\/([^/]+)\/meta\.json$/.exec(file.name);
       if (!match) return false;
       const meetingId = match[1]!;
-      if (deleted.has(meetingId)) {
+      const gone = await isTombstoned(meetingId);
+      if (gone === undefined) return false;
+      if (gone) {
         store.markDeleted(meetingId);
         // Written after the delete by an instance that could not know of it.
         // Harmless with the tombstone there, but recordings of people should
@@ -699,7 +720,7 @@ export async function restoreIndex(meetingsRoot: string): Promise<number> {
       return download(meetingId, file.name, path.join(meetingsRoot, meetingId, 'meta.json'));
     }),
   );
-  for (const meetingId of deleted) store.markDeleted(meetingId);
+  for (const meetingId of deleted ?? []) store.markDeleted(meetingId);
   return results.filter(Boolean).length;
 }
 
