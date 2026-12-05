@@ -676,14 +676,13 @@ export function registerUploadRoutes(app: Express, deps: UploadDeps): Uploads {
   async function sweep({ now = Date.now(), hours = config.uploadAbandonHours }: SweepOptions = {}) {
     const removed: string[] = [];
     if (!(hours > 0)) return removed;
-    const cutoff = now - hours * 3_600_000;
     for (const seen of await store.listMeetings()) {
       if (seen.source !== 'upload' || !['setup', 'failed', 'uploaded'].includes(seen.status)) continue;
       // Pieces arriving, or a finish being taken: in use, not abandoned.
       if (uploadQueues.has(seen.id)) continue;
       try {
         const files = await oneAtATime(seen.id, () =>
-          deps.whileHeld(seen.id, () => sweepOne(seen.id, cutoff, hours)),
+          deps.whileHeld(seen.id, () => sweepOne(seen.id, now, hours)),
         );
         removed.push(...(files ?? []));
       } catch (err) {
@@ -694,7 +693,8 @@ export function registerUploadRoutes(app: Express, deps: UploadDeps): Uploads {
     return removed;
   }
 
-  async function sweepOne(id: string, cutoff: number, hours: number): Promise<string[]> {
+  async function sweepOne(id: string, now: number, hours: number): Promise<string[]> {
+    const cutoff = now - hours * 3_600_000;
     // Again: the list can be minutes old by the time this meeting's turn comes.
     const meta = await store.readMeta(id);
     if (meta.source !== 'upload' || store.deletedOrDeleting(id) || deps.leaseHeld(meta)) return [];
@@ -714,8 +714,8 @@ export function registerUploadRoutes(app: Express, deps: UploadDeps): Uploads {
 
     if (meta.status === 'uploaded') {
       // The converted audio, waiting for a confirm that never came. Only
-      // removed on the strength of the bucket's copy being the same audio:
-      // processing then fetches it from there.
+      // removed on the strength of the bucket's copy being the same audio,
+      // and staying there: processing then fetches it from there.
       if (!gcs.enabled() || !(await writtenBefore(store.pcmPath(id), cutoff))) return [];
       if (!(await archivedCopyAllows(id, meta, { required: true }))) return [];
       const bytes = await store.pcmSize(id);
@@ -724,6 +724,17 @@ export function registerUploadRoutes(app: Express, deps: UploadDeps): Uploads {
         return false;
       });
       if (!same) return [];
+      // The lifecycle rule removes the bucket's copy RETAIN_AUDIO_DAYS after
+      // it was written. If that comes before the next sweep could look again,
+      // this one is about to be the only copy.
+      const expires = await gcs.audioExpiresAt(id).catch((err) => {
+        console.warn(`[sweep] could not read when the archived audio of ${id} expires; keeping it here:`, err);
+        return Number.NaN;
+      });
+      if (!(expires > now + hours * 3_600_000)) {
+        console.log(`[sweep] keeping the local audio of ${id}: the bucket's copy may expire before long`);
+        return [];
+      }
       await store.deletePcm(id);
       console.log(`[sweep] removed the local audio of ${id}, unconfirmed for over ${hours} hours; the bucket has it`);
       return [`${id}/audio.pcm`];

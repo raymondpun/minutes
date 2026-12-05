@@ -3311,7 +3311,7 @@ process.stdout.write(JSON.stringify(out));
       createReadStream: proto.createReadStream,
       getFiles: GcsBucket.prototype.getFiles,
     };
-    /** When each object was last written, as the real metadata's updated. */
+    /** When each object was last written, as the real metadata's timeCreated and updated. */
     const writtenAt = new Map();
     const stored = (name, sent) => {
       const contents = onStore ? onStore(name, sent) : sent;
@@ -3364,6 +3364,8 @@ process.stdout.write(JSON.stringify(out));
         return [{
           size: contents.length,
           generation: String(generation(this.name)),
+          // Each write is a new generation: created and updated together.
+          timeCreated: writtenAt.get(this.name),
           updated: writtenAt.get(this.name),
           ...(noMd5 ? {} : { md5Hash: createHash('md5').update(contents).digest('base64') }),
         }];

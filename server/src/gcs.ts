@@ -393,6 +393,21 @@ export async function audioMatchesFile(
   return hash.digest('base64') === metadata.md5Hash;
 }
 
+/**
+ * When the bucket's lifecycle rule may remove the recording (ms): its
+ * creation plus RETAIN_AUDIO_DAYS. Infinity when it is kept forever, NaN when
+ * the object gives no creation time. Throws if there is no recording.
+ */
+export async function audioExpiresAt(meetingId: string): Promise<number> {
+  if (!config.gcsBucket) throw new Error('GCS_BUCKET is not configured');
+  const [metadata] = await client()
+    .bucket(config.gcsBucket)
+    .file(`meetings/${meetingId}/audio.wav`)
+    .getMetadata();
+  if (!Number.isFinite(config.retainAudioDays)) return Number.POSITIVE_INFINITY;
+  return Date.parse(String(metadata?.timeCreated)) + config.retainAudioDays * 86_400_000;
+}
+
 /** Called when retention is off -- the recording should not outlive its purpose. */
 export async function deleteAudio(meetingId: string): Promise<void> {
   if (!config.gcsBucket) return;
