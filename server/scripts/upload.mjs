@@ -42,7 +42,7 @@ delete process.env.RETAIN_AUDIO_DAYS;
 process.env.FFMPEG_MEMORY_LIMIT_MB = '0';
 delete process.env.UPLOAD_MIN_FREE_BYTES;
 for (const stage of ['LIVE', 'DIGEST', 'TRANSCRIBE', 'IDENTIFY', 'MINUTES']) delete process.env[`MODEL_${stage}`];
-for (const name of ['UPLOAD_MAX_BYTES', 'UPLOAD_MAX_SECONDS', 'SPEND_LIMIT_MEETING_USD', 'SPEND_LIMIT_MONTH_USD', 'SPEND_LIMIT_DAY_USD']) {
+for (const name of ['UPLOAD_MAX_BYTES', 'UPLOAD_MAX_SECONDS', 'UPLOAD_ABANDON_HOURS', 'SPEND_LIMIT_MEETING_USD', 'SPEND_LIMIT_MONTH_USD', 'SPEND_LIMIT_DAY_USD']) {
   delete process.env[name];
 }
 
@@ -3076,6 +3076,200 @@ process.stdout.write(JSON.stringify(out));
     }
   }
 
+  /* --------------------------------------------- abandoned uploads (#13) --- */
+
+  section('21. An upload left untouched has its files cleared (#13)');
+  {
+    const store = await import('../dist/store.js');
+    const { sweepAbandonedUploads, abandonedUpload } = await import('../dist/upload.js');
+    const HOURS = 24;
+    const metaFileOf = (id) => path.join(meetingDir(id), 'meta.json');
+    /** Last written 25 hours ago: past the 24 the sweep is told. */
+    const age = (...files) => {
+      const then = new Date(Date.now() - (HOURS + 1) * 3_600_000);
+      for (const file of files) fs.utimesSync(file, then, then);
+    };
+    const sweep = (options = {}) => sweepAbandonedUploads({ hours: HOURS, ...options });
+    const has = (file) => fs.existsSync(file);
+    const listedIds = async () => ((await api('GET', '/api/meetings')).body ?? []).map((m) => m.id);
+    /** Part of a file received: status setup, upload.src on disk. */
+    const partial = async () => {
+      const id = await createUpload();
+      const r = await put(id, 0, 6 * 32_000, audioBytes(3));
+      if (r.status !== 200) throw new Error(`partial upload: ${short(r)}`);
+      return id;
+    };
+    /** A meeting as a run or a recording leaves it, written straight to disk. */
+    const seeded = (id, meta, files = {}) => {
+      fs.mkdirSync(meetingDir(id), { recursive: true });
+      fs.writeFileSync(
+        metaFileOf(id),
+        JSON.stringify({
+          id, title: 'Seeded', body: '', location: '', date: '2026-12-05', expectedAttendees: [], apologies: [], agenda: [], pauses: [],
+          createdAt: '2026-12-05T09:00:00.000Z', source: 'upload',
+          upload: { fileName: 'old.m4a', totalBytes: 96_000, receivedBytes: 96_000, durationSeconds: 3 },
+          ...meta,
+        }),
+      );
+      for (const [name, contents] of Object.entries(files)) fs.writeFileSync(path.join(meetingDir(id), name), contents);
+      age(metaFileOf(id), ...Object.keys(files).map((name) => path.join(meetingDir(id), name)));
+      return id;
+    };
+
+    // An upload whose pieces, or finish, are being taken is in use: here a
+    // finish is held at its ffprobe check, inside the upload's queue.
+    {
+      const Q = await createUpload();
+      await sendAll(Q, audioBytes(3));
+      age(metaFileOf(Q), srcOf(Q));
+      setFake({ FAKE_PROBE_MODE: 'hang' });
+      shorten = { from: 30_000, to: 1_000 };
+      const mark = fakeMark();
+      const finishing = api('POST', `/api/meetings/${Q}/upload/finish`);
+      await until(() => fakeSince(mark, 'ffprobe').length > 0, 5_000);
+      const probing = fakeSince(mark, 'ffprobe').length > 0;
+      const swept = await sweep();
+      const fin = await finishing;
+      clearFakes();
+      shorten = null;
+      check(
+        'a stale upload with a finish in its queue is left alone (#13)',
+        probing && !swept.includes(`${Q}/upload.src`) && has(srcOf(Q)) && metaOf(Q).status === 'setup' && metaOf(Q).upload.receivedBytes === 3 * 32_000,
+        `probe running ${probing}; swept ${swept.join(',') || 'nothing'}; finish ${fin.status}; upload.src ${has(srcOf(Q))}; ${metaOf(Q).status}`,
+      );
+      await api('DELETE', `/api/meetings/${Q}`);
+    }
+
+    // Abandoned part way, 25 hours ago.
+    const A = await partial();
+    age(metaFileOf(A), srcOf(A));
+    // A conversion that failed, never tried again.
+    const B = await createUpload();
+    await sendAll(B, audioBytes(3));
+    setFake({ FAKE_FFMPEG_MODE: 'fail' });
+    await api('POST', `/api/meetings/${B}/upload/finish`);
+    await converted(B);
+    clearFakes();
+    const failedB = metaOf(B);
+    age(metaFileOf(B), srcOf(B));
+    // Not long enough, on one side or the other.
+    const fresh = await partial();
+    const oldFile = await partial();
+    age(srcOf(oldFile));
+    const oldMeta = await partial();
+    age(metaFileOf(oldMeta));
+    // Converted, never confirmed, and no bucket to hold a copy.
+    const { id: U } = await uploaded(audioBytes(3));
+    age(metaFileOf(U), pcmOf(U));
+    // Being worked on, or recorded, however long ago it was written.
+    const both = { 'upload.src': audioBytes(1), 'audio.pcm': audioBytes(1) };
+    const busy = [
+      seeded('2026-12-05-sweepcv1', { status: 'converting' }, both),
+      seeded('2026-12-05-sweeprp1', { status: 'replaying', consentedAt: '2026-12-05T09:00:00.000Z' }, both),
+      seeded('2026-12-05-sweeptr1', { status: 'transcribing', consentedAt: '2026-12-05T09:00:00.000Z' }, both),
+      seeded('2026-12-05-sweepid1', { status: 'identifying', consentedAt: '2026-12-05T09:00:00.000Z' }, both),
+      seeded('2026-12-05-sweepdr1', { status: 'drafting', consentedAt: '2026-12-05T09:00:00.000Z' }, both),
+      seeded('2026-12-05-sweepmc1', { status: 'recording', source: 'microphone', upload: undefined }, { 'audio.pcm': audioBytes(1) }),
+    ];
+    // Another instance's run holds it.
+    const leased = seeded(
+      '2026-12-05-sweepls1',
+      { status: 'setup', heartbeatAt: new Date().toISOString(), runOwner: 'another-instance/abcd', upload: { fileName: 'old.m4a', totalBytes: 96_000, receivedBytes: 32_000 } },
+      { 'upload.src': audioBytes(1) },
+    );
+    // Deleted while the sweep goes round: marked, its folder not yet gone.
+    const goner = await partial();
+    age(metaFileOf(goner), srcOf(goner));
+    store.markDeleted(goner);
+
+    const busyBefore = busy.map((id) => fs.readFileSync(metaFileOf(id), 'utf8'));
+    const statusOf = (id) => metaOf(id).status;
+
+    const off = await sweep({ hours: 0 });
+    check(
+      'UPLOAD_ABANDON_HOURS=0: the sweep removes nothing (#13)',
+      off.length === 0 && has(srcOf(A)) && has(srcOf(B)) && has(pcmOf(U)) && statusOf(A) === 'setup' && metaOf(A).upload.receivedBytes === 3 * 32_000,
+      `removed ${off.join(',') || 'nothing'}; ${statusOf(A)} ${metaOf(A).upload.receivedBytes}`,
+    );
+
+    const swept = await sweep();
+    const removed = new Set(swept);
+    const snapA = await api('GET', `/api/meetings/${A}`);
+    const listed = await listedIds();
+    check(
+      'a stale setup upload: upload.src gone, back to setup with nothing received and why (#13)',
+      removed.has(`${A}/upload.src`) &&
+        !has(srcOf(A)) &&
+        snapA.status === 200 &&
+        snapA.body.meta.status === 'setup' &&
+        snapA.body.meta.upload.receivedBytes === 0 &&
+        snapA.body.meta.error === abandonedUpload(HOURS) &&
+        listed.includes(A),
+      `removed ${swept.join(',') || 'nothing'}; ${short(snapA)}; listed ${listed.includes(A)}`,
+    );
+    const mB = metaOf(B);
+    check(
+      'a stale upload that failed at converting: upload.src gone, back to setup the same way (#13)',
+      failedB.status === 'failed' &&
+        failedB.failedStage === 'converting' &&
+        removed.has(`${B}/upload.src`) &&
+        !has(srcOf(B)) &&
+        mB.status === 'setup' &&
+        mB.upload.receivedBytes === 0 &&
+        mB.error === abandonedUpload(HOURS) &&
+        mB.failedStage === undefined &&
+        listed.includes(B),
+      `was ${failedB.status}/${failedB.failedStage}; now ${mB.status} ${mB.upload?.receivedBytes} ${JSON.stringify(mB.error)}`,
+    );
+    const untouched = (id) => has(srcOf(id)) && statusOf(id) === 'setup' && metaOf(id).upload.receivedBytes === 3 * 32_000 && !metaOf(id).error;
+    check('a setup upload written to recently is untouched (#13)', untouched(fresh) && !removed.has(`${fresh}/upload.src`), `${statusOf(fresh)} ${has(srcOf(fresh))}`);
+    check(
+      'nor one whose file is old but whose meeting was written to recently (#13)',
+      untouched(oldFile) && !removed.has(`${oldFile}/upload.src`),
+      `${statusOf(oldFile)} ${has(srcOf(oldFile))}`,
+    );
+    check(
+      'nor one whose meeting is old but whose file was written to recently (#13)',
+      untouched(oldMeta) && !removed.has(`${oldMeta}/upload.src`),
+      `${statusOf(oldMeta)} ${has(srcOf(oldMeta))}`,
+    );
+    check(
+      'a stale uploaded meeting keeps its audio.pcm with no bucket (#13)',
+      has(pcmOf(U)) && statusOf(U) === 'uploaded' && !removed.has(`${U}/audio.pcm`),
+      `${statusOf(U)}; audio.pcm ${has(pcmOf(U))}`,
+    );
+    const changed = busy.filter((id, i) => fs.readFileSync(metaFileOf(id), 'utf8') !== busyBefore[i] || !has(pcmOf(id)) || (statusOf(id) !== 'recording' && !has(srcOf(id))));
+    check(
+      'converting, replaying, transcribing, identifying, drafting and recording meetings are untouched, however stale (#13)',
+      changed.length === 0 && !swept.some((f) => busy.some((id) => f.startsWith(`${id}/`))),
+      changed.map((id) => `${id.slice(-8)} ${statusOf(id)}`).join(', ') || busy.map(statusOf).join(', '),
+    );
+    check(
+      "a stale upload another instance's run holds is untouched (#13)",
+      has(srcOf(leased)) && statusOf(leased) === 'setup' && metaOf(leased).upload.receivedBytes === 32_000,
+      `${statusOf(leased)} ${has(srcOf(leased))}`,
+    );
+    check(
+      'a stale upload of a meeting being deleted is untouched (#13)',
+      has(srcOf(goner)) && statusOf(goner) === 'setup' && !metaOf(goner).error && !removed.has(`${goner}/upload.src`),
+      `${statusOf(goner)} ${has(srcOf(goner))} ${metaOf(goner).error ?? ''}`,
+    );
+    check('the sweep reports exactly what it removed (#13)', swept.length === 2, swept.join(',') || 'nothing');
+
+    // The same meetings, untouched again by the time of the next sweep.
+    age(metaFileOf(A), metaFileOf(B));
+    const second = await sweep();
+    check(
+      'a second sweep removes nothing more (#13)',
+      second.length === 0 && statusOf(A) === 'setup' && metaOf(A).error === abandonedUpload(HOURS),
+      second.join(',') || 'nothing',
+    );
+    const again = await put(A, 0, 6 * 32_000, audioBytes(3));
+    check('and the same file can be sent to the cleared one again (#13)', again.status === 200 && metaOf(A).upload.receivedBytes === 3 * 32_000, short(again));
+
+    for (const id of [A, B, fresh, oldFile, oldMeta, U, ...busy, leased, goner]) await api('DELETE', `/api/meetings/${id}`);
+  }
+
   /* ----------------------------------------------------------- bucket --- */
 
   section('17. With a bucket: the converted audio outlives the instance');
@@ -3599,6 +3793,83 @@ process.stdout.write(JSON.stringify(out));
         check('the comparison failing: sent anyway', throws.uploads === 1 && throws.transcribed, show(throws));
         const sizeOnly = await sent(() => {}, { on: () => (noMd5 = true), off: () => (noMd5 = false) });
         check('no MD5 in the metadata but the right size: not sent', sizeOnly.uploads === 0 && sizeOnly.transcribed, show(sizeOnly));
+      }
+
+      // --- The sweep (#13): converted, never confirmed, the audio in the bucket.
+      {
+        const { sweepAbandonedUploads } = await import('../dist/upload.js');
+        const sweep = () => sweepAbandonedUploads({ hours: 24 });
+        const age = (...files) => {
+          const then = new Date(Date.now() - 25 * 3_600_000);
+          for (const f of files) fs.utimesSync(f, then, then);
+        };
+        const metaFileOf = (sid) => path.join(meetingDir(sid), 'meta.json');
+        const staleUploaded = async (bytes = file) => {
+          const { id: sid } = await uploaded(bytes);
+          age(metaFileOf(sid), pcmOf(sid));
+          return sid;
+        };
+        const kept = (sid) => fs.existsSync(pcmOf(sid)) && metaOf(sid).status === 'uploaded';
+        const shown = (sid) => `${metaOf(sid).status}; audio.pcm ${fs.existsSync(pcmOf(sid))}`;
+
+        const same = await staleUploaded();
+        const sizeOff = await staleUploaded();
+        stored(audioName(sizeOff), Buffer.concat([wavHeader(32_000), audioBytes(1)]));
+        const md5Off = await staleUploaded();
+        const flippedCopy = Buffer.from(bucket.get(audioName(md5Off)));
+        flippedCopy[1_000] ^= 0xff;
+        stored(audioName(md5Off), flippedCopy);
+        const unreadable = await staleUploaded();
+        const archivedFirst = bucket.has(audioName(same));
+        metadataFails = (n) => n === audioName(unreadable);
+        const swept = await sweep();
+        metadataFails = null;
+        check(
+          'a stale uploaded meeting whose audio the bucket has: local audio.pcm removed, still uploaded (#13)',
+          archivedFirst && swept.includes(`${same}/audio.pcm`) && !fs.existsSync(pcmOf(same)) && metaOf(same).status === 'uploaded' && bucket.has(audioName(same)),
+          `in the bucket ${archivedFirst}; swept ${swept.join(',') || 'nothing'}; ${shown(same)}`,
+        );
+        check('the bucket\'s copy a different size: kept (#13)', kept(sizeOff) && !swept.includes(`${sizeOff}/audio.pcm`), shown(sizeOff));
+        check('the bucket\'s copy the same size with another MD5: kept (#13)', kept(md5Off) && !swept.includes(`${md5Off}/audio.pcm`), shown(md5Off));
+        check('the comparison failing: kept (#13)', kept(unreadable) && !swept.includes(`${unreadable}/audio.pcm`), shown(unreadable));
+        check('the sweep removed only the confirmed copy (#13)', swept.length === 1, swept.join(',') || 'nothing');
+        for (const sid of [sizeOff, md5Off, unreadable]) await api('DELETE', `/api/meetings/${sid}`);
+
+        age(metaFileOf(same));
+        const second = await sweep();
+        check('a second sweep removes nothing more (#13)', second.length === 0, second.join(',') || 'nothing');
+
+        // Confirmed after all: processing fetches the audio back from the bucket.
+        let seenAtFirstLiveCall = null;
+        liveAnswer = (opts, n) => {
+          if (n === 1) seenAtFirstLiveCall = fs.existsSync(pcmOf(same)) ? fs.readFileSync(pcmOf(same)) : null;
+          return `words for ${opts.audioSeconds}s`;
+        };
+        const reads = rangeReads.length;
+        const p = await api('POST', `/api/meetings/${same}/upload/process`, { consent: true });
+        const cp = await confirmSpeakers(same);
+        liveAnswer = (opts) => `words for ${opts.audioSeconds}s`;
+        check(
+          'and confirming it later fetches the audio back from the bucket and completes (#13)',
+          p.status === 200 &&
+            seenAtFirstLiveCall !== null &&
+            seenAtFirstLiveCall.equals(file) &&
+            rangeReads.slice(reads).some((r) => r.name === audioName(same) && r.start === 44) &&
+            cp.paused &&
+            metaOf(same).status === 'complete',
+          `${short(p)}; restored ${seenAtFirstLiveCall ? `${seenAtFirstLiveCall.length} bytes` : 'nothing'}; ${confirmShown(cp)}; ${metaOf(same).status}`,
+        );
+
+        // Some objects carry no MD5: the size alone confirms the copy.
+        const sizeOnly = await staleUploaded();
+        noMd5 = true;
+        const sweptSizeOnly = await sweep();
+        noMd5 = false;
+        check(
+          'no MD5 in the metadata but the right size: removed (#13)',
+          sweptSizeOnly.includes(`${sizeOnly}/audio.pcm`) && !fs.existsSync(pcmOf(sizeOnly)) && metaOf(sizeOnly).status === 'uploaded',
+          `swept ${sweptSizeOnly.join(',') || 'nothing'}; ${shown(sizeOnly)}`,
+        );
       }
     } finally {
       Object.assign(proto, {
