@@ -39,7 +39,9 @@ made elsewhere. It goes through the same steps. See
 
 The only interruption that survives is the one that earns its place: if a voice
 was never named, or a name was inferred rather than heard, it stops and asks.
-When everyone introduced themselves properly it goes straight through.
+When everyone introduced themselves properly it goes straight through. An
+uploaded recording always stops to ask, because nobody did a roll call (see
+[Checking who was speaking](#checking-who-was-speaking)).
 
 ## How it works
 
@@ -57,6 +59,7 @@ on Stop ──► Gemini ──► verbatim diarized transcript, Cantonese in �
               │
               ├──► voices matched to names using the roll call
               │      └──► asks you only if something is uncertain
+              │           (an uploaded recording: always)
               │
               └──► Gemini ──► formal English minutes, every claim timestamped
                                 └──► audio retained 30 days for playback
@@ -106,6 +109,117 @@ on Vertex supports streaming, and supports diarization, but
 — diarization is `BatchRecognize`/`Recognize` only. There is no configuration of
 any of this that gives you live speaker labels.
 
+### Checking who was speaking
+
+After name mapping the pipeline may stop at **Who was speaking?** before it
+drafts anything.
+
+- **A microphone meeting stops only when something is uncertain**: a voice with
+  no name, or a name with low confidence. Otherwise it drafts straight away.
+- **An uploaded recording always stops**, with "Check who was speaking" when
+  every name looks confident. It had no roll call, so a confident name rests on
+  someone being addressed rather than introducing themselves, and nobody was in
+  the app to watch the voices being labelled. A video played in the room, or
+  one voice split in two, is only caught by someone listening.
+
+Each voice the transcript separated gets a card with:
+
+- **What it said.** Its talk time, its number of contributions, and up to four
+  of its sentences, each with a play button. The server prefers sentences of 2
+  to 20 seconds that nobody else talks over, spread across the meeting. When
+  there are not four, it adds clean sentences of other lengths, then
+  talked-over ones. Only one clip plays at a time. Once the recording is
+  deleted the sentences are still shown, without play buttons.
+- **The AI's guess.** The name and role it found, a confidence badge (or "not
+  identified"), and the words it based the guess on, with a play button at the
+  moment they were said.
+- **A name box.** The expected attendees from the setup screen appear as
+  buttons; tap one to fill the box. A name already given to another voice is
+  dimmed but can still be tapped.
+- **Same person as…** for one person the transcript heard as two voices. The
+  card collapses to "Same person as Speaker 1 · Undo"; its sentences still
+  play, and the card it joined shows the combined talk time. Undo brings back
+  any name typed on the card before the merge.
+- **Not a participant** for a voice that is not a member of the meeting: a
+  video, a waiter, a passer-by. The card dims, and the name box asks "What was
+  it? (optional)".
+
+**What these do to the minutes.**
+
+- **A merged voice becomes one person.** Every line it said is written under
+  the name of the voice it joined (or that voice's label, if it has no name),
+  and only that voice is in the list of speakers the minutes are drafted from,
+  credited with both voices' contributions. A name typed on the merged card is
+  dropped.
+- **A voice that is not a participant stays in the transcript**, under its
+  description or its label, and the minutes model is told what it is: never
+  present or in attendance, never the proposer, seconder or voter on anything,
+  never given a decision or an action, and mentioned only where it matters ("A
+  video was shown in which…"). It raises no "never identified" flag. If the
+  model lists its description as present or in attendance anyway, the server
+  takes it out, unless a participant has exactly the same name.
+- **At least one voice must stay a participant.** Otherwise **Draft the
+  minutes** is disabled, and the server refuses the save with "At least one
+  speaker must be a participant."
+- The warning about unnamed speakers counts only participants that are not
+  merged.
+
+**Names and roles stay on one line.** Line breaks, tabs, control characters and
+runs of spaces collapse to one space, in names typed here and in names the
+model returns, before the 200-character limit is checked. Each name is written
+into a line of the minutes prompt, and a line break there could read as a new
+instruction.
+
+**Still no voiceprints.** The sentences and talk times are worked out from the
+transcript's text and times each time the screen loads, and played from this
+meeting's own recording. Nothing about a voice is stored or compared with
+another meeting. A merge is a person's decision about two labels in one
+meeting.
+
+**What is saved.** The decisions go into `speakers.json` with the names. Two
+optional fields, written only when set:
+
+```json
+[
+  { "speakerId": "Speaker 1", "name": "Chan Tai Man", "role": "Chair",
+    "confidence": "high", "evidence": "我係 Chan Tai Man，今日做主席",
+    "evidenceTime": 12.4, "segmentCount": 41 },
+  { "speakerId": "Speaker 3", "name": null, "role": null, "confidence": "low",
+    "evidence": null, "evidenceTime": null, "segmentCount": 6,
+    "sameAs": "Speaker 1" },
+  { "speakerId": "Speaker 4", "name": "Video clip", "role": null,
+    "confidence": "high", "evidence": null, "evidenceTime": null,
+    "segmentCount": 3, "notParticipant": true }
+]
+```
+
+- `sameAs` names the voice this one was merged into. Saving flattens chains
+  (Speaker 3 → Speaker 2 → Speaker 1 saves Speaker 3 → Speaker 1), so it always
+  names a voice that is not itself merged. A merged entry has no name and is
+  never `notParticipant`.
+- `notParticipant: true` marks a voice that is not a member of the meeting. Its
+  `name`, if any, is a description.
+- A file without either field, such as every meeting confirmed before they
+  existed, drafts exactly as it did. A `sameAs` in a hand-edited file that names
+  no voice in the list, names itself, or goes round in a circle counts as not
+  merged.
+
+**In the API.** While a meeting waits at this screen, `GET /api/meetings/<id>`
+adds `speakerSamples`: one entry per label, `{ speakerId, talkSeconds, clips }`,
+each clip `{ start, end, text }`. It is `null` at any other status and `[]` for
+a damaged transcript. Nothing is stored, so a meeting that was already waiting
+gets samples without being processed again. Each clip plays through
+`/clip?at=<start>` (see [How the audio is referenced](#how-the-audio-is-referenced));
+the web app rounds `at` *up* to the tenth of a second, because the previous
+speaker's sentence often ends exactly where this one starts, and rounding down
+would play the previous speaker.
+
+`PUT /api/meetings/<id>/speakers` takes
+`{ speakers: [{ speakerId, name, role, sameAs, notParticipant }] }`. `sameAs`
+empty or null means not merged. It answers 400 for a name or role over 200
+characters, a `sameAs` that is not another speaker of the meeting, a speaker
+merged with itself, merges in a circle, or no participant left.
+
 ## Why Gemini rather than a speech engine
 
 Dedicated engines are trained one language at a time and mangle code-switching. `我哋個 budget 已經
@@ -122,6 +236,8 @@ pipeline.
 - Transcribe Cantonese/English code-switching, keeping Cantonese in 口語
   (`係 唔係 嘅 咗`) and English in Latin script
 - Separate speakers and name them from the introductions at the start
+- Let you listen to each voice before drafting, merge one person heard as two
+  voices, and mark a voice that is not in the meeting (a video, a waiter)
 - Draft formal minutes: `RESOLVED THAT…`, motions with proposer/seconder/votes,
   actions with owner and due date
 - Anchor every resolution and action to a timestamp and a verbatim quote
@@ -351,9 +467,12 @@ minutes from it in the same way. It is for two things:
    introductions ended. It runs as fast as the model answers, each chunk
    waiting for the one before, and shows "Reading through the recording: 34 of
    120 min".
-6. **Transcript, names, minutes.** Then exactly what happens after Stop. The
-   names come from introductions and from how people address each other,
-   wherever they are in the recording.
+6. **Transcript, names, minutes.** Then what happens after Stop. The names
+   come from introductions and from how people address each other, wherever
+   they are in the recording. One difference: it always stops at **Who was
+   speaking?** so you can listen to each voice and check the names, even when
+   every name looks confident (see
+   [Checking who was speaking](#checking-who-was-speaking)).
 
 You can leave the screen at any point after the upload and come back to it.
 The home screen marks the meeting "Uploaded".
@@ -490,7 +609,9 @@ Auto-Lock → Never**, and do not switch apps.
   collected and why. For an uploaded recording, you confirm that everyone in it
   agreed before anything is spent on it.
 - No voiceprints are computed or stored, so nobody is identifiable across
-  meetings.
+  meetings. The voice samples on the speaker screen are sentences played from
+  that meeting's own recording, chosen from the transcript's times; nothing
+  about a voice is kept or compared between meetings.
 
 **The service is kept private until the app has a login.** That is the owner's
 decision. Every meeting started at the URL spends from the same monthly AI budget
@@ -516,7 +637,9 @@ data/meetings/<meeting-id>/
   transcript-pieces/ NN.json per finished piece of a transcript made in
                      several requests, until the whole transcript is saved
   transcript.json    the verbatim diarized transcript (口語 Cantonese)
-  speakers.json      voice → name mapping, with the evidence for each
+  speakers.json      voice → name mapping, with the evidence for each, and
+                     any merges and non-participants a person marked (see
+                     Checking who was speaking)
   minutes.json       the structured minutes
   minutes.md         the rendered document
   usage.jsonl        one line per AI call: model, token counts, estimated cost.
@@ -820,7 +943,7 @@ The defaults are about GBP 3, 4 and 10.
   (00:00 UTC, also in local time).
 - **Redraft the minutes** appears on finished minutes whose redraft failed for
   any reason except a spending limit. It reuses the saved transcript and speaker
-  names (`POST /api/meetings/<id>/minutes/regenerate`) and shows its at-most
+  names, merges included (`POST /api/meetings/<id>/minutes/regenerate`) and shows its at-most
   cost the same way.
 
 ### Where the record lives
@@ -928,7 +1051,7 @@ the new revision leaves alone a run the old one is still doing.
 | Endpoint | `POST /api/meetings/<id>/retry` | `POST /api/meetings/<id>/retranscribe` |
 | Allowed when | the meeting failed | the meeting failed, is complete, or is waiting for speaker names; never for an uploaded recording nobody confirmed |
 | Starts from | the stage that failed, with the saved transcript and names. No saved transcript: transcription. No saved speaker list: name matching. A failed conversion: converting, which is free and ends at the confirm screen | transcription |
-| Speaker names corrected by a person | kept when it carries on from drafting | replaced |
+| Speaker names, merges and non-participants set by a person | kept when it carries on from drafting | replaced |
 | Needs the recording | only if it has to transcribe | always |
 | Cost shown | "at most $X": every remaining call retried to its last attempt, capped at what the meeting and monthly limits still allow. A failed conversion: "Nothing is spent" | none |
 | After a resume on another instance | carries on from the stage saved in the bucket, never an earlier one | transcription |
@@ -952,7 +1075,7 @@ refused with a message, not shortened:
 | Agenda | 50 items |
 | Expected attendees, apologies | 60 names each |
 | Each agenda item or name | 300 characters |
-| A speaker's name or role, when confirming speakers | 200 characters |
+| A speaker's name or role, when confirming speakers | 200 characters, counted after line breaks and runs of spaces collapse to one space |
 | The whole request that creates a meeting | 64 kB |
 
 ## Models
@@ -1020,7 +1143,8 @@ server/src/
   pipeline/
     live.ts           20s chunk → rough text
     transcribe.ts     full recording → diarized transcript, in pieces if long
-    identify.ts       roll-call → real names
+    identify.ts       roll-call → real names; merges, voices that are not
+                        participants, and the voice samples to listen to
     minutes.ts        transcript → formal minutes + markdown
 web/src/
   lib/recorder.ts     AudioWorklet → 16 kHz PCM (see the comment on why not
@@ -1029,6 +1153,8 @@ web/src/
   lib/upload.ts       sending a file in 8 MiB pieces, with retries and resume
   lib/wakeLock.ts     keeping the phone awake
   components/LiveFeed.tsx  live text and summaries, for both kinds of meeting
+  components/SpeakerCard.tsx  one voice on the Who was speaking? screen
+  components/ClipButton.tsx   the play button for a clip; one plays at a time
   screens/            setup → preflight → recording → speakers → minutes, or
                       setup → upload → confirm → processing → speakers → minutes
 ```
@@ -1048,9 +1174,9 @@ connect off this machine. It also sets `MINUTES_IGNORE_DOTENV=1`, so neither
 | Suite | What it exercises |
 | --- | --- |
 | `units.mjs` | WAV framing byte by byte, sample-boundary offsets, the chunk ramp, finding speech in the audio and fitting transcript times to it, the Markdown renderer, and the Word document — inflated from the zip and asserted against parsed XML, because grepping compressed bytes proves nothing about what Word opens. |
-| `pipeline.mjs` | The model stubbed out, so everything *downstream* of a Gemini call runs: shifting segment timestamps into meeting time, de-duplicating the overlap seam, carrying speaker labels between segments, rejecting a hallucinated speaker, backfilling the minutes header, raising a review flag for every unnamed voice, unowned action and unclear vote, and a long recording transcribed in pieces, resumed and tried again. |
+| `pipeline.mjs` | The model stubbed out, so everything *downstream* of a Gemini call runs: shifting segment timestamps into meeting time, de-duplicating the overlap seam, carrying speaker labels between segments, rejecting a hallucinated speaker, backfilling the minutes header, raising a review flag for every unnamed voice, unowned action and unclear vote, choosing the voice samples, merged and non-participant voices reaching the minutes prompt and the attendance lists, and a long recording transcribed in pieces, resumed and tried again. |
 | `spend.mjs` | Spending limits, settlement, the monthly record (with conflicts and storage failures forced), automatic resume and Try again, with the model call stubbed and any connection off this machine refused. |
-| `upload.mjs` | Use a recording and the `.env` loading: every upload route, the conversion, the read-through, resume and Try again, with small fake `ffprobe` and `ffmpeg` programs, so neither needs to be installed. A last part runs the real programs over files they make themselves, when they are installed. |
+| `upload.mjs` | Use a recording and the `.env` loading: every upload route, the conversion, the read-through, resume and Try again, the stop at Who was speaking? and the rules for confirming speakers, with small fake `ffprobe` and `ffmpeg` programs, so neither needs to be installed. A last part runs the real programs over files they make themselves, when they are installed. |
 | `smoke.mjs` | A real server, real HTTP, a real websocket carrying real synthetic PCM. Audio lands on disk to the byte, roll call / pause / resume move the state machine correctly, clips extract at the right offsets, traversal is refused. |
 
 **What none of them can tell you** is whether the prompts work — whether Gemini

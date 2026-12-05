@@ -1,6 +1,6 @@
 # Contract: Who's speaking (#19)
 
-**Created by:** Orchestrator · **Date:** 2026-12-05 · **Status:** Final (plan approved by the owner)
+**Created by:** Orchestrator · **Date:** 2026-12-05 · **Status:** Final (as built)
 
 Branch `feature/issue-19-whos-speaking`, from `develop`. Express server in `server/src`, React + Vite web app in
 `web/src`. No shared types package: server types go in `server/src/types.ts`, and the web app mirrors them in
@@ -195,3 +195,35 @@ from `transcript.json`, so a meeting already waiting at `awaiting_speakers` gets
   meetings). Tests use their own temporary data folders and ports.
 - Tests: `cd server && env -u GCS_BUCKET npm test` (network blocked, no paid calls). Web: `npm -w web run build`.
 - No Gemini calls, nothing that spends money, no cloud or deploy commands.
+
+## Changes during build
+
+Where the code differs from the text above. The sections above are left as planned.
+
+- **Merge rules live in `server/src/pipeline/identify.ts`, not the route.** `mergeTarget` checks one `sameAs`
+  (unknown, non-string or self) and `flattenMerges` flattens chains and refuses a circle. Both throw
+  `MergeRefused`, which `PUT /speakers` turns into a 400 through a small `mergeRule` wrapper. Drafting uses the
+  same link rules (`mergeLinks` / `chainEnd`), so confirming and drafting cannot disagree about a merge.
+- **A saved self-merge counts as unmerged.** A `sameAs` equal to the entry's own `speakerId` (only a hand-edited
+  file holds one) is ignored like an unknown label, at drafting and on save; other labels can still merge into
+  that entry. A saved `sameAs` naming an unknown label is dropped on save and the entry keeps its
+  `notParticipant`. A circle in a saved file counts as unmerged at drafting; saving refuses it.
+- **`draftMinutes` resolves the roster itself as well.** `runDrafting` passes `resolveSpeakers(...)` as planned;
+  `draftMinutes` resolves again (a no-op on a resolved list) so a raw list cannot flag a merged label as never
+  identified. The price estimate (`server/src/estimate.ts`) builds the minutes prompt from the resolved roster
+  too. `backfill` is now exported for tests.
+- **Overlap checks are capped.** `speakerSamples` compares each segment with at most 200 later-starting
+  segments when marking talk-over, so a damaged transcript cannot make every GET quadratic. Real transcripts are
+  unaffected. Clip choice runs in four tiers: 2–20 s and clean, other lengths and clean, 2–20 s talked over,
+  anything; each tier spread across the meeting.
+- **`clipUrl` rounds up to the tenth**, not to the nearest: `Math.ceil(at * 10 - 1e-9) / 10`. Rounding to the
+  nearest could land just before a sentence's start, inside the previous speaker's sentence that ends there.
+- **`oneLine` applies to typed and model names.** Names and roles sent to `PUT /speakers`, and names and roles
+  returned by the identify model call, have whitespace runs and control characters collapsed to one space before
+  the `LIMITS.field` check. A microphone meeting with confident names drafts without the confirm step, so the
+  model's output needed the same rule.
+- **The web keeps a merged card's typed name for Undo.** The screen's draft state holds the name and the
+  not-participant toggle while a card is merged; `onConfirm` sends `name: ''` and `notParticipant: false` for a
+  merged card, so nothing extra reaches the server.
+- **`Speakers` no longer takes `transcript`.** Talk time and clips come from `samples`; the prop was dropped and
+  `App.tsx` stopped passing it. The card is its own component, `web/src/components/SpeakerCard.tsx`.
