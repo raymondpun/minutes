@@ -363,8 +363,17 @@ export async function deleteTranscriptPieces(meetingId: string): Promise<void> {
  * object written whole), the same MD5 -- computed over the header and the
  * file streamed, never held in memory. Reading the file takes seconds; sending
  * it again takes minutes and the bandwidth of a few hundred megabytes.
+ *
+ * `strict`: only the MD5 confirms it, and an object without one is not
+ * confirmed. For deciding whether the local copy may be removed, where a
+ * wrong yes loses the recording rather than costing an upload.
  */
-export async function audioMatchesFile(meetingId: string, pcmPath: string, totalBytes: number): Promise<boolean> {
+export async function audioMatchesFile(
+  meetingId: string,
+  pcmPath: string,
+  totalBytes: number,
+  { strict = false }: { strict?: boolean } = {},
+): Promise<boolean> {
   if (!config.gcsBucket) return false;
   let metadata: { size?: unknown; md5Hash?: unknown };
   try {
@@ -374,7 +383,7 @@ export async function audioMatchesFile(meetingId: string, pcmPath: string, total
     throw err;
   }
   if (Number(metadata.size) !== totalBytes + WAV_HEADER_BYTES) return false;
-  if (typeof metadata.md5Hash !== 'string') return true;
+  if (typeof metadata.md5Hash !== 'string') return !strict;
   const hash = crypto.createHash('md5').update(wavHeader(totalBytes));
   if (totalBytes > 0) {
     for await (const chunk of fs.createReadStream(pcmPath, { start: 0, end: totalBytes - 1 })) {

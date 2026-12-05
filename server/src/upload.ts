@@ -719,11 +719,11 @@ export function registerUploadRoutes(app: Express, deps: UploadDeps): Uploads {
       if (!gcs.enabled() || !(await writtenBefore(store.pcmPath(id), cutoff))) return [];
       if (!(await archivedCopyAllows(id, meta, { required: true }))) return [];
       const bytes = await store.pcmSize(id);
-      const kept = await gcs.audioMatchesFile(id, store.pcmPath(id), bytes).catch((err) => {
+      const same = await gcs.audioMatchesFile(id, store.pcmPath(id), bytes, { strict: true }).catch((err) => {
         console.warn(`[sweep] could not compare the archived audio of ${id}; keeping it here:`, err);
         return false;
       });
-      if (!kept) return [];
+      if (!same) return [];
       await store.deletePcm(id);
       console.log(`[sweep] removed the local audio of ${id}, unconfirmed for over ${hours} hours; the bucket has it`);
       return [`${id}/audio.pcm`];

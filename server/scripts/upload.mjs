@@ -3866,14 +3866,15 @@ process.stdout.write(JSON.stringify(out));
           `${short(p)}; restored ${seenAtFirstLiveCall ? `${seenAtFirstLiveCall.length} bytes` : 'nothing'}; ${confirmShown(cp)}; ${metaOf(same).status}`,
         );
 
-        // Some objects carry no MD5: the size alone confirms the copy.
+        // Some objects carry no MD5: the size alone does not confirm the copy
+        // well enough to remove the only other one.
         const sizeOnly = await staleUploaded();
         noMd5 = true;
         const sweptSizeOnly = await sweep();
         noMd5 = false;
         check(
-          'no MD5 in the metadata but the right size: removed (#13)',
-          sweptSizeOnly.includes(`${sizeOnly}/audio.pcm`) && !fs.existsSync(pcmOf(sizeOnly)) && metaOf(sizeOnly).status === 'uploaded',
+          'no MD5 in the metadata but the right size: kept (#13)',
+          !sweptSizeOnly.includes(`${sizeOnly}/audio.pcm`) && kept(sizeOnly),
           `swept ${sweptSizeOnly.join(',') || 'nothing'}; ${shown(sizeOnly)}`,
         );
       }
