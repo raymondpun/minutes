@@ -2413,6 +2413,7 @@ try {
       createWriteStream: proto.createWriteStream,
       createReadStream: proto.createReadStream,
       getFiles: GcsBucket.prototype.getFiles,
+      deleteFiles: GcsBucket.prototype.deleteFiles,
     };
     const put = (name, contents) => {
       bucket.set(name, Buffer.from(contents));
@@ -2468,7 +2469,12 @@ try {
         duringDownload.get(this.name)?.();
         return [contents];
       };
-      proto.delete = async function () {
+      // As the real client: deleting a missing object is a 404 unless told
+      // to ignore it.
+      proto.delete = async function (options = {}) {
+        if (!bucket.has(this.name) && !options.ignoreNotFound) {
+          throw Object.assign(new Error('not found'), { code: 404 });
+        }
         bucket.delete(this.name);
         return [{}];
       };
@@ -2477,9 +2483,11 @@ try {
         const name = this.name;
         return new Writable({
           write(chunk, _encoding, done) {
-            if (chunks.length === 0) duringUpload.get(name)?.();
+            // A hook may return a promise: the upload is held until it settles.
+            const during = chunks.length === 0 ? duringUpload.get(name)?.() : undefined;
             chunks.push(chunk);
-            done();
+            if (during instanceof Promise) during.then(() => done(), done);
+            else done();
           },
           final(done) {
             put(name, Buffer.concat(chunks));
@@ -2491,9 +2499,23 @@ try {
         const all = bucket.get(this.name) ?? Buffer.alloc(0);
         return Readable.from([all.subarray(opts.start ?? 0, (opts.end ?? all.length - 1) + 1)]);
       };
-      GcsBucket.prototype.getFiles = async function () {
+      // As the real client: only objects under `prefix`, and for the one glob
+      // the app uses, only meta.json. Any other glob is not faked.
+      GcsBucket.prototype.getFiles = async function (query = {}) {
         if (indexGate) await indexGate;
-        return [[...bucket.keys()].filter((n) => n.endsWith('/meta.json')).map((n) => this.file(n))];
+        const { prefix = '', matchGlob } = query;
+        if (matchGlob !== undefined && matchGlob !== '**/meta.json') {
+          throw new Error(`fake bucket: matchGlob ${matchGlob} is not supported`);
+        }
+        return [
+          [...bucket.keys()]
+            .filter((n) => n.startsWith(prefix) && (matchGlob === undefined || n.endsWith('/meta.json')))
+            .map((n) => this.file(n)),
+        ];
+      };
+      GcsBucket.prototype.deleteFiles = async function (query = {}) {
+        const [files] = await this.getFiles(query);
+        await Promise.all(files.map((f) => f.delete({ ignoreNotFound: true })));
       };
       config.gcsBucket = 'NOT A REAL BUCKET';
       config.dataDir = DATA2;
@@ -3141,6 +3163,152 @@ try {
           draftText(nD5).includes('Cheryl Lau: COLDFIVE-BRAVO'),
         `${stored(D5).status} ${stored(D5).error ?? ''}; ${draftedFrom(nD5).map(stageOfRequest).join() || 'no calls'} for this meeting`,
       );
+
+      /* ---- a deleted meeting stays deleted (#9) ---- */
+      section('10b. A deleted meeting stays deleted (#9)');
+      {
+        Object.assign(config.run, DEFAULT_RUN);
+        sdk = pipelineSdk();
+        const baseD = await coldStart();
+        const objectsOf = (id) => [...bucket.keys()].filter((n) => n.startsWith(`meetings/${id}/`));
+        const shortNames = (id) => objectsOf(id).map((n) => n.slice(`meetings/${id}/`.length)).join(', ');
+        const listed = async (base, ids) => {
+          const r = await api(base, 'GET', '/api/meetings');
+          return (r.body ?? []).map((m) => m.id).filter((id) => ids.includes(id));
+        };
+        const mentions = (n, marker) => requests.slice(n).filter((r) => JSON.stringify(r.contents).includes(marker));
+        /** A meeting archived whole in the bucket, as another instance left it. */
+        const archivedMeeting = (id, marker, extra = {}) => {
+          stalled(id, { status: 'complete', ...extra });
+          const transcript = TRANSCRIPT.map((s) => ({ ...s, text: `${marker} ${s.text}` }));
+          put(`meetings/${id}/transcript.json`, JSON.stringify(transcript));
+          put(`meetings/${id}/speakers.json`, JSON.stringify(SPEAKERS));
+          put(`meetings/${id}/minutes.json`, JSON.stringify(MINUTES));
+          put(`meetings/${id}/minutes.md`, '# minutes');
+          put(`meetings/${id}/usage.jsonl`, '');
+          put(`meetings/${id}/transcript-pieces/01.json`, '{}');
+          put(`meetings/${id}/pieces/01.audio.wav`, Buffer.alloc(44));
+        };
+
+        // 1. The report: a finished meeting opened and deleted.
+        const X1 = '2026-12-05-deleted1';
+        archivedMeeting(X1, 'DELETED-ONE');
+        await api(baseD, 'GET', `/api/meetings/${X1}`);
+        const del1 = await api(baseD, 'DELETE', `/api/meetings/${X1}`);
+        check(
+          'deleting a meeting removes all of its objects from the bucket (#9)',
+          del1.status === 200 && objectsOf(X1).length === 0,
+          `${del1.status}; left: ${shortNames(X1) || 'none'}`,
+        );
+
+        // 2. Opened again on the same instance (a stale tab still polling it, a
+        //    download link): GET restores whatever the bucket still has.
+        const X2 = '2026-12-05-deleted2';
+        archivedMeeting(X2, 'DELETED-TWO');
+        await api(baseD, 'GET', `/api/meetings/${X2}`);
+        await api(baseD, 'DELETE', `/api/meetings/${X2}`);
+        const again2 = await api(baseD, 'GET', `/api/meetings/${X2}`);
+        const md2 = await api(baseD, 'GET', `/api/meetings/${X2}/minutes.md`);
+        const listed2 = (await listed(baseD, [X2])).length > 0;
+        check(
+          'opening a deleted meeting does not bring it back on a warm instance (#9)',
+          again2.status === 404 && md2.status === 404 && !listed2,
+          `GET ${again2.status} (${again2.body?.meta?.status ?? again2.body?.error}), minutes.md ${md2.status}, ` +
+            `listed: ${listed2}, local meta.json: ${fs.existsSync(path.join(meetingDir(X2), 'meta.json'))}`,
+        );
+
+        // 3. Deleted mid-pipeline while another instance held its lease; that
+        //    instance is then lost, and its lease goes stale.
+        const X3 = '2026-12-05-deleted3';
+        archivedMeeting(X3, 'DELETED-THREE', {
+          status: 'identifying', runId: 'run-del3', heartbeatAt: minutesAgo(0), runOwner: OTHER,
+        });
+        await api(baseD, 'GET', `/api/meetings/${X3}`);
+        await sleep(100);
+        const del3 = await api(baseD, 'DELETE', `/api/meetings/${X3}`);
+        const metaName3 = `meetings/${X3}/meta.json`;
+        // Only what is still there goes stale: nothing is put back.
+        if (bucket.has(metaName3)) put(metaName3, JSON.stringify({ ...stored(X3), heartbeatAt: minutesAgo(10) }));
+
+        // 4. Deleted while this instance is drafting it, the model call in flight.
+        const X4 = '2026-12-05-deleted4';
+        seedMeeting(X4, { status: 'complete' }, {
+          'transcript.json': TRANSCRIPT.map((s) => ({ ...s, text: `DELETED-FOUR ${s.text}` })),
+          'speakers.json': SPEAKERS,
+          'minutes.json': MINUTES,
+          'minutes.md': '# m',
+          'usage.jsonl': '',
+        });
+        Object.assign(config.run, { heartbeatSeconds: 0.05 });
+        const slow4 = deferred();
+        sdk = () => slow4.promise;
+        const n4 = requests.length;
+        const regen4 = await api(baseD, 'POST', `/api/meetings/${X4}/minutes/regenerate`);
+        await until(() => requests.length > n4);
+        const del4 = await api(baseD, 'DELETE', `/api/meetings/${X4}`);
+        const saves4 = saveLog.length;
+        await sleep(200); // heartbeats due meanwhile
+        slow4.resolve(pipelineSdk()(requests[n4]));
+        await sleep(500);
+        const late4 = saveLog.slice(saves4).filter((n) => n.startsWith(`meetings/${X4}/`));
+        const listed4 = (await listed(baseD, [X4])).length > 0;
+        const meta4 = path.join(meetingDir(X4), 'meta.json');
+        check(
+          'a draft that finishes after the delete does not bring the meeting back (#9)',
+          regen4.status === 200 && del4.status === 200 && !fs.existsSync(meetingDir(X4)) && late4.length === 0 && !listed4,
+          `local folder: ${fs.existsSync(meetingDir(X4)) ? `back, ${fs.existsSync(meta4) ? `meta ${metaOf(X4).status}, error ${JSON.stringify(metaOf(X4).error?.slice(0, 40))}` : 'no meta'}` : 'gone'}; ` +
+            `written to the bucket after the delete: ${late4.map((n) => n.split('/').pop()).join(', ') || 'nothing'}; ` +
+            `listed: ${listed4}`,
+        );
+        Object.assign(config.run, DEFAULT_RUN);
+
+        // 5. Deleted while this instance is uploading the recording for its
+        //    transcription.
+        const X5 = '2026-12-05-deleted5';
+        seedMeeting(X5, { status: 'recording', source: 'mic' }, { 'audio.pcm': ONE_SECOND });
+        sdk = pipelineSdk();
+        let n5 = null;
+        let del5 = null;
+        duringUpload.set(`meetings/${X5}/audio.wav`, async () => {
+          del5 = await api(baseD, 'DELETE', `/api/meetings/${X5}`);
+          n5 = requests.length;
+        });
+        const stop5 = await api(baseD, 'POST', `/api/meetings/${X5}/stop`);
+        await until(() => n5 !== null);
+        await sleep(500);
+        duringUpload.clear();
+        const paid5 = requests
+          .slice(n5 ?? requests.length)
+          .filter((r) => JSON.stringify(r.contents).includes(`meetings/${X5}/`));
+        check(
+          'an upload in flight when the meeting is deleted leaves no recording in the bucket (#9)',
+          stop5.status === 200 && del5?.status === 200 && !bucket.has(`meetings/${X5}/audio.wav`),
+          `stop ${stop5.status}, delete ${del5?.status}; left: ${shortNames(X5) || 'none'}`,
+        );
+        check(
+          'nothing is paid for a meeting after it is deleted (#9)',
+          paid5.length === 0,
+          `${paid5.length} model call(s) after the delete: ${paid5.map(stageOfRequest).join(', ') || 'none'}`,
+        );
+
+        // The next cold start: the index restore, then the boot scan's resumes.
+        sdk = pipelineSdk();
+        const n6 = requests.length;
+        const base6 = await coldStart();
+        await until(() => mentions(n6, 'DELETED-THREE').length > 0, 1_500);
+        await sleep(300);
+        const back = await listed(base6, [X1, X2, X3, X4, X5]);
+        check(
+          'after a cold start no deleted meeting is back in the list (#9)',
+          back.length === 0,
+          back.map((id) => `${id.slice(-8)} (${stored(id)?.status})`).join(', ') || 'none',
+        );
+        check(
+          'after a cold start a meeting deleted mid-pipeline is not resumed and paid for (#9)',
+          del3.status === 200 && mentions(n6, 'DELETED-THREE').length === 0,
+          `${mentions(n6, 'DELETED-THREE').map(stageOfRequest).join(', ') || 'no'} model call(s) for it`,
+        );
+      }
     } finally {
       config.gcsBucket = undefined;
       config.dataDir = DATA;
@@ -3154,6 +3322,7 @@ try {
         createReadStream: saved.createReadStream,
       });
       GcsBucket.prototype.getFiles = saved.getFiles;
+      GcsBucket.prototype.deleteFiles = saved.deleteFiles;
       sdk = null;
       // Kept for the privacy check below, then removed.
       bucketFiles.push(...listFiles(DATA2));
