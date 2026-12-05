@@ -838,6 +838,122 @@ try {
     const [fLine] = usageLines(f);
     check('and logs it as assumed', fLine?.assumed === true && fLine.noResponse === true, JSON.stringify(fLine));
 
+    // A request that never left this machine cannot have been billed (#21);
+    // one that failed after it was sent may have been. Shaped as fetch throws
+    // them: a TypeError with no status, the reason in the cause.
+    const fetchFailed = (cause, message = 'fetch failed') => new TypeError(message, { cause });
+    const sysErr = (message, code, syscall, extra = {}) =>
+      Object.assign(new Error(message), { code, ...(syscall ? { syscall } : {}), ...extra });
+    const undiciErr = (name, message, code) => Object.assign(new Error(message), { name, code });
+    // One made for real: a port on this machine with nothing listening.
+    const closedPort = await freePort();
+    const realRefused = await fetch(`http://127.0.0.1:${closedPort}/`).then(
+      () => null,
+      (err) => err,
+    );
+    const preSend = [
+      ['ECONNREFUSED, made for real', realRefused],
+      ['EAI_AGAIN', fetchFailed(sysErr('getaddrinfo EAI_AGAIN europe-west4-aiplatform.googleapis.com', 'EAI_AGAIN', 'getaddrinfo'))],
+      ['ENOTFOUND', fetchFailed(sysErr('getaddrinfo ENOTFOUND europe-west99-aiplatform.googleapis.com', 'ENOTFOUND', 'getaddrinfo'))],
+      ['UND_ERR_CONNECT_TIMEOUT', fetchFailed(undiciErr('ConnectTimeoutError', 'Connect Timeout Error (attempted address: x:443, timeout: 10000ms)', 'UND_ERR_CONNECT_TIMEOUT'))],
+      ['ETIMEDOUT on connect', fetchFailed(sysErr('connect ETIMEDOUT 142.250.0.1:443', 'ETIMEDOUT', 'connect'))],
+      ['ETIMEDOUT on connect, every address (AggregateError)', fetchFailed(Object.assign(
+        new AggregateError([sysErr('connect ETIMEDOUT 142.250.0.1:443', 'ETIMEDOUT', 'connect'), sysErr('connect ETIMEDOUT [2a00::1]:443', 'ETIMEDOUT', 'connect')]),
+        { code: 'ETIMEDOUT' },
+      ))],
+    ];
+    const afterSend = [
+      ['ECONNRESET on read', fetchFailed(sysErr('read ECONNRESET', 'ECONNRESET', 'read'))],
+      ['UND_ERR_SOCKET', fetchFailed(undiciErr('SocketError', 'other side closed', 'UND_ERR_SOCKET'))],
+      ['terminated partway through the body', fetchFailed(sysErr('read ECONNRESET', 'ECONNRESET', 'read'), 'terminated')],
+      ['ETIMEDOUT on read', fetchFailed(sysErr('read ETIMEDOUT', 'ETIMEDOUT', 'read'))],
+      ['no code at all', new Error('socket hang up')],
+    ];
+    check(
+      'the real refused connection is shaped as expected',
+      realRefused instanceof TypeError && realRefused.cause?.code === 'ECONNREFUSED' && realRefused.cause?.syscall === 'connect',
+      `${realRefused?.message} ${realRefused?.cause?.code} ${realRefused?.cause?.syscall}`,
+    );
+    for (const [what, err] of preSend) {
+      const m = id();
+      const n = requests.length;
+      sdk = () => {
+        throw err;
+      };
+      await settled(textCall(m));
+      const s = await charged(L, m);
+      check(
+        `never sent, ${what}: nothing booked, nothing logged`,
+        requests.length > n && s.nano === 0 && s.calls === 0 && usageLines(m).length === 0 && docOf(S, MONTH).reservations.length === 0,
+        `${requests.length - n} attempt(s), ${s.nano} nano, ${s.calls} call(s), ${usageLines(m).length} line(s)`,
+      );
+    }
+    for (const [what, err] of afterSend) {
+      const m = id();
+      const n = requests.length;
+      sdk = () => {
+        throw err;
+      };
+      await settled(textCall(m));
+      const tries = requests.length - n;
+      const s = await charged(L, m);
+      const lines = usageLines(m);
+      check(
+        `maybe sent, ${what}: every attempt booked in full, marked assumed`,
+        tries >= 1 && s.nano === tries * WORST && s.calls === tries && s.assumed === true &&
+          lines.length === tries && lines.every((l) => l.assumed === true && l.noResponse === true),
+        `${tries} attempt(s), ${s.nano} nano of ${tries * WORST}, ${lines.length} line(s)`,
+      );
+    }
+
+    // End to end: three refused attempts, then an answer. Only the answer is booked.
+    const r1 = id();
+    const nr1 = requests.length;
+    sdk = (_req, i) => {
+      if (i - nr1 < 3) throw realRefused;
+      return okText();
+    };
+    const recovered = await settled(textCall(r1));
+    const r1Spend = await charged(L, r1);
+    check(
+      'refused three times, then answered: only the answer is booked',
+      recovered.value === 'ok' && requests.length - nr1 === 4 && r1Spend.nano === SETTLED && r1Spend.calls === 1 && usageLines(r1).length === 1 && !usageLines(r1)[0].assumed,
+      `${requests.length - nr1} attempt(s), ${r1Spend.nano} nano, ${r1Spend.calls} call(s), ${usageLines(r1).length} line(s)`,
+    );
+    // Refused every time: nothing booked, and every limit has the room it had.
+    const r2 = id();
+    const nr2 = requests.length;
+    const before = { month: await L.month(), left: await L.remaining(r2) };
+    sdk = () => {
+      throw realRefused;
+    };
+    const down = await settled(textCall(r2));
+    const after = { month: await L.month(), left: await L.remaining(r2) };
+    check(
+      'refused on every attempt: tried four times, nothing booked, the limits unchanged',
+      /failed after retries: fetch failed \(ECONNREFUSED\)/.test(down.error?.message) &&
+        requests.length - nr2 === MAX_ATTEMPTS &&
+        (await charged(L, r2)).nano === 0 &&
+        usageLines(r2).length === 0 &&
+        after.month.nano === before.month.nano &&
+        after.month.dayNano === before.month.dayNano &&
+        after.left === before.left &&
+        docOf(S, MONTH).reservations.length === 0,
+      `${down.error?.message}; ${requests.length - nr2} attempt(s); month ${before.month.nano}->${after.month.nano}, day ${before.month.dayNano}->${after.month.dayNano}, room ${before.left}->${after.left}`,
+    );
+    // The test blocker's error is not taken as never sent: a leaked call is booked.
+    const leaked = id();
+    sdk = () => {
+      throw fetchFailed(Object.assign(new Error('network access blocked in tests: connect example.com:443'), { code: 'ENETBLOCKED' }));
+    };
+    const nl = requests.length;
+    await settled(textCall(leaked));
+    check(
+      "the test blocker's ENETBLOCKED: one attempt, booked as maybe sent",
+      requests.length - nl === 1 && (await charged(L, leaked)).nano === WORST,
+      `${requests.length - nl} attempt(s)`,
+    );
+
     const g = id();
     sdk = () => ok200('ok', undefined);
     await textCall(g);
@@ -2867,6 +2983,101 @@ try {
         `stale copies archived: ${staleArchived.join(', ') || 'none'}`,
       );
 
+      /* ---- drafting on a cold instance (#5) ---- */
+      // Reported: boot restored only meta.json, so a resumed draft found no
+      // transcript and failed with "the transcript is empty", although the
+      // bucket had it. Each case below starts with nothing here but meta.json.
+      const COLD_TRANSCRIPT = [
+        { start: 0, end: 4, speaker: 'Speaker 1', text: 'COLDFIVE-ALPHA we open the meeting' },
+        { start: 5, end: 9, speaker: 'Speaker 2', text: 'COLDFIVE-BRAVO the budget is late' },
+      ];
+      const coldDraft = (id, status, extra = {}, { bucketMeta = true } = {}) => {
+        stalled(id, { status, runId: `run-${id.slice(-4)}`, ...extra });
+        put(`meetings/${id}/transcript.json`, JSON.stringify(COLD_TRANSCRIPT));
+        put(`meetings/${id}/speakers.json`, JSON.stringify(SPEAKERS));
+        // Only the meeting index here, as after a cold start.
+        seedMeeting(id, stored(id));
+        if (!bucketMeta) {
+          // Never archived: as Cloud Storage sees it, no generation either.
+          bucket.delete(`meetings/${id}/meta.json`);
+          generations.delete(`meetings/${id}/meta.json`);
+        }
+        return requests.length;
+      };
+      const draftedFrom = (n) => requests.slice(n).filter((r) => JSON.stringify(r.contents).includes('COLDFIVE'));
+      const draftText = (n) => draftedFrom(n)[0]?.contents[0].parts[0].text ?? '';
+      const onlyMetaHere = (id) => fs.readdirSync(meetingDir(id)).join();
+
+      // Opened (GET): the bucket and this copy both say drafting, the lease is
+      // another instance's and stale.
+      const D1 = '2026-12-05-colddrf1';
+      sdk = pipelineSdk();
+      const nD1 = coldDraft(D1, 'drafting', stale);
+      const hereD1 = onlyMetaHere(D1);
+      await api(base4, 'GET', `/api/meetings/${D1}`);
+      await until(() => ['complete', 'failed'].includes(stored(D1).status));
+      check(
+        'a draft interrupted on another instance resumes when opened on a cold one (#5)',
+        hereD1 === 'meta.json' &&
+          stored(D1).status === 'complete' &&
+          !stored(D1).error &&
+          callsSince(nD1).join() === 'minutes' &&
+          draftText(nD1).includes('Cheryl Lau: COLDFIVE-BRAVO'),
+        `here before: ${hereD1}; ${stored(D1).status} ${stored(D1).error ?? ''}; calls ${callsSince(nD1).join() || 'none'}`,
+      );
+
+      // No meta.json in the bucket, so nothing is adopted and resumeIfStalled
+      // fetches nothing; and the open's own restore of the transcript fails.
+      // Only runDrafting's restore can bring it.
+      const D2 = '2026-12-05-colddrf2';
+      const nD2 = coldDraft(D2, 'drafting', stale, { bucketMeta: false });
+      failDownloadOnce.add(`meetings/${D2}/transcript.json`);
+      await api(base4, 'GET', `/api/meetings/${D2}`);
+      await until(() => ['complete', 'failed'].includes(metaOf(D2).status));
+      failDownloadOnce.clear();
+      check(
+        'a resumed draft fetches the transcript itself when nothing else did (#5)',
+        metaOf(D2).status === 'complete' &&
+          !metaOf(D2).error &&
+          callsSince(nD2).join() === 'minutes' &&
+          draftText(nD2).includes('Cheryl Lau: COLDFIVE-BRAVO'),
+        `${metaOf(D2).status} ${metaOf(D2).error ?? ''}; calls ${callsSince(nD2).join() || 'none'}`,
+      );
+
+      // Redraft, asked for by a person, on an instance that has not opened it.
+      const D3 = '2026-12-05-colddrf3';
+      const nD3 = coldDraft(D3, 'complete');
+      put(`meetings/${D3}/minutes.json`, JSON.stringify({ minutes: MINUTES, markdown: '# earlier' }));
+      put(`meetings/${D3}/minutes.md`, '# earlier');
+      const r3 = await api(base4, 'POST', `/api/meetings/${D3}/minutes/regenerate`);
+      await until(() => stored(D3).status !== 'drafting' && callsSince(nD3).length > 0);
+      check(
+        'a redraft on a cold instance drafts from the saved transcript and names (#5)',
+        r3.status === 200 &&
+          stored(D3).status === 'complete' &&
+          !stored(D3).error &&
+          callsSince(nD3).join() === 'minutes' &&
+          draftText(nD3).includes('Cheryl Lau: COLDFIVE-BRAVO'),
+        `${r3.status} ${JSON.stringify(r3.body)}; ${stored(D3).status} ${stored(D3).error ?? ''}; calls ${callsSince(nD3).join() || 'none'}`,
+      );
+
+      // Names confirmed on an instance that has not opened the meeting.
+      const D4 = '2026-12-05-colddrf4';
+      const nD4 = coldDraft(D4, 'awaiting_speakers');
+      const r4 = await api(base4, 'PUT', `/api/meetings/${D4}/speakers`, {
+        speakers: [{ speakerId: 'Speaker 2', name: 'Cheryl Lau-Chan' }],
+      });
+      await until(() => ['complete', 'failed'].includes(stored(D4).status));
+      check(
+        'confirming names on a cold instance drafts with them (#5)',
+        r4.status === 200 &&
+          stored(D4).status === 'complete' &&
+          !stored(D4).error &&
+          callsSince(nD4).join() === 'minutes' &&
+          draftText(nD4).includes('Cheryl Lau-Chan: COLDFIVE-BRAVO'),
+        `${r4.status} ${JSON.stringify(r4.body)?.slice(0, 120)}; ${stored(D4).status} ${stored(D4).error ?? ''}; calls ${callsSince(nD4).join() || 'none'}`,
+      );
+
       // meta.json goes up last.
       const L10 = '2026-12-02-archive1';
       seedMeeting(L10, { status: 'complete' }, {
@@ -2908,6 +3119,27 @@ try {
           uploaded.readUInt32LE(40) === 200_000 &&
           !uploaded.subarray(44).includes(9),
         `${uploaded?.length} bytes uploaded of a ${fs.statSync(pcmFile).size}-byte file`,
+      );
+
+      // The case as reported (#5): a cold start, where boot restores only the
+      // meeting index and its stall scan resumes the draft -- nobody opens it.
+      const D5 = '2026-12-05-colddrf5';
+      stalled(D5, { status: 'drafting', runId: 'run-drf5', ...stale });
+      put(`meetings/${D5}/transcript.json`, JSON.stringify(COLD_TRANSCRIPT));
+      put(`meetings/${D5}/speakers.json`, JSON.stringify(SPEAKERS));
+      sdk = pipelineSdk();
+      const nD5 = requests.length;
+      await coldStart();
+      await until(() => ['complete', 'failed'].includes(stored(D5).status));
+      check(
+        'after a cold start the boot scan resumes the draft with the bucket transcript (#5)',
+        stored(D5).status === 'complete' &&
+          !stored(D5).error &&
+          draftedFrom(nD5).length === 1 &&
+          !requests.slice(nD5).some((r) => JSON.stringify(r.contents).includes(`meetings/${D5}/audio`)) &&
+          draftedFrom(nD5).every((r) => stageOfRequest(r) === 'minutes') &&
+          draftText(nD5).includes('Cheryl Lau: COLDFIVE-BRAVO'),
+        `${stored(D5).status} ${stored(D5).error ?? ''}; ${draftedFrom(nD5).map(stageOfRequest).join() || 'no calls'} for this meeting`,
       );
     } finally {
       config.gcsBucket = undefined;

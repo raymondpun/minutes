@@ -915,11 +915,32 @@ The defaults are about GBP 3, 4 and 10.
   limit, the call is refused. The checks run month, day, meeting, then the
   live-text half. Near a limit this can refuse a call that would in fact have
   cost much less.
+- **Each call is tried at most four times**, 2, 4 and 8 seconds apart, and every
+  attempt is reserved and settled on its own. Tried again: HTTP 429, 500, 502,
+  503 and 504, and a failure that the next attempt may not hit: a connection
+  dropped or refused, a DNS lookup that failed for now (`EAI_AGAIN`), a connect
+  timeout, an unreachable network. Not tried again: any other HTTP error, such
+  as a 400; a host name that does not exist (`ENOTFOUND`), which usually means a
+  mistyped `GOOGLE_CLOUD_LOCATION` and fails the same way every time; and a call
+  that got no answer for five minutes, or whose answer stopped arriving. Google
+  may already be billing that one, and sending it again would likely take as
+  long and cost up to four times as much. An error with neither a status nor a
+  known network code is tried again only if its message mentions a timeout, an
+  overload or one of those status numbers. The SDK reports a network failure
+  only as "fetch failed", so the meeting's error adds the code, for example
+  "draft-minutes failed after retries: fetch failed (ECONNRESET)". The code is
+  read out of the error in `server/src/net-errors.ts`.
 - **Settled after the call.** A response replaces the reservation with the
   measured cost, even when the response was no use, because Google bills it. An
-  HTTP error releases the reservation: nothing is charged. No answer at all (a
-  dropped connection, a timeout) charges the full reservation, marked as a guess,
-  because Google may have billed it.
+  HTTP error releases the reservation: nothing is charged. So does a call that
+  provably never left the server — connection refused, a failed DNS lookup, a
+  connect timeout, an unreachable network — because Google never saw it;
+  otherwise a short outage would fill the daily limit with four full
+  reservations per call. A call that may have reached Google and got no answer
+  (a connection dropped partway, a timeout waiting for the answer) charges the
+  full reservation, marked as a guess (`"assumed": true` in `usage.jsonl`),
+  because Google may have billed it. Each retried attempt of such a call is
+  charged again.
 
 ### What happens at a limit
 
@@ -1133,6 +1154,8 @@ server/src/
   store.ts            one directory per meeting, no database
   wav.ts              PCM framing
   gemini.ts           Vertex client, retries, JSON coercion
+  net-errors.ts       reading the network reason out of an error: the code,
+                        and whether the request ever left the server
   spend.ts            reserve before each call, settle after, usage.jsonl
   ledger.ts           the monthly spending record and the limit checks
   pricing.ts          list prices per model

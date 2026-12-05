@@ -38,8 +38,10 @@ function report(what) {
   }
 }
 
+// A code no part of the server knows, so a leaked model call is neither
+// retried (ENETUNREACH would be) nor taken as never sent: it fails at once.
 const blocked = (what) =>
-  Object.assign(new Error(`network access blocked in tests: ${what}`), { code: 'ENETUNREACH' });
+  Object.assign(new Error(`network access blocked in tests: ${what}`), { code: 'ENETBLOCKED' });
 
 /* Every TCP connection, TLS included, goes through Socket#connect. */
 const connect = net.Socket.prototype.connect;

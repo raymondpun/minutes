@@ -10,6 +10,7 @@ import {
   type LedgerStage,
   type MeetingSpend,
 } from './ledger.js';
+import { isPreSend } from './net-errors.js';
 import { costNano, toUsd } from './pricing.js';
 import * as store from './store.js';
 import type { MeetingUsage, MonthUsage, SpendStage } from './types.js';
@@ -224,13 +225,19 @@ export async function settleResponse(
 }
 
 /**
- * An HTTP error status means Google answered and did not bill. Anything else --
- * a dropped connection, a timeout -- may have been billed, so the reservation
- * is kept as the cost.
+ * An HTTP error status means Google answered and did not bill. A connection
+ * that failed before the request was sent (refused, no such host, a connect
+ * timeout) never reached Google, so nothing was billed either. Anything else --
+ * a connection dropped partway, a timeout waiting for the answer -- may have
+ * been billed, so the reservation is kept as the cost.
  */
 export async function settleError(held: CallHold, err: unknown): Promise<void> {
   const status = (err as { status?: unknown } | null | undefined)?.status;
   if (typeof status === 'number' && Number.isInteger(status) && status >= 400) {
+    ledger().release(held.hold);
+    return;
+  }
+  if (isPreSend(err)) {
     ledger().release(held.hold);
     return;
   }

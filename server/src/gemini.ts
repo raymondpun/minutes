@@ -1,6 +1,7 @@
 import { GoogleGenAI, ThinkingLevel } from '@google/genai';
 import type { Part } from '@google/genai';
 import { config } from './config.js';
+import { networkCode } from './net-errors.js';
 import {
   LedgerUnavailable,
   reserveCall,
@@ -102,15 +103,86 @@ export function resolveThinkingLevel(
 const RETRYABLE_STATUS = new Set([429, 500, 502, 503, 504]);
 const RETRYABLE = /\b(?:429|500|502|503|504)\b|deadline|unavailable|overloaded|timeout/i;
 
+/** Codes for a connection that failed in a way the next attempt may not. */
+const RETRYABLE_CODES = new Set([
+  'ECONNRESET',
+  'ECONNREFUSED',
+  'ETIMEDOUT',
+  'EPIPE',
+  'ECONNABORTED',
+  'ENETUNREACH',
+  'EHOSTUNREACH',
+  'ENETDOWN',
+  'EAI_AGAIN',
+  'UND_ERR_SOCKET',
+  'UND_ERR_CONNECT_TIMEOUT',
+]);
+
 /**
- * The SDK puts the HTTP status on its errors, and that settles it. The text is
- * a guess for errors without one: a 400 that mentions "2,500 tokens" reads the
- * same as a 500.
+ * Codes that fail at once, whatever the message says.
+ *
+ * ENOTFOUND is a host name that does not exist: a mistyped
+ * GOOGLE_CLOUD_LOCATION fails the same way every time. An abort is ours or the
+ * caller's, not the network's.
+ *
+ * The two undici timeouts: we set no request timeout, so each is undici's own
+ * five minutes of silence. UND_ERR_HEADERS_TIMEOUT is five minutes without an
+ * answer: Google may still be working on, and billing, that request.
+ * UND_ERR_BODY_TIMEOUT comes after the 200 headers, so Google has answered and
+ * billed it. Either way the same request again would likely take as long at
+ * the same cost, up to four times over.
+ *
+ * A code in neither set (gaxios's 'TimeoutError' when the sign-in token fetch
+ * times out, say) is left to the message check, as before codes were read.
+ */
+const NEVER_RETRY_CODES = new Set([
+  'ENOTFOUND',
+  'UND_ERR_HEADERS_TIMEOUT',
+  'UND_ERR_BODY_TIMEOUT',
+  'ABORT_ERR',
+  'AbortError',
+]);
+
+/**
+ * The SDK puts the HTTP status on its errors, and that settles it. Without one,
+ * a code we know settles it. The text is a guess for everything else: a 400
+ * that mentions "2,500 tokens" reads the same as a 500.
  */
 function isRetryable(err: unknown): boolean {
   const status = (err as { status?: unknown } | null | undefined)?.status;
   if (typeof status === 'number') return RETRYABLE_STATUS.has(status);
-  return RETRYABLE.test(err instanceof Error ? err.message : String(err));
+  const code = networkCode(err);
+  if (code !== undefined && RETRYABLE_CODES.has(code)) return true;
+  if (code !== undefined && NEVER_RETRY_CODES.has(code)) return false;
+  // Not every thrown value can be made into text (an object with no prototype
+  // cannot); one that cannot is not retried, rather than throwing here.
+  try {
+    return RETRYABLE.test(err instanceof Error ? String(err.message) : String(err));
+  } catch {
+    return false;
+  }
+}
+
+/**
+ * The error's message, with the network code when the message leaves it out.
+ * Never throws: it builds the error a failed stage reports.
+ */
+function describe(err: unknown): string {
+  let message: string;
+  try {
+    const raw = err instanceof Error ? err.message : err;
+    message = typeof raw === 'string' ? raw : String(raw);
+  } catch {
+    // An object with no usable toString, say Object.create(null).
+    return 'unknown error';
+  }
+  try {
+    const status = (err as { status?: unknown } | null | undefined)?.status;
+    const code = typeof status === 'number' ? undefined : networkCode(err);
+    return code === undefined || message.includes(code) ? message : `${message} (${code})`;
+  } catch {
+    return message;
+  }
 }
 
 /**
@@ -224,7 +296,7 @@ async function callVertex(opts: GenerateOptions): Promise<string> {
     } catch (err) {
       if (err instanceof SpendLimitError || err instanceof LedgerUnavailable) throw err;
       lastError = err;
-      const message = err instanceof Error ? err.message : String(err);
+      const message = describe(err);
       const retryable = isRetryable(err) && attempt < maxAttempts;
       console.warn(
         `[gemini] ${opts.label} attempt ${attempt}/${maxAttempts} failed: ${message}`,
@@ -235,11 +307,7 @@ async function callVertex(opts: GenerateOptions): Promise<string> {
     }
   }
 
-  throw new Error(
-    `${opts.label} failed after retries: ${
-      lastError instanceof Error ? lastError.message : String(lastError)
-    }`,
-  );
+  throw new Error(`${opts.label} failed after retries: ${describe(lastError)}`);
 }
 
 export async function generateJson<T>(opts: GenerateOptions): Promise<T> {
