@@ -29,6 +29,7 @@ import { BadInput, Busy, HttpError, requireStatus, TooManyRuns, wrap } from './h
 import { createLiveSession } from './live-session.js';
 import { flushLedger, meetingUsage, monthUsage, SpendLimitError } from './spend.js';
 import { registerUploadRoutes, UPLOAD_GONE } from './upload.js';
+import { deleteMeeting } from './meeting-delete.js';
 import type {
   FailedReason,
   FailedStage,
@@ -752,46 +753,11 @@ app.delete(
   }),
 );
 
-const NOT_DELETED =
-  'The meeting could not be deleted just now, so it has been kept. Try again in a moment.';
-
-/**
- * Delete a meeting: everything kept for it, here and in the bucket. In this
- * order, so that nothing brings it back:
- *  1. marked deleted in this process, so work already in flight for it -- a
- *     model call, an archive, an upload -- stops before writing anything;
- *  2. its tombstone in the bucket, which every instance's restore respects.
- *     Without it the meeting is kept: a delete the bucket did not record
- *     would come back on the next cold start;
- *  3. the local folder;
- *  4. every object it has in the bucket. A failure here leaves objects that
- *     the tombstone keeps from ever being restored, so it is logged, not
- *     answered.
- */
+/** Delete a meeting, here and in the bucket, for good (see meeting-delete.ts). */
 app.delete(
   '/api/meetings/:id',
   wrap(async (req, res) => {
-    const id = req.params.id!;
-    // The tombstone's name is built from the id: checked before anything.
-    store.meetingDir(id);
-    store.markDeleted(id);
-    try {
-      await gcs.writeTombstone(id);
-    } catch (err) {
-      store.unmarkDeleted(id);
-      console.error(`[delete] could not record the delete of ${id} in the bucket; kept:`, err);
-      throw new HttpError(503, NOT_DELETED);
-    }
-    await store.deleteMeeting(id);
-    if (gcs.enabled()) {
-      await gcs
-        .deleteMeetingObjects(id)
-        .catch((err) => console.warn(`[delete] could not remove every object of deleted ${id}:`, err));
-    }
-    // A long recording's pieces kept on this instance.
-    await discardTranscriptPieces(id).catch((err) =>
-      console.warn(`[pipeline] could not discard the transcript's pieces for deleted ${id}:`, err),
-    );
+    await deleteMeeting(req.params.id!);
     res.json({ ok: true });
   }),
 );
