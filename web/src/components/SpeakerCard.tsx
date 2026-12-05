@@ -207,8 +207,8 @@ function ClipList({
   if (!clips.length) return null;
   return (
     <ul className="clip-list" aria-label={`What ${speakerId} said`}>
-      {clips.map((clip) => (
-        <li key={`${clip.start}-${clip.end}`}>
+      {clips.map((clip, i) => (
+        <li key={`${clip.start}-${clip.end}-${i}`}>
           <ClipButton meetingId={meetingId} at={clip.start} playable={playable} subject={speakerId} />
           <span className="clip-text">{truncate(clip.text, 90)}</span>
         </li>
