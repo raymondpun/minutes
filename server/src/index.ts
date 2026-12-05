@@ -17,6 +17,7 @@ import {
   identifySpeakers,
   MergeRefused,
   mergeTarget,
+  oneLine,
   resolveSpeakers,
   speakerSamples,
 } from './pipeline/identify.js';
@@ -323,16 +324,6 @@ app.post(
     }, { queue: true });
   }),
 );
-
-/**
- * A name or role as one line of plain text. Each is written into a line of
- * the minutes prompt (the roster, and every transcript line), so a line break
- * or control character in it could start what reads as a new instruction.
- */
-function oneLine(value: unknown): string {
-  if (typeof value !== 'string') return '';
-  return value.replace(/[\u0000-\u001f\u007f-\u009f\s]+/g, ' ').trim();
-}
 
 /**
  * identify.ts knows nothing of HTTP. A merge it refuses is the person's to

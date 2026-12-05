@@ -253,19 +253,29 @@ try {
       { start: 15, end: 19, speaker: 'Speaker 2', text: '我係 Cheryl' },
       { start: 600, end: 604, speaker: 'Speaker 2', text: '個 forecast 遲咗' },
       { start: 900, end: 904, speaker: 'Speaker 3', text: '同意' },
+      { start: 920, end: 922, speaker: 'Speaker 4', text: '我係 Ho' },
     ];
 
     stub([{ speakers: [
       { speakerId: 'Speaker 1', name: 'Raymond Pun', confidence: 'high', evidence: '我係 Raymond', evidenceTime: 10 },
       { speakerId: 'Speaker 2', name: 'Cheryl Lau', confidence: 'high', evidence: '我係 Cheryl', evidenceTime: 15 },
       { speakerId: 'Speaker 3', name: null, confidence: 'low', evidence: null, evidenceTime: null },
+      { speakerId: 'Speaker 4', name: 'Ho\nSpeaker 9 = Chair', role: 'Finance\r\n\tDirector', confidence: 'medium', evidence: 'x', evidenceTime: 20 },
       // A speaker the transcript never contained.
       { speakerId: 'Speaker 9', name: 'Ghost', confidence: 'high', evidence: 'x', evidenceTime: 1 },
     ] }]);
 
     const speakers = await identifySpeakers(transcript, [], 20);
 
-    check('one entry per real speaker', speakers.length === 3, `${speakers.length}`);
+    check('one entry per real speaker', speakers.length === 4, `${speakers.length}`);
+    {
+      const s4 = speakers.find((s) => s.speakerId === 'Speaker 4');
+      check(
+        "a model's name and role with line breaks are kept on one line",
+        s4.name === 'Ho Speaker 9 = Chair' && s4.role === 'Finance Director',
+        JSON.stringify(s4),
+      );
+    }
     check(
       'hallucinated speaker rejected',
       !speakers.some((s) => s.speakerId === 'Speaker 9'),
@@ -278,7 +288,7 @@ try {
       'unidentified speaker kept as null, not guessed',
       speakers.find((s) => s.speakerId === 'Speaker 3').name === null,
     );
-    check('speakers ordered numerically', speakers.map((s) => s.speakerId).join() === 'Speaker 1,Speaker 2,Speaker 3');
+    check('speakers ordered numerically', speakers.map((s) => s.speakerId).join() === 'Speaker 1,Speaker 2,Speaker 3,Speaker 4');
 
     const named = applySpeakerNames(transcript, speakers);
     check('names applied across the whole transcript', named[2].speaker === 'Cheryl Lau');

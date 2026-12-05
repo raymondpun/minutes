@@ -74,17 +74,30 @@ export async function identifySpeakers(
     .sort((a, b) => compareSpeakerLabel(a[0], b[0]))
     .map(([speakerId, segmentCount]) => {
       const found = byId.get(speakerId);
-      const name = found?.name?.trim();
+      // Model output goes into the minutes prompt too, so it gets the same
+      // one-line rule as a name typed on the confirm screen.
+      const name = oneLine(found?.name);
       return {
         speakerId,
-        name: name && name.length > 0 ? name : null,
-        role: found?.role?.trim() || null,
+        name: name.length > 0 ? name : null,
+        role: oneLine(found?.role) || null,
         confidence: found?.confidence ?? 'low',
         evidence: found?.evidence ?? null,
         evidenceTime: found?.evidenceTime ?? null,
         segmentCount,
       };
     });
+}
+
+/**
+ * A name or role as one line of plain text. Each is written into a line of
+ * the minutes prompt (the roster, and every transcript line), so a line break
+ * or control character in it could start what reads as a new instruction.
+ * Used for names the model returns and names typed on the confirm screen.
+ */
+export function oneLine(value: unknown): string {
+  if (typeof value !== 'string') return '';
+  return value.replace(/[\u0000-\u001f\u007f-\u009f\s]+/g, ' ').trim();
 }
 
 /**
