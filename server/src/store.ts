@@ -35,6 +35,39 @@ const MEETING_ID = /^\d{4}-\d{2}-\d{2}-[a-z0-9]{8}$/;
 
 export const isMeetingId = (id: string): boolean => MEETING_ID.test(id);
 
+/**
+ * Meetings deleted while this process has been running. Work already in flight
+ * when a meeting is deleted -- a model call, an archive, an upload to the
+ * bucket -- finishes later, and each writer checks here so that it cannot put
+ * the meeting back. Not saved: after a restart the local folder is gone, and
+ * with a bucket the boot restore fills this in again from the tombstones
+ * (gcs.ts).
+ */
+const deletedMeetings = new Set<string>();
+
+export class MeetingDeleted extends Error {
+  constructor(id: string) {
+    super(`Meeting ${id} has been deleted`);
+    this.name = 'MeetingDeleted';
+  }
+}
+
+export function markDeleted(id: string): void {
+  deletedMeetings.add(id);
+}
+
+/** Only for a delete that could not be completed: the meeting is kept. */
+export function unmarkDeleted(id: string): void {
+  deletedMeetings.delete(id);
+}
+
+export const isDeleted = (id: string): boolean => deletedMeetings.has(id);
+
+/** Throw MeetingDeleted for a meeting deleted in this process. */
+export function refuseDeleted(id: string): void {
+  if (deletedMeetings.has(id)) throw new MeetingDeleted(id);
+}
+
 function dir(id: string): string {
   // Ids are server-generated hex, but never build a path from client input
   // without checking it.
@@ -209,6 +242,9 @@ export class RecordingClosed extends Error {
  */
 export function appendPcm(id: string, chunk: Buffer): Promise<void> {
   if (closedRecordings.has(id)) return Promise.reject(new RecordingClosed(id));
+  // reopenRecording clears the closed mark; a deleted meeting stays deleted,
+  // and the mkdir below would otherwise bring its folder back.
+  if (deletedMeetings.has(id)) return Promise.reject(new MeetingDeleted(id));
 
   let stream = appendStreams.get(id);
   if (!stream) {
@@ -448,7 +484,13 @@ function piecePath(id: string, key: string): string {
 
 export async function writeTranscriptPiece(id: string, key: string, text: string): Promise<void> {
   const file = piecePath(id, key);
-  await fsp.mkdir(path.dirname(file), { recursive: true });
+  refuseDeleted(id);
+  // Not recursive: the pieces folder is made inside the meeting's folder, never
+  // the meeting's folder itself. A piece that finishes after the meeting was
+  // deleted then fails here instead of bringing the folder back.
+  await fsp.mkdir(path.dirname(file)).catch((err: NodeJS.ErrnoException) => {
+    if (err.code !== 'EEXIST') throw err;
+  });
   const tmp = `${file}.${process.pid}.${crypto.randomBytes(4).toString('hex')}.tmp`;
   await fsp.writeFile(tmp, text);
   await fsp.rename(tmp, file);

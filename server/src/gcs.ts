@@ -4,9 +4,10 @@ import fsp from 'node:fs/promises';
 import path from 'node:path';
 import { pipeline } from 'node:stream/promises';
 import { Readable } from 'node:stream';
-import { Storage } from '@google-cloud/storage';
+import { Storage, type File } from '@google-cloud/storage';
 import { config, WAV_HEADER_BYTES, bytesPerSecond } from './config.js';
 import { LedgerConflict, type LedgerStorage } from './ledger.js';
+import * as store from './store.js';
 import { wavHeader } from './wav.js';
 
 let storage: Storage | undefined;
@@ -34,6 +35,76 @@ function conditionalClient(): Storage {
 
 export const enabled = (): boolean => Boolean(config.gcsBucket);
 
+/* ------------------------------------------------------ deleted meetings --- */
+
+/** The meeting an object belongs to, if it is one of a meeting's. */
+const meetingOfObject = (objectName: string): string | undefined =>
+  /^meetings\/([^/]+)\//.exec(objectName)?.[1];
+
+/**
+ * Every write of a meeting's object goes through here. Checked as late as
+ * possible -- right before the write -- and again once it has landed: a write
+ * already on its way when the meeting was deleted can finish after the delete
+ * has cleared the meeting's objects, and is then removed again. Throws
+ * MeetingDeleted either way, so the caller stops rather than carrying on with
+ * a meeting that is gone.
+ */
+async function writeUnlessDeleted<T>(file: File, write: () => Promise<T>): Promise<T> {
+  const id = meetingOfObject(file.name);
+  if (id !== undefined) store.refuseDeleted(id);
+  const result = await write();
+  if (id !== undefined && store.isDeleted(id)) {
+    await file
+      .delete({ ignoreNotFound: true })
+      .catch((err) => console.warn(`[archive] could not remove ${file.name}, written after its meeting was deleted:`, err));
+    throw new store.MeetingDeleted(id);
+  }
+  return result;
+}
+
+/**
+ * A deleted meeting's tombstone. Outside meetings/, so that deleting the
+ * meeting's objects cannot remove it, and not named like a recording, so the
+ * bucket's lifecycle rule never expires it. Every instance's restore checks
+ * for it: an object another instance wrote after the delete -- it has no way
+ * to know -- is then never brought back.
+ */
+const tombstoneName = (meetingId: string) => `deleted/${meetingId}`;
+
+/** Record that a meeting is deleted. Throws if the bucket did not take it. */
+export async function writeTombstone(meetingId: string): Promise<void> {
+  if (!config.gcsBucket) return;
+  await client()
+    .bucket(config.gcsBucket)
+    .file(tombstoneName(meetingId))
+    .save(JSON.stringify({ deletedAt: new Date().toISOString() }), {
+      resumable: false,
+      contentType: 'application/json',
+    });
+}
+
+/** Whether the meeting has a tombstone. Throws if the bucket cannot say. */
+export async function tombstoned(meetingId: string): Promise<boolean> {
+  if (!config.gcsBucket) return false;
+  const [exists] = await client().bucket(config.gcsBucket).file(tombstoneName(meetingId)).exists();
+  return exists;
+}
+
+/** Ids of every meeting with a tombstone. */
+async function tombstonedIds(): Promise<Set<string>> {
+  const files = await listUnder('deleted/', /^[a-z0-9-]{6,64}$/);
+  return new Set(files.map((f) => f.name.slice('deleted/'.length)));
+}
+
+/**
+ * Delete every object a meeting has: its documents, its recording, and both
+ * kinds of piece. Listed rather than named, so nothing added later is missed.
+ */
+export async function deleteMeetingObjects(meetingId: string): Promise<void> {
+  const files = await listUnder(`meetings/${meetingId}/`, /^.+$/);
+  await Promise.all(files.map((f) => f.delete({ ignoreNotFound: true })));
+}
+
 /**
  * Upload the full recording so Vertex can read it by reference. Inline audio is
  * capped at a request-size limit that a meeting of any real length blows past;
@@ -48,10 +119,8 @@ export async function uploadAudio(
 ): Promise<string> {
   if (!config.gcsBucket) throw new Error('GCS_BUCKET is not configured');
   const objectName = `meetings/${meetingId}/audio.wav`;
-  await client().bucket(config.gcsBucket).file(objectName).save(bytes, {
-    contentType,
-    resumable: false,
-  });
+  const file = client().bucket(config.gcsBucket).file(objectName);
+  await writeUnlessDeleted(file, () => file.save(bytes, { contentType, resumable: false }));
   return `gs://${config.gcsBucket}/${objectName}`;
 }
 
@@ -89,16 +158,17 @@ async function uploadWav(
   const header = wavHeader(dataLength);
   if (!config.gcsBucket) throw new Error('GCS_BUCKET is not configured');
 
-  const target = client()
-    .bucket(config.gcsBucket)
-    .file(objectName)
-    .createWriteStream({ contentType: 'audio/wav', resumable: true });
+  const file = client().bucket(config.gcsBucket).file(objectName);
+  const meetingId = meetingOfObject(objectName);
 
   async function* body() {
     yield header;
     if (dataLength <= 0) return;
     let sent = 0;
     for await (const chunk of source()) {
+      // A recording takes minutes to send. Deleted meanwhile, it is abandoned
+      // here, before the object exists.
+      if (meetingId !== undefined) store.refuseDeleted(meetingId);
       sent += (chunk as Buffer).length;
       yield chunk as Buffer;
     }
@@ -109,7 +179,9 @@ async function uploadWav(
     }
   }
 
-  await pipeline(Readable.from(body()), target);
+  await writeUnlessDeleted(file, () =>
+    pipeline(Readable.from(body()), file.createWriteStream({ contentType: 'audio/wav', resumable: true })),
+  );
   return `gs://${config.gcsBucket}/${objectName}`;
 }
 
@@ -121,6 +193,7 @@ async function uploadWav(
  */
 export async function downloadAudioToFile(meetingId: string, pcmPath: string): Promise<number> {
   if (!config.gcsBucket) throw new Error('GCS_BUCKET is not configured');
+  store.refuseDeleted(meetingId);
   const tmp = `${pcmPath}.${process.pid}.${Date.now().toString(36)}.tmp`;
   let bytes = 0;
   try {
@@ -226,10 +299,8 @@ export async function saveTranscriptPiece(
   text: string,
 ): Promise<void> {
   if (!config.gcsBucket) return;
-  await client()
-    .bucket(config.gcsBucket)
-    .file(`${pieceDocsPrefix(meetingId)}${pieceKey(key)}.json`)
-    .save(text, { resumable: false, contentType: 'application/json' });
+  const file = client().bucket(config.gcsBucket).file(`${pieceDocsPrefix(meetingId)}${pieceKey(key)}.json`);
+  await writeUnlessDeleted(file, () => file.save(text, { resumable: false, contentType: 'application/json' }));
 }
 
 /**
@@ -243,7 +314,12 @@ export async function replaceTranscriptPieces(meetingId: string, dir: string): P
   if (!config.gcsBucket) return;
   const prefix = pieceDocsPrefix(meetingId);
   const files = await listUnder(prefix, /^\d{2,4}\.json$/);
-  await fsp.mkdir(dir, { recursive: true });
+  store.refuseDeleted(meetingId);
+  // Not recursive: the pieces folder goes inside the meeting's folder, and a
+  // meeting deleted meanwhile has none to put it in.
+  await fsp.mkdir(dir).catch((err: NodeJS.ErrnoException) => {
+    if (err.code !== 'EEXIST') throw err;
+  });
   const names = new Set<string>();
   for (const file of files) {
     const name = file.name.slice(prefix.length);
@@ -391,6 +467,8 @@ const ARCHIVED = [
  */
 export async function archiveMeeting(meetingId: string, dir: string): Promise<number | undefined> {
   if (!config.gcsBucket) return;
+  // Nothing of a deleted meeting is archived. Checked again before each write.
+  if (store.isDeleted(meetingId)) return;
   const bucket = client().bucket(config.gcsBucket);
 
   // meta.json last, and only once the rest is there. A status in the bucket is
@@ -405,9 +483,8 @@ export async function archiveMeeting(meetingId: string, dir: string): Promise<nu
       } catch {
         return; // Stage has not produced this file yet.
       }
-      await bucket
-        .file(`meetings/${meetingId}/${name}`)
-        .save(contents, { resumable: false });
+      const file = bucket.file(`meetings/${meetingId}/${name}`);
+      await writeUnlessDeleted(file, () => file.save(contents, { resumable: false }));
     }),
   );
   return archiveMeta(meetingId, dir);
@@ -452,6 +529,7 @@ export async function documentArchived(meetingId: string, dir: string, name: str
  */
 export async function archiveMeta(meetingId: string, dir: string): Promise<number | undefined> {
   if (!config.gcsBucket) return undefined;
+  if (store.isDeleted(meetingId)) return undefined;
   let local: string;
   try {
     local = await fsp.readFile(path.join(dir, 'meta.json'), 'utf8');
@@ -487,6 +565,7 @@ export async function archiveMeta(meetingId: string, dir: string): Promise<numbe
 }
 
 async function download(
+  meetingId: string,
   objectName: string,
   dest: string,
 ): Promise<boolean> {
@@ -499,6 +578,9 @@ async function download(
   const file = client().bucket(config.gcsBucket!).file(objectName);
   const [exists] = await file.exists();
   if (!exists) return false;
+  // The only place a restore makes a meeting's folder: never for one deleted
+  // while this was being asked about.
+  if (store.isDeleted(meetingId)) return false;
   await fsp.mkdir(path.dirname(dest), { recursive: true });
   const [contents] = await file.download();
   // Written aside and linked into place, which fails if the file appeared
@@ -542,7 +624,10 @@ export async function replaceFromBucket(
 ): Promise<void> {
   if (!config.gcsBucket) return;
   const bucket = client().bucket(config.gcsBucket);
-  await fsp.mkdir(dir, { recursive: true });
+  // No mkdir: this takes over a meeting already on this instance, so its
+  // folder is here unless the meeting has been deleted, and then nothing may
+  // make it again. The writes below fail instead.
+  store.refuseDeleted(meetingId);
   for (const name of names) {
     const dest = path.join(dir, name);
     const file = bucket.file(`meetings/${meetingId}/${name}`);
@@ -570,30 +655,56 @@ export async function replaceFromBucket(
 export async function restoreIndex(meetingsRoot: string): Promise<number> {
   if (!config.gcsBucket) return 0;
 
-  const [files] = await client()
-    .bucket(config.gcsBucket)
-    .getFiles({ prefix: 'meetings/', matchGlob: '**/meta.json' });
+  // Listed once, not asked per meeting: a deleted meeting is never restored,
+  // so neither listed nor resumed by the boot scan that follows.
+  const [[files], deleted] = await Promise.all([
+    client().bucket(config.gcsBucket).getFiles({ prefix: 'meetings/', matchGlob: '**/meta.json' }),
+    tombstonedIds(),
+  ]);
 
   const results = await Promise.all(
     files.map(async (file) => {
       const match = /^meetings\/([^/]+)\/meta\.json$/.exec(file.name);
       if (!match) return false;
       const meetingId = match[1]!;
-      return download(file.name, path.join(meetingsRoot, meetingId, 'meta.json'));
+      if (deleted.has(meetingId)) {
+        store.markDeleted(meetingId);
+        // Written after the delete by an instance that could not know of it.
+        // Harmless with the tombstone there, but recordings of people should
+        // not outlive the meeting, so cleared now rather than left.
+        console.warn(`[boot] ${meetingId} is deleted but still has objects; removing them`);
+        void deleteMeetingObjects(meetingId).catch((err) =>
+          console.warn(`[boot] could not remove the objects of deleted ${meetingId}:`, err),
+        );
+        return false;
+      }
+      if (store.isDeleted(meetingId)) return false;
+      return download(meetingId, file.name, path.join(meetingsRoot, meetingId, 'meta.json'));
     }),
   );
+  for (const meetingId of deleted) store.markDeleted(meetingId);
   return results.filter(Boolean).length;
 }
 
 /**
  * Fetch one meeting's documents, for when it is actually opened. Cheap to call
  * repeatedly -- anything already on disk is skipped.
+ *
+ * Nothing for a deleted meeting, and no folder made for it: the routes then
+ * answer as for a meeting that never existed. A meeting deleted on another
+ * instance is found by its tombstone, and this instance's copy goes too.
  */
 export async function restoreMeeting(meetingId: string, dir: string): Promise<number> {
   if (!config.gcsBucket) return 0;
+  if (store.isDeleted(meetingId)) return 0;
+  if (await tombstoned(meetingId)) {
+    store.markDeleted(meetingId);
+    await store.deleteMeeting(meetingId);
+    return 0;
+  }
   const results = await Promise.all(
     ARCHIVED.map((name) =>
-      download(`meetings/${meetingId}/${name}`, path.join(dir, name)),
+      download(meetingId, `meetings/${meetingId}/${name}`, path.join(dir, name)),
     ),
   );
   return results.filter(Boolean).length;
@@ -635,15 +746,17 @@ export async function writeVersioned(
   if (!config.gcsBucket) throw new Error('GCS_BUCKET is not configured');
   const file = conditionalClient().bucket(config.gcsBucket).file(objectName);
   try {
-    await file.save(text, {
-      resumable: false,
-      contentType: 'application/json',
-      // On a checksum mismatch the library deletes the object it just wrote.
-      // For the spending record that would be the whole month. A damaged copy
-      // fails to parse instead, and calls are refused until it is looked at.
-      validation: false,
-      preconditionOpts: { ifGenerationMatch: expected ?? 0 },
-    });
+    await writeUnlessDeleted(file, () =>
+      file.save(text, {
+        resumable: false,
+        contentType: 'application/json',
+        // On a checksum mismatch the library deletes the object it just wrote.
+        // For the spending record that would be the whole month. A damaged copy
+        // fails to parse instead, and calls are refused until it is looked at.
+        validation: false,
+        preconditionOpts: { ifGenerationMatch: expected ?? 0 },
+      }),
+    );
   } catch (err) {
     if ((err as { code?: unknown }).code === 412) throw new LedgerConflict();
     throw err;

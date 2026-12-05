@@ -71,7 +71,7 @@ export const wrap =
             ? 409
             : err instanceof store.BadMeetingId || err instanceof BadInput
               ? 400
-              : (err as NodeJS.ErrnoException)?.code === 'ENOENT'
+              : (err as NodeJS.ErrnoException)?.code === 'ENOENT' || err instanceof store.MeetingDeleted
                 ? 404
                 : 500;
       if (status === 500) console.error(`[api] ${req.method} ${req.path} failed:`, err);

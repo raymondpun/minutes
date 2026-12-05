@@ -2,6 +2,7 @@ import { GoogleGenAI, ThinkingLevel } from '@google/genai';
 import type { Part } from '@google/genai';
 import { config } from './config.js';
 import { networkCode } from './net-errors.js';
+import { MeetingDeleted, refuseDeleted } from './store.js';
 import {
   LedgerUnavailable,
   reserveCall,
@@ -207,6 +208,10 @@ export function __setGeneratorForTests(fn: Generator | undefined): void {
 }
 
 export async function generate(opts: GenerateOptions): Promise<string> {
+  // Before anything is reserved or sent, test seam included: nothing is paid
+  // for a meeting once it has been deleted. Thrown as MeetingDeleted, which the
+  // pipeline takes as "deleted", never as a failure to record or retry.
+  if (opts.meetingId !== undefined) refuseDeleted(opts.meetingId);
   if (override) return override(opts);
   return callVertex(opts);
 }
@@ -219,6 +224,9 @@ async function callVertex(opts: GenerateOptions): Promise<string> {
   let lastError: unknown;
 
   for (let attempt = 1; attempt <= maxAttempts; attempt++) {
+    // Again before each retry: the meeting may have been deleted while the
+    // last attempt was out.
+    if (opts.meetingId !== undefined) refuseDeleted(opts.meetingId);
     const started = Date.now();
     let held: CallHold;
     try {
@@ -294,7 +302,9 @@ async function callVertex(opts: GenerateOptions): Promise<string> {
       console.log(`[gemini] ${opts.label} ok in ${Date.now() - started}ms`);
       return text;
     } catch (err) {
-      if (err instanceof SpendLimitError || err instanceof LedgerUnavailable) throw err;
+      if (err instanceof SpendLimitError || err instanceof LedgerUnavailable || err instanceof MeetingDeleted) {
+        throw err;
+      }
       lastError = err;
       const message = describe(err);
       const retryable = isRetryable(err) && attempt < maxAttempts;
