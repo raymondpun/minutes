@@ -23,7 +23,7 @@ import type {
   MeetingMeta,
   MeetingSnapshot,
   MonthUsage,
-  SpeakerIdentification,
+  SpeakerConfirmation,
   SpendScope,
   UploadOffer,
 } from './types';
@@ -498,7 +498,7 @@ export default function App() {
     }
   };
 
-  const confirmSpeakers = async (speakers: SpeakerIdentification[]) => {
+  const confirmSpeakers = async (speakers: SpeakerConfirmation[]) => {
     if (!meta) return;
     setBusy(true);
     setError(null);
@@ -790,7 +790,7 @@ interface ReviewProps {
   busy: boolean;
   error: string | null;
   onProcessUpload: () => void;
-  onConfirmSpeakers: (speakers: SpeakerIdentification[]) => void;
+  onConfirmSpeakers: (speakers: SpeakerConfirmation[]) => void;
   onRetry: () => void;
   onRedraft: () => void;
   onRetranscribe: () => void;
@@ -917,9 +917,12 @@ function ReviewBody({
     return (
       <>
         <Speakers
+          meetingId={meta.id}
           speakers={speakers}
-          transcript={transcript}
+          samples={snapshot.speakerSamples ?? null}
           expectedAttendees={meta.expectedAttendees}
+          audioAvailable={snapshot.audioAvailable}
+          source={meta.source ?? 'microphone'}
           busy={busy}
           onConfirm={onConfirmSpeakers}
         />

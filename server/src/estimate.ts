@@ -1,6 +1,10 @@
 import { bytesPerSecond, config, liveChunkBytes } from './config.js';
 import { MAX_ATTEMPTS } from './gemini.js';
-import { applySpeakerNames, IDENTIFY_MAX_OUTPUT_TOKENS } from './pipeline/identify.js';
+import {
+  applySpeakerNames,
+  IDENTIFY_MAX_OUTPUT_TOKENS,
+  resolveSpeakers,
+} from './pipeline/identify.js';
 import { MINUTES_MAX_OUTPUT_TOKENS } from './pipeline/minutes.js';
 import { TRANSCRIBE_MAX_OUTPUT_TOKENS, transcriptionPlan } from './pipeline/transcribe.js';
 import {
@@ -157,8 +161,9 @@ function stageCeilings(
     bytes(
       minutesPrompt({
         meta: { ...meta, apologies: meta.apologies ?? [], agenda: meta.agenda ?? [] },
+        // As runDrafting builds it: merged labels named and dropped from the roster.
         transcript: applySpeakerNames(transcript, speakers),
-        speakers,
+        speakers: resolveSpeakers(speakers),
       }),
     ) +
     schemaBytes(MINUTES_SCHEMA) +

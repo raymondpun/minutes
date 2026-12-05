@@ -1,6 +1,7 @@
-import { useRef, useState } from 'react';
+import { useState } from 'react';
 import { api } from '../lib/api';
 import AiCost from '../components/AiCost';
+import ClipButton from '../components/ClipButton';
 import { runBlocked, runCostText } from '../lib/spend';
 import type {
   Evidence,
@@ -444,41 +445,7 @@ function Quote({
   /** Render just the play control, for the transcript where the text follows. */
   timeOnly?: boolean;
 }) {
-  const [state, setState] = useState<'idle' | 'loading' | 'playing' | 'gone'>('idle');
-  const audioRef = useRef<HTMLAudioElement | null>(null);
-
-  const play = async () => {
-    if (state === 'playing') {
-      audioRef.current?.pause();
-      setState('idle');
-      return;
-    }
-    setState('loading');
-    try {
-      const audio = new Audio(api.clipUrl(meetingId, evidence.time));
-      audioRef.current = audio;
-      audio.onended = () => setState('idle');
-      audio.onerror = () => setState('gone');
-      await audio.play();
-      setState('playing');
-    } catch {
-      setState('gone');
-    }
-  };
-
-  const control =
-    playable && state !== 'gone' ? (
-      <button
-        className="clip-play"
-        onClick={play}
-        aria-label={`Play the recording at ${formatTime(evidence.time)}`}
-      >
-        {state === 'playing' ? '❚❚' : state === 'loading' ? '…' : '▶'}
-        <span className="t">{formatTime(evidence.time)}</span>
-      </button>
-    ) : (
-      <span className="t">{formatTime(evidence.time)}</span>
-    );
+  const control = <ClipButton meetingId={meetingId} at={evidence.time} playable={playable} />;
 
   if (timeOnly) return control;
 
@@ -488,15 +455,6 @@ function Quote({
       “{evidence.quote}”
     </p>
   );
-}
-
-function formatTime(seconds: number): string {
-  const h = Math.floor(seconds / 3600);
-  const m = Math.floor((seconds % 3600) / 60);
-  const s = Math.floor(seconds % 60);
-  const mm = m.toString().padStart(2, '0');
-  const ss = s.toString().padStart(2, '0');
-  return h > 0 ? `${h}:${mm}:${ss}` : `${mm}:${ss}`;
 }
 
 function formatDate(iso: string): string {

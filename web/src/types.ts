@@ -146,6 +146,47 @@ export interface SpeakerIdentification {
   evidence?: string | null;
   evidenceTime?: number | null;
   segmentCount: number;
+  /**
+   * Set by the person confirming: this label is the same person as `sameAs`
+   * (another speakerId). Always points at a speaker that is not itself merged.
+   * Absent on unmerged speakers and on lists saved before merging existed.
+   */
+  sameAs?: string;
+  /**
+   * Set by the person confirming: this voice is not a member of the meeting (a
+   * video, a waiter, a passer-by). Its `name`, if any, is a description.
+   * Never set together with `sameAs`.
+   */
+  notParticipant?: true;
+}
+
+/** One speaker's entry in PUT /api/meetings/:id/speakers. */
+export interface SpeakerConfirmation {
+  speakerId: string;
+  /** Empty clears the name. Ignored (cleared) on a merged speaker. */
+  name: string;
+  /** Null keeps the saved role. */
+  role: string | null;
+  sameAs: string | null;
+  notParticipant: boolean;
+}
+
+/** One sentence a speaker said, to play back on the confirm screen. */
+export interface SpeakerClip {
+  /** Seconds from the start; also the `at` passed to /clip. */
+  start: number;
+  end: number;
+  /** The sentence's verbatim text. */
+  text: string;
+}
+
+/** Worked out by the server from the transcript; only sent at awaiting_speakers. */
+export interface SpeakerSample {
+  speakerId: string;
+  /** Total seconds this label spoke, never negative. */
+  talkSeconds: number;
+  /** Up to 4, in time order. */
+  clips: SpeakerClip[];
 }
 
 export interface LiveLine {
@@ -238,6 +279,8 @@ export interface MeetingSnapshot {
   meta: MeetingMeta;
   transcript: TranscriptSegment[];
   speakers: SpeakerIdentification[];
+  /** An array while the meeting is at awaiting_speakers, else null. */
+  speakerSamples?: SpeakerSample[] | null;
   minutes: Minutes | null;
   markdown: string | null;
   live: LiveLine[];

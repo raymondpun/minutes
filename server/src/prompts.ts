@@ -387,11 +387,26 @@ export function minutesPrompt(args: {
   const { meta, transcript, speakers } = args;
 
   const roster = speakers
-    .map(
-      (s) =>
-        `  ${s.speakerId} = ${s.name ?? 'UNIDENTIFIED'}${s.role ? ` (${s.role})` : ''}`,
+    .map((s) =>
+      s.notParticipant
+        ? `  ${s.speakerId} = ${s.name ? `${s.name} -- ` : ''}NOT A PARTICIPANT`
+        : `  ${s.speakerId} = ${s.name ?? 'UNIDENTIFIED'}${s.role ? ` (${s.role})` : ''}`,
     )
     .join('\n');
+
+  // Only when someone marked a voice as not a participant, so every other
+  // meeting's prompt -- and so its price and its minutes -- is unchanged.
+  const notParticipantRule = speakers.some((s) => s.notParticipant)
+    ? `
+A voice marked NOT A PARTICIPANT is not a member of the meeting: a video that
+was played, a waiter, a passer-by. Its lines appear in the transcript under the
+description or label shown in the roster. NEVER list it in present or in
+attendance, and NEVER attribute a proposal, seconding, vote, decision or action
+to it. Mention what it said only where it matters to the discussion (for
+example "A video was shown in which ..."), never as a contribution by an
+attendee.
+`
+    : '';
 
   const body = transcript
     .map((s) => `[${s.start.toFixed(1)}s] ${s.speaker}: ${s.text}`)
@@ -427,7 +442,7 @@ ${roster || '  (none identified)'}
 Use real names throughout the minutes. Where a speaker is UNIDENTIFIED, write
 "An unidentified attendee" rather than "Speaker 3", and add a flaggedForReview
 note so the secretary can fill in the name.
-
+${notParticipantRule}
 LANGUAGE OF THE MINUTES
 The meeting was conducted in Cantonese mixed with English. THE MINUTES ARE
 BILINGUAL: every drafted part is written twice, once in FORMAL BUSINESS

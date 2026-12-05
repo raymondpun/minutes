@@ -3,6 +3,7 @@ import type {
   MeetingSnapshot,
   MeetingSource,
   MonthUsage,
+  SpeakerConfirmation,
   SpeakerIdentification,
   UploadOffer,
 } from '../types';
@@ -92,7 +93,7 @@ export const api = {
   stopMeeting: (id: string) =>
     request<MeetingMeta>(`/api/meetings/${id}/stop`, { method: 'POST' }),
 
-  confirmSpeakers: (id: string, speakers: SpeakerIdentification[]) =>
+  confirmSpeakers: (id: string, speakers: SpeakerConfirmation[]) =>
     request<{ speakers: SpeakerIdentification[] }>(`/api/meetings/${id}/speakers`, {
       method: 'PUT',
       body: JSON.stringify({ speakers }),
@@ -162,8 +163,14 @@ export const api = {
   deleteMeeting: (id: string) =>
     request<{ ok: boolean }>(`/api/meetings/${id}`, { method: 'DELETE' }),
 
+  /**
+   * One decimal place, rounded up. The server plays the segment containing
+   * `at`, and the previous speaker's segment usually ends exactly where the
+   * next begins (12.34), so rounding down (12.3) would play the previous
+   * speaker. The epsilon keeps an exact tenth (12.3) from becoming 12.4.
+   */
   clipUrl: (id: string, at: number) =>
-    `/api/meetings/${id}/clip?at=${encodeURIComponent(Math.max(0, Math.round(at)))}`,
+    `/api/meetings/${id}/clip?at=${encodeURIComponent(Math.ceil(Math.max(0, at) * 10 - 1e-9) / 10)}`,
 
   docxUrl: (id: string) => `/api/meetings/${id}/minutes.docx`,
   minutesUrl: (id: string) => `/api/meetings/${id}/minutes.md`,
