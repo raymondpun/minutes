@@ -149,17 +149,42 @@ const NEVER_RETRY_CODES = new Set([
  * AggregateError (one error per address tried) and the errors inside it.
  */
 function networkCode(err: unknown): string | undefined {
-  let level: unknown[] = [err];
-  for (let depth = 0; depth < 5 && level.length > 0; depth++) {
-    const next: unknown[] = [];
-    for (const e of level) {
-      if (e === null || typeof e !== 'object') continue;
-      const { code, cause, errors } = e as { code?: unknown; cause?: unknown; errors?: unknown };
-      if (typeof code === 'string') return code;
-      if (cause !== undefined) next.push(cause);
-      if (Array.isArray(errors)) next.push(...errors);
+  return findInCauses(err, (e) => {
+    const { code } = e as { code?: unknown };
+    return typeof code === 'string' ? code : undefined;
+  });
+}
+
+/**
+ * The first answer `look` gives for the error or anything it was caused by,
+ * breadth first. Bounded in depth and in entries looked at, each looked at
+ * once, so a cause that loops back or an AggregateError of thousands cannot
+ * hang a retry decision; a getter that throws counts as nothing found.
+ */
+function findInCauses<T>(err: unknown, look: (e: object) => T | undefined): T | undefined {
+  const MAX_DEPTH = 5;
+  const MAX_ENTRIES = 50;
+  try {
+    const seen = new Set<object>();
+    let level: unknown[] = [err];
+    for (let depth = 0; depth < MAX_DEPTH && level.length > 0; depth++) {
+      const next: unknown[] = [];
+      for (const e of level) {
+        if (e === null || typeof e !== 'object' || seen.has(e)) continue;
+        if (seen.size >= MAX_ENTRIES) return undefined;
+        seen.add(e);
+        const found = look(e);
+        if (found !== undefined) return found;
+        const { cause, errors } = e as { cause?: unknown; errors?: unknown };
+        if (cause !== undefined) next.push(cause);
+        if (Array.isArray(errors)) {
+          for (const inner of errors.slice(0, MAX_ENTRIES)) next.push(inner);
+        }
+      }
+      level = next;
     }
-    level = next;
+  } catch {
+    // A getter that throws: treat it as an error with nothing to read.
   }
   return undefined;
 }
@@ -178,12 +203,26 @@ function isRetryable(err: unknown): boolean {
   return RETRYABLE.test(err instanceof Error ? err.message : String(err));
 }
 
-/** The error's message, with the network code when the message leaves it out. */
+/**
+ * The error's message, with the network code when the message leaves it out.
+ * Never throws: it builds the error a failed stage reports.
+ */
 function describe(err: unknown): string {
-  const message = err instanceof Error ? err.message : String(err);
-  const status = (err as { status?: unknown } | null | undefined)?.status;
-  const code = typeof status === 'number' ? undefined : networkCode(err);
-  return code === undefined || message.includes(code) ? message : `${message} (${code})`;
+  let message: string;
+  try {
+    const raw = err instanceof Error ? err.message : err;
+    message = typeof raw === 'string' ? raw : String(raw);
+  } catch {
+    // An object with no usable toString, say Object.create(null).
+    return 'unknown error';
+  }
+  try {
+    const status = (err as { status?: unknown } | null | undefined)?.status;
+    const code = typeof status === 'number' ? undefined : networkCode(err);
+    return code === undefined || message.includes(code) ? message : `${message} (${code})`;
+  } catch {
+    return message;
+  }
 }
 
 /**
