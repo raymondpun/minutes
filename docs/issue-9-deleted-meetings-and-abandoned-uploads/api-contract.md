@@ -137,3 +137,71 @@ is no event to clean up on.
 
 - Should a GET of a deleted id answer 404 or 410? → **404**, the same as an unknown id. Nothing in
   the web app distinguishes them.
+
+## Revision 2: after review (supersedes the sections above where they differ)
+
+The code and security reviews ran on 41df4ac. These changes come from their findings.
+
+### DELETE /api/meetings/:id
+
+**Responses:**
+- **404 `{ error }`:** the id fails `store.isMeetingId`, or the meeting exists nowhere. Nowhere
+  means no local `meta.json`, no object under `meetings/<id>/` in the bucket, and no tombstone.
+  The bucket check is one listing with `maxResults: 1`. Nothing is marked and no tombstone is
+  written.
+- **200:** for a meeting that already has a tombstone, so a repeated DELETE does no harm.
+- **503:** only when the bucket confirms the tombstone is absent.
+
+**Two states in this process, `deleting` then `deleted`:**
+- **`deleting`** is set before the tombstone write. While in it:
+  - new bucket writes, paid model calls and restores for the id are refused;
+  - a write that was already in flight and lands is left alone, not deleted;
+  - `recordFailure` does not record refused work yet.
+- **`deleted`** is set once the tombstone is confirmed. From then on, a write that lands is
+  deleted after it lands, as now.
+
+**If the tombstone write fails:**
+1. Ask the bucket whether `deleted/<id>` exists (`tombstoned`).
+2. If it does, the delete went through: carry on and answer 200.
+3. If it does not, or that check fails as well, clear `deleting` and answer 503 "kept".
+4. Then record any work that was refused while `deleting` as an ordinary failure of its stage, so
+   the meeting does not sit in a working status. Tell the person the work stopped because a delete
+   was attempted, and that they can try again.
+
+The rule for `recordFailure` is to stay silent only when the meeting is actually deleted, not
+whenever the error is `MeetingDeleted`.
+
+**Two DELETEs of the same id at once share one attempt.** Keep a map from id to the attempt in
+progress; a second DELETE awaits it. A failed second attempt therefore can never undo a delete
+that succeeded.
+
+`createMeeting` picks a new id if the random one is in the deleted or deleting set.
+
+New delete-flow code goes in a new module, `server/src/meeting-delete.ts`. index.ts is already
+1843 lines.
+
+### Restore
+
+- **`restoreIndex`:** if listing `deleted/` fails, do not discard the meeting listing. Instead,
+  check `tombstoned(id)` for each meeting before restoring it. If that check fails too, leave the
+  meeting out of this boot's index rather than risk restoring a deleted meeting.
+- **`restoreMeeting` for an id already marked deleted:** remove a leftover local folder if there
+  is one. In the tombstone branch, also start `deleteMeetingObjects(id)` in the background, so the
+  recording does not wait for a boot to be removed.
+- **The meeting list** (`GET /api/meetings`) leaves out ids in the deleted set.
+
+### Sweep
+
+- **Another instance.** Before the `setup`/`failed` branch writes anything to the bucket, read the
+  archived `meetings/<id>/meta.json` with `readVersioned`. Act only if:
+  - it is absent; or
+  - its status is the same as the local one, its lease is not held by another instance, and it is
+    not newer than the local one.
+
+  For the `uploaded` branch, the archived meta must also still say `uploaded`.
+- **Confirmed means size and MD5 both match.** The sweep calls `audioMatchesFile` in a strict mode
+  that returns false when the object has no `md5Hash`. Other callers keep today's behaviour.
+- **Expiry.** With a finite `RETAIN_AUDIO_DAYS`, keep the local `audio.pcm` when the bucket copy's
+  `timeCreated + RETAIN_AUDIO_DAYS` falls within `uploadAbandonHours` of now. The local file would
+  otherwise be the only copy to outlive the bucket's.
+- Remove the redundant `store.deleteUpload(id)` before `startAgain`.
