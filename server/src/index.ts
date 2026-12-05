@@ -13,7 +13,10 @@ import * as gcs from './gcs.js';
 import { buildTranscript, discardTranscriptPieces } from './pipeline/transcribe.js';
 import {
   applySpeakerNames,
+  flattenMerges,
   identifySpeakers,
+  MergeRefused,
+  mergeTarget,
   resolveSpeakers,
   speakerSamples,
 } from './pipeline/identify.js';
@@ -332,43 +335,15 @@ function oneLine(value: unknown): string {
 }
 
 /**
- * The label a speaker is said to be the same person as, or undefined for none.
- * It must name another speaker of this meeting exactly; it is only ever
- * compared, never used to build a path.
+ * identify.ts knows nothing of HTTP. A merge it refuses is the person's to
+ * fix, so it is answered as a 400 like any other bad input.
  */
-function mergeTarget(value: unknown, self: string, known: ReadonlySet<string>): string | undefined {
-  if (value === undefined || value === null || value === '') return undefined;
-  if (typeof value !== 'string' || !known.has(value)) {
-    throw new BadInput('A speaker can only be merged with another speaker of this meeting.');
+function mergeRule<T>(fn: () => T): T {
+  try {
+    return fn();
+  } catch (err) {
+    throw err instanceof MergeRefused ? new BadInput(err.message) : err;
   }
-  if (value === self) throw new BadInput('A speaker cannot be merged with itself.');
-  return value;
-}
-
-/**
- * Point every merged speaker straight at the unmerged one it ends at (C->B,
- * B->A saves C->A), so readers never follow a chain. A merged speaker stands
- * for its target: its name is cleared and it cannot also be a non-participant.
- * A circle has no speaker to end at and is refused.
- */
-function flattenMerges(speakers: SpeakerIdentification[]): SpeakerIdentification[] {
-  const sameAs = new Map<string, string>();
-  for (const s of speakers) if (s.sameAs) sameAs.set(s.speakerId, s.sameAs);
-  const known = new Set(speakers.map((s) => s.speakerId));
-  return speakers.map((s) => {
-    if (!s.sameAs) return s;
-    const seen = new Set([s.speakerId]);
-    let at = s.sameAs;
-    while (sameAs.has(at)) {
-      if (seen.has(at)) throw new BadInput('Speakers cannot be merged in a circle.');
-      seen.add(at);
-      at = sameAs.get(at)!;
-    }
-    const { notParticipant: _notParticipant, sameAs: _sameAs, ...rest } = s;
-    // Only a hand-edited file can point outside the list; leave that one unmerged.
-    if (!known.has(at)) return rest;
-    return { ...rest, name: null, sameAs: at };
-  });
 }
 
 /**
@@ -406,7 +381,7 @@ app.put(
         if (typed.length > LIMITS.field || role.length > LIMITS.field) {
           throw new BadInput(`A speaker's name or role is longer than ${LIMITS.field} characters.`);
         }
-        const sameAs = mergeTarget(patch.sameAs, s.speakerId, known);
+        const sameAs = mergeRule(() => mergeTarget(patch.sameAs, s.speakerId, known));
         // A merged label is named by its target; a name typed here as well is dropped.
         const name = sameAs ? '' : typed;
         // Written only when set, so an unmerged participant's entry keeps the
@@ -422,7 +397,7 @@ app.put(
           ...(patch.notParticipant === true ? { notParticipant: true as const } : {}),
         };
       });
-      const merged = flattenMerges(patched);
+      const merged = mergeRule(() => flattenMerges(patched));
 
       // Never let a cold instance's empty roster overwrite a real one. This
       // endpoint drives its merge from what is on disk, and readSpeakers returns

@@ -132,30 +132,87 @@ export function resolveSpeakers(speakers: SpeakerIdentification[]): SpeakerIdent
 }
 
 /**
- * Merged label -> the unmerged label it ends at. Saving flattens chains, but
- * speakers.json can be edited by hand, so a `sameAs` naming an unknown label,
- * itself, or a circle is ignored (the label counts as unmerged) rather than
- * dropping a voice from the minutes.
+ * Merged label -> the unmerged label it ends at, for drafting. Saving flattens
+ * chains, but speakers.json can be edited by hand, so a label in a circle is
+ * ignored (counts as unmerged) rather than dropping a voice from the minutes.
  */
 function mergeTargets(speakers: SpeakerIdentification[]): Map<string, string> {
-  const sameAs = new Map<string, string>();
-  for (const s of speakers) {
-    if (typeof s.sameAs === 'string' && s.sameAs && s.sameAs !== s.speakerId) {
-      sameAs.set(s.speakerId, s.sameAs);
-    }
-  }
-  const known = new Set(speakers.map((s) => s.speakerId));
+  const links = mergeLinks(speakers);
   const targets = new Map<string, string>();
-  for (const id of sameAs.keys()) {
-    const seen = new Set([id]);
-    let at = sameAs.get(id)!;
-    while (sameAs.has(at) && !seen.has(at)) {
-      seen.add(at);
-      at = sameAs.get(at)!;
-    }
-    if (known.has(at) && !sameAs.has(at)) targets.set(id, at);
+  for (const id of links.keys()) {
+    const end = chainEnd(id, links);
+    if (end !== null) targets.set(id, end);
   }
   return targets;
+}
+
+/**
+ * Each label's `sameAs`, where it names another label of this list. One naming
+ * an unknown label or itself (only a hand-edited file holds either) is left
+ * out, so that label counts as unmerged and others can still merge into it.
+ */
+function mergeLinks(speakers: SpeakerIdentification[]): Map<string, string> {
+  const known = new Set(speakers.map((s) => s.speakerId));
+  const links = new Map<string, string>();
+  for (const s of speakers) {
+    if (typeof s.sameAs === 'string' && s.sameAs !== s.speakerId && known.has(s.sameAs)) {
+      links.set(s.speakerId, s.sameAs);
+    }
+  }
+  return links;
+}
+
+/** Follow `id`'s links to the unmerged label they end at; null for a circle. */
+function chainEnd(id: string, links: ReadonlyMap<string, string>): string | null {
+  const seen = new Set([id]);
+  let at = links.get(id)!;
+  while (links.has(at)) {
+    if (seen.has(at)) return null;
+    seen.add(at);
+    at = links.get(at)!;
+  }
+  return at;
+}
+
+/** A merge the confirm route refuses; the route answers it with a 400. */
+export class MergeRefused extends Error {}
+
+/**
+ * The label a confirmed speaker is said to be the same person as, or undefined
+ * for none. It must name another speaker of this meeting exactly; it is only
+ * ever compared, never used to build a path.
+ */
+export function mergeTarget(
+  value: unknown,
+  self: string,
+  known: ReadonlySet<string>,
+): string | undefined {
+  if (value === undefined || value === null || value === '') return undefined;
+  if (typeof value !== 'string' || !known.has(value)) {
+    throw new MergeRefused('A speaker can only be merged with another speaker of this meeting.');
+  }
+  if (value === self) throw new MergeRefused('A speaker cannot be merged with itself.');
+  return value;
+}
+
+/**
+ * Before saving: point every merged speaker straight at the unmerged one it
+ * ends at (C->B, B->A saves C->A), so readers never follow a chain. A merged
+ * speaker stands for its target: its name is cleared and it cannot also be a
+ * non-participant. A circle has no speaker to end at and is refused. A saved
+ * `sameAs` naming no speaker of the list (hand-edited) is dropped, and the
+ * speaker keeps everything else, `notParticipant` included.
+ */
+export function flattenMerges(speakers: SpeakerIdentification[]): SpeakerIdentification[] {
+  const links = mergeLinks(speakers);
+  return speakers.map((s) => {
+    const { sameAs: _sameAs, ...unmerged } = s;
+    if (!links.has(s.speakerId)) return s.sameAs === undefined ? s : unmerged;
+    const end = chainEnd(s.speakerId, links);
+    if (end === null) throw new MergeRefused('Speakers cannot be merged in a circle.');
+    const { notParticipant: _notParticipant, ...rest } = unmerged;
+    return { ...rest, name: null, sameAs: end };
+  });
 }
 
 function count(n: unknown): number {
