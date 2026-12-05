@@ -322,6 +322,16 @@ app.post(
 );
 
 /**
+ * A name or role as one line of plain text. Each is written into a line of
+ * the minutes prompt (the roster, and every transcript line), so a line break
+ * or control character in it could start what reads as a new instruction.
+ */
+function oneLine(value: unknown): string {
+  if (typeof value !== 'string') return '';
+  return value.replace(/[\u0000-\u001f\u007f-\u009f\s]+/g, ' ').trim();
+}
+
+/**
  * The label a speaker is said to be the same person as, or undefined for none.
  * It must name another speaker of this meeting exactly; it is only ever
  * compared, never used to build a path.
@@ -390,9 +400,10 @@ app.put(
           (i: { speakerId?: string }) => i?.speakerId === s.speakerId,
         );
         if (!patch) return s;
-        const typed = typeof patch.name === 'string' ? patch.name.trim() : '';
+        const typed = oneLine(patch.name);
+        const role = oneLine(patch.role);
         // Names go into every line of the transcript the minutes are drafted from.
-        if (typed.length > LIMITS.field || (typeof patch.role === 'string' && patch.role.trim().length > LIMITS.field)) {
+        if (typed.length > LIMITS.field || role.length > LIMITS.field) {
           throw new BadInput(`A speaker's name or role is longer than ${LIMITS.field} characters.`);
         }
         const sameAs = mergeTarget(patch.sameAs, s.speakerId, known);
@@ -404,7 +415,7 @@ app.put(
         return {
           ...rest,
           name: name.length ? name : null,
-          role: typeof patch.role === 'string' && patch.role.trim() ? patch.role.trim() : s.role,
+          role: role || s.role,
           // A human typed it, so it is no longer a guess.
           confidence: name.length && name !== s.name ? 'high' : s.confidence,
           ...(sameAs ? { sameAs } : {}),
