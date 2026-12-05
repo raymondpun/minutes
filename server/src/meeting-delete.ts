@@ -71,10 +71,7 @@ export async function deleteSettled(id: string): Promise<void> {
  */
 async function attemptDelete(id: string, deps: DeleteDeps): Promise<Outcome> {
   store.markDeleting(id);
-  try {
-    await gcs.writeTombstone(id);
-  } catch (err) {
-    console.error(`[delete] could not record the delete of ${id} in the bucket; kept:`, err);
+  if (!(await recordInBucket(id))) {
     const refused = store.unmarkDeleting(id);
     // What was held back while the delete was tried. A pipeline stage that
     // was refused records its own failure (see recordFailure); an archive
@@ -86,6 +83,33 @@ async function attemptDelete(id: string, deps: DeleteDeps): Promise<Outcome> {
   store.markDeleted(id);
   await clearAway(id);
   return 'deleted';
+}
+
+/**
+ * Write the tombstone; whether the bucket has it. A write that reports a
+ * failure can still have landed -- a timeout after the bucket took it -- so
+ * the bucket is asked before the delete is given up: answering "kept" for a
+ * meeting whose tombstone is there would have the next restore remove a
+ * meeting the person was told is still there.
+ */
+async function recordInBucket(id: string): Promise<boolean> {
+  try {
+    await gcs.writeTombstone(id);
+    return true;
+  } catch (err) {
+    let landed = false;
+    try {
+      landed = await gcs.tombstoned(id);
+    } catch (checkErr) {
+      console.error(`[delete] could not check for the tombstone of ${id} either:`, checkErr);
+    }
+    if (landed) {
+      console.warn(`[delete] the tombstone of ${id} was reported not written, but it is there; deleted:`, err);
+      return true;
+    }
+    console.error(`[delete] could not record the delete of ${id} in the bucket; kept:`, err);
+    return false;
+  }
 }
 
 /**
