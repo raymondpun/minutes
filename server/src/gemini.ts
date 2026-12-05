@@ -154,7 +154,13 @@ function isRetryable(err: unknown): boolean {
   const code = networkCode(err);
   if (code !== undefined && RETRYABLE_CODES.has(code)) return true;
   if (code !== undefined && NEVER_RETRY_CODES.has(code)) return false;
-  return RETRYABLE.test(err instanceof Error ? err.message : String(err));
+  // Not every thrown value can be made into text (an object with no prototype
+  // cannot); one that cannot is not retried, rather than throwing here.
+  try {
+    return RETRYABLE.test(err instanceof Error ? String(err.message) : String(err));
+  } catch {
+    return false;
+  }
 }
 
 /**

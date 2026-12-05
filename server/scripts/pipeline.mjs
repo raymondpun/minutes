@@ -896,6 +896,14 @@ try {
       escaped.requests.length === 1 && escaped.error?.message === 'x failed after retries: fetch failed',
       `${escaped.requests.length} call(s), ${escaped.error?.message}`,
     );
+    const bare = await withSdk(() => {
+      throw Object.create(null);
+    }, () => call('x'));
+    check(
+      'a thrown value that cannot be made into text is not retried and ends as "failed after retries"',
+      bare.requests.length === 1 && /^x failed after retries: /.test(bare.error?.message ?? ''),
+      `${bare.requests.length} call(s), ${bare.error?.message}`,
+    );
   }
 
   /* ----------------------------------------------- failure and restart --- */
