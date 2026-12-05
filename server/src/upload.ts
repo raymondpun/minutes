@@ -689,7 +689,7 @@ export function registerUploadRoutes(app: Express, deps: UploadDeps): Uploads {
   async function sweepOne(id: string, cutoff: number, hours: number): Promise<string[]> {
     // Again: the list can be minutes old by the time this meeting's turn comes.
     const meta = await store.readMeta(id);
-    if (meta.source !== 'upload' || store.isDeleted(id) || deps.leaseHeld(meta)) return [];
+    if (meta.source !== 'upload' || store.deletedOrDeleting(id) || deps.leaseHeld(meta)) return [];
     if (!(await writtenBefore(store.metaPath(id), cutoff))) return [];
 
     if (meta.status === 'setup' || (meta.status === 'failed' && meta.failedStage === 'converting')) {
@@ -811,6 +811,9 @@ async function archivedAudio(id: string): Promise<boolean> {
  */
 function forThePerson(err: unknown): Error {
   if (err instanceof convert.UnsupportedRecording || err instanceof convert.FfmpegMissing) return err;
+  // Refused because the meeting was being deleted: recordFailure says so, or
+  // says nothing if the delete went through.
+  if (err instanceof store.MeetingDeleted) return err;
   if (err instanceof convert.RecordingTooLong) return new Error(convert.tooLongMessage());
   // Written for the person already: no free space.
   if (err instanceof HttpError) return new Error(err.message);

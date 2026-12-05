@@ -43,11 +43,15 @@ const meetingOfObject = (objectName: string): string | undefined =>
 
 /**
  * Every write of a meeting's object goes through here. Checked as late as
- * possible -- right before the write -- and again once it has landed: a write
- * already on its way when the meeting was deleted can finish after the delete
- * has cleared the meeting's objects, and is then removed again. Throws
- * MeetingDeleted either way, so the caller stops rather than carrying on with
- * a meeting that is gone.
+ * possible -- right before the write, refused if the meeting is deleted or
+ * being deleted -- and again once it has landed. A write already on its way
+ * when the delete was confirmed can finish after the delete has cleared the
+ * meeting's objects, and is then removed again. One that lands while the
+ * delete is still being tried is left alone: the delete may fail and the
+ * meeting be kept, and if it succeeds, its clearing of the meeting's objects
+ * comes after and takes this one too. Throws MeetingDeleted when refused or
+ * removed, so the caller stops rather than carrying on with a meeting that is
+ * gone.
  */
 async function writeUnlessDeleted<T>(file: File, write: () => Promise<T>): Promise<T> {
   const id = meetingOfObject(file.name);
@@ -467,8 +471,9 @@ const ARCHIVED = [
  */
 export async function archiveMeeting(meetingId: string, dir: string): Promise<number | undefined> {
   if (!config.gcsBucket) return;
-  // Nothing of a deleted meeting is archived. Checked again before each write.
-  if (store.isDeleted(meetingId)) return;
+  // Nothing of a deleted meeting is archived, nor of one being deleted.
+  // Checked again before each write.
+  if (store.refusesWork(meetingId)) return;
   const bucket = client().bucket(config.gcsBucket);
 
   // meta.json last, and only once the rest is there. A status in the bucket is
@@ -529,7 +534,7 @@ export async function documentArchived(meetingId: string, dir: string, name: str
  */
 export async function archiveMeta(meetingId: string, dir: string): Promise<number | undefined> {
   if (!config.gcsBucket) return undefined;
-  if (store.isDeleted(meetingId)) return undefined;
+  if (store.refusesWork(meetingId)) return undefined;
   let local: string;
   try {
     local = await fsp.readFile(path.join(dir, 'meta.json'), 'utf8');
@@ -578,9 +583,9 @@ async function download(
   const file = client().bucket(config.gcsBucket!).file(objectName);
   const [exists] = await file.exists();
   if (!exists) return false;
-  // The only place a restore makes a meeting's folder: never for one deleted
-  // while this was being asked about.
-  if (store.isDeleted(meetingId)) return false;
+  // The only place a restore makes a meeting's folder: never for one deleted,
+  // or being deleted, while this was being asked about.
+  if (store.deletedOrDeleting(meetingId)) return false;
   await fsp.mkdir(path.dirname(dest), { recursive: true });
   const [contents] = await file.download();
   // Written aside and linked into place, which fails if the file appeared
@@ -678,7 +683,7 @@ export async function restoreIndex(meetingsRoot: string): Promise<number> {
         );
         return false;
       }
-      if (store.isDeleted(meetingId)) return false;
+      if (store.deletedOrDeleting(meetingId)) return false;
       return download(meetingId, file.name, path.join(meetingsRoot, meetingId, 'meta.json'));
     }),
   );
@@ -696,7 +701,7 @@ export async function restoreIndex(meetingsRoot: string): Promise<number> {
  */
 export async function restoreMeeting(meetingId: string, dir: string): Promise<number> {
   if (!config.gcsBucket) return 0;
-  if (store.isDeleted(meetingId)) return 0;
+  if (store.deletedOrDeleting(meetingId)) return 0;
   if (await tombstoned(meetingId)) {
     store.markDeleted(meetingId);
     await store.deleteMeeting(meetingId);

@@ -9,34 +9,83 @@ import * as store from './store.js';
  * was still running.
  */
 
+export interface DeleteDeps {
+  /** Archive the meeting as it is on disk now. Never throws. */
+  archive: (id: string) => Promise<void>;
+}
+
+/** How a delete ended. */
+type Outcome =
+  /** Gone, here and in the bucket (or the bucket keeps its tombstone). */
+  | 'deleted'
+  /** Not deleted: the bucket did not take the tombstone. Nothing was removed. */
+  | 'kept';
+
 const NOT_DELETED =
   'The meeting could not be deleted just now, so it has been kept. Try again in a moment.';
 
 /**
+ * Said on work that stopped because a delete was tried and then failed: the
+ * meeting is kept, but what was running for it was refused meanwhile.
+ */
+export const STOPPED_FOR_DELETE =
+  'This stopped because the meeting was being deleted. The delete did not go through, so the ' +
+  'meeting has been kept; you can try again.';
+
+/** The delete in progress for each meeting. */
+const attempts = new Map<string, Promise<Outcome>>();
+
+/**
  * Delete a meeting, or throw the answer: 503 when the bucket could not record
  * the delete (the meeting is then kept and can be deleted again).
- *
- * In this order, so that nothing brings the meeting back:
- *  1. marked deleted in this process, so work already in flight for it -- a
- *     model call, an archive, an upload -- stops before writing anything;
- *  2. its tombstone in the bucket, which every instance's restore respects.
- *     Without it the meeting is kept: a delete the bucket did not record
- *     would come back on the next cold start;
- *  3. the local folder, every object in the bucket, and the transcript's
- *     pieces (see clearAway).
  */
-export async function deleteMeeting(id: string): Promise<void> {
+export async function deleteMeeting(id: string, deps: DeleteDeps): Promise<void> {
   // The tombstone's name is built from the id: checked before anything.
   store.meetingDir(id);
-  store.markDeleted(id);
+  const attempt = attemptDelete(id, deps).finally(() => {
+    if (attempts.get(id) === attempt) attempts.delete(id);
+  });
+  attempts.set(id, attempt);
+  if ((await attempt) === 'kept') throw new HttpError(503, NOT_DELETED);
+}
+
+/**
+ * Wait for a delete of the meeting being tried now, if there is one: for work
+ * that was refused meanwhile, which can only be recorded once it is known
+ * whether the meeting is still there.
+ */
+export async function deleteSettled(id: string): Promise<void> {
+  await attempts.get(id);
+}
+
+/**
+ * In this order, so that nothing brings the meeting back:
+ *  1. marked `deleting` in this process: work already in flight -- a model
+ *     call, an archive, an upload -- stops before writing anything new;
+ *  2. its tombstone in the bucket, which every instance's restore respects.
+ *     Without it the meeting is kept: a delete the bucket did not record would
+ *     come back on the next cold start;
+ *  3. marked `deleted`, and from then on a write that lands is removed;
+ *  4. the local folder, every object in the bucket, and the transcript's
+ *     pieces (see clearAway).
+ */
+async function attemptDelete(id: string, deps: DeleteDeps): Promise<Outcome> {
+  store.markDeleting(id);
   try {
     await gcs.writeTombstone(id);
   } catch (err) {
-    store.unmarkDeleted(id);
     console.error(`[delete] could not record the delete of ${id} in the bucket; kept:`, err);
-    throw new HttpError(503, NOT_DELETED);
+    const refused = store.unmarkDeleting(id);
+    // What was held back while the delete was tried. A pipeline stage that
+    // was refused records its own failure (see recordFailure); an archive
+    // that was refused is made up for here, or the bucket keeps an older copy
+    // of the meeting than this one.
+    if (refused) void deps.archive(id);
+    return 'kept';
   }
+  store.markDeleted(id);
   await clearAway(id);
+  return 'deleted';
 }
 
 /**
