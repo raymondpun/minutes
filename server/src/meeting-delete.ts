@@ -65,15 +65,6 @@ export async function deleteMeeting(id: string, deps: DeleteDeps): Promise<void>
 }
 
 /**
- * Wait for a delete of the meeting being tried now, if there is one: for work
- * that was refused meanwhile, which can only be recorded once it is known
- * whether the meeting is still there.
- */
-export async function deleteSettled(id: string): Promise<void> {
-  await attempts.get(id);
-}
-
-/**
  * In this order, so that nothing brings the meeting back:
  *  1. checked to exist, here or in the bucket, so a DELETE of any id cannot
  *     fill the bucket with tombstones;

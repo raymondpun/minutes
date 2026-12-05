@@ -56,6 +56,18 @@ const deletions = new Map<string, 'deleting' | 'deleted'>();
 /** Meetings for which work was refused while `deleting`; see unmarkDeleting. */
 const refusedWhileDeleting = new Set<string>();
 
+/**
+ * For each meeting in `deleting`, what settles the moment it leaves that
+ * state, either way. Kept with the state itself, so that whatever moves a
+ * meeting on from `deleting` also lets go of everyone waiting on it.
+ */
+const leavingDeleting = new Map<string, { settled: Promise<void>; settle: () => void }>();
+
+function stopWaiting(id: string): void {
+  leavingDeleting.get(id)?.settle();
+  leavingDeleting.delete(id);
+}
+
 export class MeetingDeleted extends Error {
   constructor(id: string) {
     super(`Meeting ${id} has been deleted`);
@@ -68,12 +80,18 @@ export function markDeleting(id: string): void {
   if (deletions.get(id) === 'deleted') return;
   deletions.set(id, 'deleting');
   refusedWhileDeleting.delete(id);
+  if (!leavingDeleting.has(id)) {
+    let settle!: () => void;
+    const settled = new Promise<void>((resolve) => (settle = resolve));
+    leavingDeleting.set(id, { settled, settle });
+  }
 }
 
 /** The delete is confirmed: the meeting never comes back. */
 export function markDeleted(id: string): void {
   deletions.set(id, 'deleted');
   refusedWhileDeleting.delete(id);
+  stopWaiting(id);
 }
 
 /**
@@ -82,8 +100,25 @@ export function markDeleted(id: string): void {
  * delete was being tried, which the caller then has to make up for.
  */
 export function unmarkDeleting(id: string): boolean {
-  if (deletions.get(id) === 'deleting') deletions.delete(id);
+  if (deletions.get(id) === 'deleting') {
+    deletions.delete(id);
+    stopWaiting(id);
+  }
   return refusedWhileDeleting.delete(id);
+}
+
+/**
+ * Wait until the meeting is no longer `deleting`: its delete confirmed or
+ * given up. Only that decision, not the clearing away after it, so a caller
+ * holding the meeting's claim or a run slot is not kept waiting on the
+ * bucket. Never rejects. Waits again if another delete has started meanwhile.
+ */
+export async function deletingDecided(id: string): Promise<void> {
+  while (deletions.get(id) === 'deleting') {
+    // Always there while `deleting`: markDeleting adds it, and only
+    // markDeleted and unmarkDeleting, which end that state, take it away.
+    await leavingDeleting.get(id)?.settled;
+  }
 }
 
 /** Confirmed deleted: its tombstone is in the bucket, or there is no bucket. */

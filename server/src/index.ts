@@ -29,7 +29,7 @@ import { BadInput, Busy, HttpError, requireStatus, TooManyRuns, wrap } from './h
 import { createLiveSession } from './live-session.js';
 import { flushLedger, meetingUsage, monthUsage, SpendLimitError } from './spend.js';
 import { registerUploadRoutes, UPLOAD_GONE } from './upload.js';
-import { deleteMeeting, deleteSettled, STOPPED_FOR_DELETE } from './meeting-delete.js';
+import { deleteMeeting, STOPPED_FOR_DELETE } from './meeting-delete.js';
 import type {
   FailedReason,
   FailedStage,
@@ -1365,8 +1365,10 @@ async function recordFailure(
   reason: FailedReason = err instanceof SpendLimitError ? 'spend_limit' : 'error',
 ): Promise<void> {
   // A delete being tried may still fail: wait to know whether the meeting is
-  // still there before recording anything.
-  if (store.isDeleting(id)) await deleteSettled(id);
+  // still there before recording anything. Only for that decision: this run
+  // still holds the meeting's claim and a run slot, which must not also wait
+  // on the bucket being cleared after it.
+  await store.deletingDecided(id);
   // Deleted while the stage ran: not a failure. Nothing is restored, marked
   // or archived, any of which would bring the meeting back.
   if (store.isDeleted(id)) {
