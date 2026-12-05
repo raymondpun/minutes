@@ -1,6 +1,7 @@
 import { GoogleGenAI, ThinkingLevel } from '@google/genai';
 import type { Part } from '@google/genai';
 import { config } from './config.js';
+import { networkCode } from './net-errors.js';
 import {
   LedgerUnavailable,
   reserveCall,
@@ -141,53 +142,6 @@ const NEVER_RETRY_CODES = new Set([
   'ABORT_ERR',
   'AbortError',
 ]);
-
-/**
- * The reason a fetch failed. The SDK rethrows fetch's error unchanged: a
- * TypeError saying only "fetch failed" or "terminated", with the reason as a
- * code on its cause, sometimes a level or two further down, or on an
- * AggregateError (one error per address tried) and the errors inside it.
- */
-function networkCode(err: unknown): string | undefined {
-  return findInCauses(err, (e) => {
-    const { code } = e as { code?: unknown };
-    return typeof code === 'string' ? code : undefined;
-  });
-}
-
-/**
- * The first answer `look` gives for the error or anything it was caused by,
- * breadth first. Bounded in depth and in entries looked at, each looked at
- * once, so a cause that loops back or an AggregateError of thousands cannot
- * hang a retry decision; a getter that throws counts as nothing found.
- */
-function findInCauses<T>(err: unknown, look: (e: object) => T | undefined): T | undefined {
-  const MAX_DEPTH = 5;
-  const MAX_ENTRIES = 50;
-  try {
-    const seen = new Set<object>();
-    let level: unknown[] = [err];
-    for (let depth = 0; depth < MAX_DEPTH && level.length > 0; depth++) {
-      const next: unknown[] = [];
-      for (const e of level) {
-        if (e === null || typeof e !== 'object' || seen.has(e)) continue;
-        if (seen.size >= MAX_ENTRIES) return undefined;
-        seen.add(e);
-        const found = look(e);
-        if (found !== undefined) return found;
-        const { cause, errors } = e as { cause?: unknown; errors?: unknown };
-        if (cause !== undefined) next.push(cause);
-        if (Array.isArray(errors)) {
-          for (const inner of errors.slice(0, MAX_ENTRIES)) next.push(inner);
-        }
-      }
-      level = next;
-    }
-  } catch {
-    // A getter that throws: treat it as an error with nothing to read.
-  }
-  return undefined;
-}
 
 /**
  * The SDK puts the HTTP status on its errors, and that settles it. Without one,
