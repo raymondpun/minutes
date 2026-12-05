@@ -3803,7 +3803,7 @@ process.stdout.write(JSON.stringify(out));
 
       // --- The sweep (#13): converted, never confirmed, the audio in the bucket.
       {
-        const { sweepAbandonedUploads } = await import('../dist/upload.js');
+        const { sweepAbandonedUploads, abandonedUpload } = await import('../dist/upload.js');
         const sweep = () => sweepAbandonedUploads({ hours: 24 });
         const age = (...files) => {
           const then = new Date(Date.now() - 25 * 3_600_000);
@@ -3879,6 +3879,171 @@ process.stdout.write(JSON.stringify(out));
           !sweptSizeOnly.includes(`${sizeOnly}/audio.pcm`) && kept(sizeOnly),
           `swept ${sweptSizeOnly.join(',') || 'nothing'}; ${shown(sizeOnly)}`,
         );
+        await api('DELETE', `/api/meetings/${sizeOnly}`);
+
+        /* -- Another instance may have moved on: the archived record decides (#13). -- */
+        const hoursAgo = (h) => new Date(Date.now() - h * 3_600_000).toISOString();
+        /** What the bucket holds of a meeting, to compare before and after a sweep. */
+        const bucketOf = (sid) =>
+          [...bucket.keys()]
+            .filter((k) => k.startsWith(`meetings/${sid}/`))
+            .sort()
+            .map((k) => `${k.slice(`meetings/${sid}/`.length)}:${createHash('md5').update(bucket.get(k)).digest('hex')}`)
+            .join(',');
+        /**
+         * A setup upload abandoned 25 hours ago with part of its file here, an
+         * old recording in the bucket, and the bucket's record of the meeting
+         * as `archived` says (null: none), written `updatedHoursAgo` ago.
+         */
+        const staleSetup = (sid, { local = {}, archived = {}, updatedHoursAgo = 25 } = {}) => {
+          fs.mkdirSync(meetingDir(sid), { recursive: true });
+          const mine = {
+            id: sid, title: 'Swept', body: '', location: '', date: '2026-12-05', expectedAttendees: [], apologies: [], agenda: [], pauses: [],
+            createdAt: '2026-12-05T09:00:00.000Z', source: 'upload', status: 'setup',
+            upload: { fileName: 'old.m4a', totalBytes: 96_000, receivedBytes: 32_000 },
+            ...local,
+          };
+          fs.writeFileSync(metaFileOf(sid), JSON.stringify(mine));
+          fs.writeFileSync(srcOf(sid), audioBytes(1));
+          age(metaFileOf(sid), srcOf(sid));
+          stored(audioName(sid), Buffer.concat([wavHeader(32_000), audioBytes(1)]));
+          if (archived !== null) {
+            stored(metaName(sid), Buffer.from(JSON.stringify({ ...mine, ...archived })));
+            writtenAt.set(metaName(sid), hoursAgo(updatedHoursAgo));
+          }
+          return sid;
+        };
+        /** Untouched by the sweep: the part here, the meeting in setup, the bucket as it was. */
+        const leftAlone = (sid, before, swept) =>
+          !swept.some((f) => f.startsWith(`${sid}/`)) &&
+          fs.existsSync(srcOf(sid)) &&
+          metaOf(sid).status === 'setup' &&
+          metaOf(sid).upload.receivedBytes === 32_000 &&
+          !metaOf(sid).error &&
+          bucket.has(audioName(sid)) &&
+          bucketOf(sid) === before;
+        const seen = (sid, swept) =>
+          `swept ${swept.filter((f) => f.startsWith(`${sid}/`)).join(',') || 'nothing of it'}; ${metaOf(sid).status} ` +
+          `received ${metaOf(sid).upload?.receivedBytes}; upload.src ${fs.existsSync(srcOf(sid))}; ` +
+          `bucket audio.wav ${bucket.has(audioName(sid))}, meta.json ${bucket.has(metaName(sid)) ? JSON.parse(bucket.get(metaName(sid)).toString()).status : 'none'}`;
+
+        const otherStatus = staleSetup('2026-12-05-swpstat1', { archived: { status: 'uploaded', upload: { fileName: 'old.m4a', totalBytes: 96_000, receivedBytes: 96_000, durationSeconds: 3 } } });
+        const foreignLease = staleSetup('2026-12-05-swplease', { archived: { heartbeatAt: new Date().toISOString(), runOwner: 'another-instance/abcd' } });
+        const newerThere = staleSetup('2026-12-05-swpnewer', { updatedHoursAgo: 1 });
+        const otherRun = staleSetup('2026-12-05-swprun01', { local: { runId: 'run-here' }, archived: { runId: 'run-there' } });
+        const unreadMeta = staleSetup('2026-12-05-swpunrd1');
+        // Archived a couple of minutes after the local write, as this
+        // instance's own archive lands: agrees, and is not newer.
+        const agrees = staleSetup('2026-12-05-swpagre1', { updatedHoursAgo: 25 - 2 / 60 });
+        const before5 = Object.fromEntries([otherStatus, foreignLease, newerThere, otherRun, unreadMeta].map((sid) => [sid, bucketOf(sid)]));
+        // Converted and never confirmed, but with no record of the meeting in the bucket.
+        const noRecord = await staleUploaded();
+        bucket.delete(metaName(noRecord));
+        const noRecordAudio = bucketOf(noRecord);
+
+        metaReadFails = (n) => n === metaName(unreadMeta);
+        let swept5;
+        try {
+          swept5 = await sweep();
+        } finally {
+          metaReadFails = null;
+        }
+        check(
+          'the sweep leaves a stale setup upload whose archived record has another status (#13)',
+          leftAlone(otherStatus, before5[otherStatus], swept5),
+          seen(otherStatus, swept5),
+        );
+        check(
+          "nor one whose archived record has the same status and another instance's live lease (#13)",
+          leftAlone(foreignLease, before5[foreignLease], swept5),
+          seen(foreignLease, swept5),
+        );
+        check(
+          'nor one whose archived record was written an hour ago, long after this copy (#13)',
+          leftAlone(newerThere, before5[newerThere], swept5),
+          seen(newerThere, swept5),
+        );
+        check(
+          'nor one whose archived record is of another run (#13)',
+          leftAlone(otherRun, before5[otherRun], swept5),
+          seen(otherRun, swept5),
+        );
+        check(
+          'nor one whose archived record cannot be read (#13)',
+          leftAlone(unreadMeta, before5[unreadMeta], swept5),
+          seen(unreadMeta, swept5),
+        );
+        check(
+          'an uploaded meeting with no archived record keeps its audio.pcm, and the bucket its audio.wav (#13)',
+          kept(noRecord) && !swept5.includes(`${noRecord}/audio.pcm`) && bucket.has(audioName(noRecord)) && bucketOf(noRecord) === noRecordAudio,
+          `swept ${swept5.join(',') || 'nothing'}; ${shown(noRecord)}`,
+        );
+        const mAgrees = metaOf(agrees);
+        check(
+          'while one whose archived record agrees and is not newer is swept, in the same sweep (#13)',
+          swept5.includes(`${agrees}/upload.src`) &&
+            !fs.existsSync(srcOf(agrees)) &&
+            mAgrees.status === 'setup' &&
+            mAgrees.upload.receivedBytes === 0 &&
+            mAgrees.error === abandonedUpload(24) &&
+            !bucket.has(audioName(agrees)) &&
+            JSON.parse(bucket.get(metaName(agrees)).toString()).error === abandonedUpload(24),
+          seen(agrees, swept5),
+        );
+        for (const sid of [otherStatus, foreignLease, newerThere, otherRun, unreadMeta, agrees, noRecord]) {
+          await api('DELETE', `/api/meetings/${sid}`);
+        }
+
+        // The uploaded branch: the archived record written an hour ago.
+        const newerUploaded = await staleUploaded();
+        writtenAt.set(metaName(newerUploaded), hoursAgo(1));
+        const sweptNewer = await sweep();
+        check(
+          'an uploaded meeting whose archived record is newer than this copy keeps its audio.pcm (#13)',
+          kept(newerUploaded) && !sweptNewer.includes(`${newerUploaded}/audio.pcm`),
+          `swept ${sweptNewer.join(',') || 'nothing'}; ${shown(newerUploaded)}`,
+        );
+        // An archived record with no update time at all is taken as newer.
+        writtenAt.delete(metaName(newerUploaded));
+        const sweptNoTime = await sweep();
+        check(
+          'and one whose archived record gives no update time keeps it too (#13)',
+          kept(newerUploaded) && !sweptNoTime.includes(`${newerUploaded}/audio.pcm`),
+          `swept ${sweptNoTime.join(',') || 'nothing'}; ${shown(newerUploaded)}`,
+        );
+        await api('DELETE', `/api/meetings/${newerUploaded}`);
+
+        /* -- The bucket's copy expires RETAIN_AUDIO_DAYS after it was written (#13). -- */
+        /** `later`: how long after now the sweep is told it is (ms). */
+        const expiry = async (label, { days, timeCreated = true, later = 0 }) => {
+          config.retainAudioDays = 30;
+          const sid = await staleUploaded();
+          if (!timeCreated) writtenAt.delete(audioName(sid));
+          config.retainAudioDays = days;
+          let swept;
+          try {
+            swept = await sweepAbandonedUploads({ hours: 24, now: Date.now() + later });
+          } finally {
+            config.retainAudioDays = 30;
+          }
+          const removed = swept.includes(`${sid}/audio.pcm`) && !fs.existsSync(pcmOf(sid)) && metaOf(sid).status === 'uploaded' && bucket.has(audioName(sid));
+          const result = { sid, removed, kept: kept(sid) && !swept.includes(`${sid}/audio.pcm`), detail: `${label}: swept ${swept.join(',') || 'nothing'}; ${shown(sid)}` };
+          await api('DELETE', `/api/meetings/${sid}`);
+          return result;
+        };
+        const oneDay = await expiry('1 day', { days: 1 });
+        check('RETAIN_AUDIO_DAYS=1 and the bucket copy written just now: expires within the 24 hours, kept (#13)', oneDay.kept, oneDay.detail);
+        const thirty = await expiry('30 days', { days: 30 });
+        check('RETAIN_AUDIO_DAYS=30 and written just now: removed here (#13)', thirty.removed, thirty.detail);
+        const forever = await expiry('kept forever, no timeCreated', { days: Number.POSITIVE_INFINITY, timeCreated: false });
+        check('audio kept forever in the bucket: removed here, even with no creation time (#13)', forever.removed, forever.detail);
+        const unknown = await expiry('30 days, no timeCreated', { days: 30, timeCreated: false });
+        check('a finite retention and no creation time on the bucket copy: kept (#13)', unknown.kept, unknown.detail);
+        const none = await expiry('0 days', { days: 0 });
+        check('RETAIN_AUDIO_DAYS=0: kept (#13)', none.kept, none.detail);
+        // Last: a sweep told it is a month on finds every other upload here stale.
+        const late = await expiry('30 days, swept 29.5 days on', { days: 30, later: 29.5 * 86_400_000 });
+        check('RETAIN_AUDIO_DAYS=30, swept 29.5 days after it was written: kept, measured from the sweep\'s now (#13)', late.kept, late.detail);
       }
     } finally {
       Object.assign(proto, {

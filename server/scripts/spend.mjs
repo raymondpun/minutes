@@ -2406,6 +2406,16 @@ try {
     /** Run on the first chunk an upload receives. */
     const duringUpload = new Map();
     const saveLog = [];
+    /** Every save asked for, in order, refused or not. */
+    const saveAttempts = [];
+    /** Saves of these objects wait for the promise; a rejection is the save failing. */
+    const holdSave = new Map();
+    /** Saves of these objects land, then report a failure: a timeout after the bucket took it. */
+    const saveThenFail = new Set();
+    /** exists() on these objects fails with a 503. */
+    const failExists = new Set();
+    /** Listings whose prefix this returns true for fail with a 503. */
+    let failList = null;
     const saveContents = [];
     /** Every status written to a meeting's meta.json in the bucket, in order. */
     const metaHistory = new Map();
@@ -2435,6 +2445,9 @@ try {
     };
     try {
       proto.save = async function (contents, options) {
+        saveAttempts.push(this.name);
+        const held = holdSave.get(this.name);
+        if (held) await held;
         if (failSave.has(this.name)) throw Object.assign(new Error('service unavailable'), { code: 503 });
         saveLog.push(this.name);
         saveContents.push({ name: this.name, text: this.name.endsWith('.wav') ? '' : Buffer.from(contents).toString('utf8') });
@@ -2461,6 +2474,7 @@ try {
         }
         put(this.name, contents);
         this.metadata = { ...(this.metadata ?? {}), generation: String(generation(this.name)) };
+        if (saveThenFail.has(this.name)) throw Object.assign(new Error('deadline exceeded'), { code: 504 });
       };
       proto.getMetadata = async function () {
         if (failMeta.has(this.name)) throw Object.assign(new Error('service unavailable'), { code: 503 });
@@ -2468,6 +2482,7 @@ try {
         return [{ size: bucket.get(this.name).length, generation: String(generation(this.name)) }];
       };
       proto.exists = async function () {
+        if (failExists.has(this.name)) throw Object.assign(new Error('service unavailable'), { code: 503 });
         return [bucket.has(this.name)];
       };
       proto.download = async function () {
@@ -2513,6 +2528,7 @@ try {
       GcsBucket.prototype.getFiles = async function (query = {}) {
         if (indexGate) await indexGate;
         const { prefix = '', matchGlob } = query;
+        if (failList?.(prefix)) throw Object.assign(new Error('service unavailable'), { code: 503 });
         if (matchGlob !== undefined && matchGlob !== '**/meta.json') {
           throw new Error(`fake bucket: matchGlob ${matchGlob} is not supported`);
         }
@@ -3488,6 +3504,380 @@ try {
           'and removes the objects left behind, keeping the tombstone (#9)',
           objectsOf(X11).length === 0 && objectsOf(X12).length === 0 && bucket.has(`deleted/${X11}`) && bucket.has(`deleted/${X12}`),
           `left: ${shortNames(X11) || 'none'} / ${shortNames(X12) || 'none'}; tombstones ${bucket.has(`deleted/${X11}`)}/${bucket.has(`deleted/${X12}`)}`,
+        );
+
+        /* -- Revision 2: `deleting` until the tombstone is confirmed, then `deleted` (#9) -- */
+        const { STOPPED_FOR_DELETE } = await import('../dist/meeting-delete.js');
+        const tombName = (id) => `deleted/${id}`;
+        const metaObject = (id) => `meetings/${id}/meta.json`;
+        const triedSaving = (n, name) => saveAttempts.slice(n).filter((s) => s === name).length;
+        const unavailable = () => Object.assign(new Error('service unavailable'), { code: 503 });
+        const marks = (id) => `deleting ${store.isDeleting(id)}, deleted ${store.isDeleted(id)}`;
+        /** The bucket's meta.json of a meeting, or null when there is none. */
+        const archivedOf = (id) => (bucket.has(metaObject(id)) ? stored(id) : null);
+        const fullMeeting = {
+          'transcript.json': TRANSCRIPT,
+          'speakers.json': SPEAKERS,
+          'minutes.json': MINUTES,
+          'minutes.md': '# m',
+          'usage.jsonl': '',
+        };
+
+        // R1. A redraft is waiting to retry a paid call when the delete starts.
+        //     The tombstone's write hangs: a heartbeat's meta.json write already
+        //     on its way lands, audio arrives, the retry comes due. Then the
+        //     bucket refuses the tombstone.
+        const R1 = '2026-12-05-delhold1';
+        seedMeeting(R1, { status: 'complete' }, { ...fullMeeting, 'audio.pcm': ONE_SECOND });
+        Object.assign(config.run, { heartbeatSeconds: 0.05 });
+        const tombR1 = deferred();
+        const metaR1 = deferred();
+        let delR1 = null;
+        let duringR1 = null;
+        let paidFromR1 = null;
+        let callsR1 = 0;
+        sdk = (req) => {
+          callsR1++;
+          if (callsR1 === 1) throw new ApiError({ status: 503, message: 'overloaded' });
+          return pipelineSdk()(req);
+        };
+        onBackoff = async () => {
+          onBackoff = null;
+          // A heartbeat's meta.json write, sent before the delete starts.
+          const nMeta = saveAttempts.length;
+          holdSave.set(metaObject(R1), metaR1.promise);
+          await until(() => triedSaving(nMeta, metaObject(R1)) > 0);
+          holdSave.delete(metaObject(R1));
+          // The delete starts, and its tombstone write hangs.
+          const nTomb = saveAttempts.length;
+          holdSave.set(tombName(R1), tombR1.promise);
+          delR1 = api(base11, 'DELETE', `/api/meetings/${R1}`);
+          await until(() => triedSaving(nTomb, tombName(R1)) > 0);
+          const marked = { deleting: store.isDeleting(R1), deleted: store.isDeleted(R1) };
+          // Audio that arrives meanwhile is written.
+          const appended = await settled(store.appendPcm(R1, Buffer.alloc(3_200, 7)));
+          await store.closePcm(R1);
+          // The heartbeat's write lands while the delete is being tried.
+          const generationBefore = generation(metaObject(R1));
+          metaR1.resolve();
+          await until(() => generation(metaObject(R1)) > generationBefore);
+          await sleep(50);
+          duringR1 = { marked, appended, metaLanded: bucket.has(metaObject(R1)) };
+          paidFromR1 = requests.length;
+          // Returning lets the retry go ahead: it is refused.
+        };
+        const regenR1 = await api(base11, 'POST', `/api/meetings/${R1}/minutes/regenerate`);
+        await until(() => paidFromR1 !== null, 5_000);
+        await sleep(300);
+        const paidR1 = paidFromR1 === null ? null : requests.length - paidFromR1;
+        const statusWhileDeleting = metaOf(R1).status;
+        holdSave.delete(tombName(R1));
+        tombR1.reject(unavailable());
+        const delR1Done = delR1 ? await delR1 : null;
+        await until(() => metaOf(R1).status !== 'drafting' && archivedOf(R1)?.error === STOPPED_FOR_DELETE, 3_000);
+        onBackoff = null;
+        Object.assign(config.run, DEFAULT_RUN);
+        sdk = pipelineSdk();
+        const localR1 = metaOf(R1);
+        const pcmR1 = fs.existsSync(path.join(meetingDir(R1), 'audio.pcm')) ? fs.statSync(path.join(meetingDir(R1), 'audio.pcm')).size : -1;
+        check(
+          'while the tombstone is being written the meeting is deleting, not deleted (#9)',
+          duringR1?.marked.deleting === true && duringR1.marked.deleted === false,
+          JSON.stringify(duringR1?.marked),
+        );
+        check(
+          'a meta.json write already on its way that lands while deleting is left in the bucket (#9)',
+          duringR1?.metaLanded === true,
+          `meta.json in the bucket after it landed: ${duringR1?.metaLanded}`,
+        );
+        check(
+          'a retry that comes due while deleting is not paid for (#9)',
+          paidR1 === 0 && callsR1 === 1,
+          `${paidR1} call(s) while deleting; ${callsR1} in all`,
+        );
+        check(
+          'the refused work is not recorded until the delete has settled (#9)',
+          statusWhileDeleting === 'drafting',
+          `status while deleting: ${statusWhileDeleting}`,
+        );
+        check(
+          'the bucket refusing the tombstone: 503, and the meeting is neither deleting nor deleted (#9)',
+          regenR1.status === 200 && delR1Done?.status === 503 && !store.isDeleting(R1) && !store.isDeleted(R1) && bucket.has(metaObject(R1)),
+          `regenerate ${regenR1.status}; delete ${delR1Done?.status} ${JSON.stringify(delR1Done?.body)}; ${marks(R1)}; meta.json in the bucket ${bucket.has(metaObject(R1))}`,
+        );
+        check(
+          'the redraft refused meanwhile ends complete with STOPPED_FOR_DELETE, here and in the bucket (#9)',
+          localR1.status === 'complete' &&
+            localR1.error === STOPPED_FOR_DELETE &&
+            archivedOf(R1)?.status === 'complete' &&
+            archivedOf(R1)?.error === STOPPED_FOR_DELETE &&
+            fs.existsSync(path.join(meetingDir(R1), 'minutes.json')),
+          `here ${localR1.status} ${JSON.stringify(localR1.error)}; bucket ${archivedOf(R1)?.status} ${JSON.stringify(archivedOf(R1)?.error)}`,
+        );
+        check(
+          'the recording here is intact, with the audio that arrived while deleting (#9)',
+          duringR1?.appended.error === undefined && pcmR1 === ONE_SECOND.length + 3_200,
+          `append ${duringR1?.appended.error?.name ?? 'ok'}; audio.pcm ${pcmR1} bytes`,
+        );
+
+        // R2. A change made while deleting, whose archive was refused, reaches
+        //     the bucket once the delete fails. (There is no route that edits
+        //     a meeting's title: the change is made as one would make it, and
+        //     archived with the same writer the routes use.)
+        const R2 = '2026-12-05-deltitl1';
+        seedMeeting(R2, { status: 'complete', title: 'TITLE-BEFORE' }, fullMeeting);
+        put(metaObject(R2), JSON.stringify(metaOf(R2)));
+        const tombR2 = deferred();
+        holdSave.set(tombName(R2), tombR2.promise);
+        const nR2 = saveAttempts.length;
+        const delR2p = api(base11, 'DELETE', `/api/meetings/${R2}`);
+        await until(() => triedSaving(nR2, tombName(R2)) > 0);
+        await store.patchMeta(R2, { title: 'TITLE-AFTER' });
+        const archivedR2 = await settled(gcs.archiveMeta(R2, meetingDir(R2)));
+        const titleWhileR2 = archivedOf(R2)?.title;
+        holdSave.delete(tombName(R2));
+        tombR2.reject(unavailable());
+        const delR2 = await delR2p;
+        await until(() => archivedOf(R2)?.title === 'TITLE-AFTER', 3_000);
+        check(
+          'an archive refused while deleting is not written then (#9)',
+          archivedR2.error === undefined && archivedR2.value === undefined && titleWhileR2 === 'TITLE-BEFORE',
+          `archiveMeta ${archivedR2.error ? archivedR2.error.name : `returned ${archivedR2.value}`}; bucket title ${titleWhileR2}`,
+        );
+        check(
+          'and is made up for once the delete fails: the bucket has the new title (#9)',
+          delR2.status === 503 && archivedOf(R2)?.title === 'TITLE-AFTER' && !store.deletedOrDeleting(R2),
+          `delete ${delR2.status}; bucket title ${archivedOf(R2)?.title}; ${marks(R2)}`,
+        );
+
+        // R3. The tombstone's write reports a failure after the bucket took it.
+        const R3 = '2026-12-05-deltime1';
+        archivedMeeting(R3, 'TIMED-OUT-THREE');
+        await api(base11, 'GET', `/api/meetings/${R3}`);
+        saveThenFail.add(tombName(R3));
+        const delR3 = await api(base11, 'DELETE', `/api/meetings/${R3}`);
+        saveThenFail.clear();
+        check(
+          'a tombstone reported not written but in the bucket: 200, the meeting gone and its objects cleared (#9)',
+          delR3.status === 200 && bucket.has(tombName(R3)) && !hasLocal(R3) && objectsOf(R3).length === 0 && store.isDeleted(R3),
+          `delete ${delR3.status}; tombstone ${bucket.has(tombName(R3))}; local ${hasLocal(R3)}; left: ${shortNames(R3) || 'none'}; ${marks(R3)}`,
+        );
+
+        // R4. The write fails and the bucket cannot say whether it landed.
+        const R4 = '2026-12-05-delnochk';
+        archivedMeeting(R4, 'UNCHECKED-FOUR');
+        await api(base11, 'GET', `/api/meetings/${R4}`);
+        const beforeR4 = shortNames(R4);
+        failSave.add(tombName(R4));
+        failExists.add(tombName(R4));
+        const delR4 = await api(base11, 'DELETE', `/api/meetings/${R4}`);
+        failSave.clear();
+        failExists.clear();
+        check(
+          'the tombstone write failing and the check for it failing too: 503, kept and unmarked (#9)',
+          delR4.status === 503 &&
+            fs.existsSync(path.join(meetingDir(R4), 'meta.json')) &&
+            shortNames(R4) === beforeR4 &&
+            !bucket.has(tombName(R4)) &&
+            !store.deletedOrDeleting(R4),
+          `delete ${delR4.status}; local meta ${fs.existsSync(path.join(meetingDir(R4), 'meta.json'))}; ` +
+            `bucket ${shortNames(R4) === beforeR4 ? 'intact' : shortNames(R4)}; ${marks(R4)}`,
+        );
+
+        // R5. Two DELETEs of the same meeting at once share one attempt.
+        const R5 = '2026-12-05-deltwin1';
+        archivedMeeting(R5, 'TWICE-FIVE');
+        await api(base11, 'GET', `/api/meetings/${R5}`);
+        const tombR5 = deferred();
+        holdSave.set(tombName(R5), tombR5.promise);
+        const nR5 = saveAttempts.length;
+        const firstR5 = api(base11, 'DELETE', `/api/meetings/${R5}`);
+        await until(() => triedSaving(nR5, tombName(R5)) > 0);
+        const secondR5 = api(base11, 'DELETE', `/api/meetings/${R5}`);
+        await sleep(150);
+        holdSave.delete(tombName(R5));
+        tombR5.resolve();
+        const [oneR5, twoR5] = await Promise.all([firstR5, secondR5]);
+        check(
+          'two DELETEs at once: one tombstone write, and the same answer for both (#9)',
+          triedSaving(nR5, tombName(R5)) === 1 && oneR5.status === 200 && twoR5.status === 200 && store.isDeleted(R5),
+          `${triedSaving(nR5, tombName(R5))} tombstone write(s); ${oneR5.status} and ${twoR5.status}; ${marks(R5)}`,
+        );
+        // Again once confirmed, with the bucket unable to write or answer.
+        const nR5b = saveAttempts.length;
+        failSave.add(tombName(R5));
+        failExists.add(tombName(R5));
+        const againR5 = await api(base11, 'DELETE', `/api/meetings/${R5}`);
+        failSave.clear();
+        failExists.clear();
+        const getR5 = await api(base11, 'GET', `/api/meetings/${R5}`);
+        check(
+          'a DELETE of a meeting already deleted here is a 200 and writes nothing (#9)',
+          againR5.status === 200 && triedSaving(nR5b, tombName(R5)) === 0 && store.isDeleted(R5) && getR5.status === 404 && bucket.has(tombName(R5)),
+          `delete ${againR5.status} ${JSON.stringify(againR5.body)}; ${triedSaving(nR5b, tombName(R5))} tombstone write(s); ${marks(R5)}; GET ${getR5.status}`,
+        );
+
+        // R6. Which ids a DELETE acts on.
+        const BAD = 'not-a-meeting';
+        put(metaObject(BAD), JSON.stringify({ id: BAD, status: 'complete' }));
+        const delBad = await api(base11, 'DELETE', `/api/meetings/${BAD}`);
+        const badLeft = bucket.has(metaObject(BAD));
+        bucket.delete(metaObject(BAD));
+        check(
+          'DELETE of an id that is not a meeting id: 404, nothing written or removed (#9)',
+          delBad.status === 404 && !bucket.has(tombName(BAD)) && badLeft && !store.deletedOrDeleting(BAD),
+          `delete ${delBad.status} ${JSON.stringify(delBad.body)}; tombstone ${bucket.has(tombName(BAD))}; its object kept ${badLeft}`,
+        );
+        const NOWHERE = '2026-12-05-nowhere1';
+        const nNowhere = saveAttempts.length;
+        const delNowhere = await api(base11, 'DELETE', `/api/meetings/${NOWHERE}`);
+        check(
+          'DELETE of a meeting that exists nowhere: 404, no tombstone, not marked (#9)',
+          delNowhere.status === 404 &&
+            !bucket.has(tombName(NOWHERE)) &&
+            triedSaving(nNowhere, tombName(NOWHERE)) === 0 &&
+            !store.deletedOrDeleting(NOWHERE),
+          `delete ${delNowhere.status}; tombstone ${bucket.has(tombName(NOWHERE))}; ${marks(NOWHERE)}`,
+        );
+        const ONLY_BUCKET = '2026-12-05-delbkonl';
+        archivedMeeting(ONLY_BUCKET, 'BUCKET-ONLY');
+        const delOnly = await api(base11, 'DELETE', `/api/meetings/${ONLY_BUCKET}`);
+        check(
+          'DELETE of a meeting only in the bucket: 200, tombstoned, its objects removed (#9)',
+          delOnly.status === 200 && bucket.has(tombName(ONLY_BUCKET)) && objectsOf(ONLY_BUCKET).length === 0 && !hasLocal(ONLY_BUCKET) && store.isDeleted(ONLY_BUCKET),
+          `delete ${delOnly.status}; tombstone ${bucket.has(tombName(ONLY_BUCKET))}; left: ${shortNames(ONLY_BUCKET) || 'none'}; ${marks(ONLY_BUCKET)}`,
+        );
+        const TOMBED = '2026-12-05-deltombd';
+        archivedMeeting(TOMBED, 'TOMBSTONED-ALREADY');
+        put(tombName(TOMBED), JSON.stringify({ deletedAt: new Date().toISOString() }));
+        const nTombed = saveAttempts.length;
+        const delTombed = await api(base11, 'DELETE', `/api/meetings/${TOMBED}`);
+        check(
+          'DELETE of a meeting tombstoned elsewhere, not here: 200, no new tombstone, its objects removed (#9)',
+          delTombed.status === 200 && triedSaving(nTombed, tombName(TOMBED)) === 0 && objectsOf(TOMBED).length === 0 && store.isDeleted(TOMBED),
+          `delete ${delTombed.status}; ${triedSaving(nTombed, tombName(TOMBED))} tombstone write(s); left: ${shortNames(TOMBED) || 'none'}; ${marks(TOMBED)}`,
+        );
+        const UNLISTED = '2026-12-05-delnolst';
+        archivedMeeting(UNLISTED, 'UNLISTED');
+        const beforeUnlisted = shortNames(UNLISTED);
+        failList = (prefix) => prefix === `meetings/${UNLISTED}/`;
+        let delUnlisted;
+        try {
+          delUnlisted = await api(base11, 'DELETE', `/api/meetings/${UNLISTED}`);
+        } finally {
+          failList = null;
+        }
+        check(
+          'DELETE when the bucket cannot list the meeting (none here): 503, nothing marked or written (#9)',
+          delUnlisted.status === 503 && !bucket.has(tombName(UNLISTED)) && !store.deletedOrDeleting(UNLISTED) && shortNames(UNLISTED) === beforeUnlisted,
+          `delete ${delUnlisted.status} ${JSON.stringify(delUnlisted.body)}; tombstone ${bucket.has(tombName(UNLISTED))}; ${marks(UNLISTED)}`,
+        );
+
+        // R7. A new meeting is never given an id that is deleted or being deleted.
+        {
+          const nodeCrypto = (await import('node:crypto')).default;
+          const realRandomBytes = nodeCrypto.randomBytes;
+          const today = new Date().toISOString().slice(0, 10);
+          const rolls = ['dead0001', 'dead0002', 'dead0003'];
+          const deadId = `${today}-${rolls[0]}`;
+          const dyingId = `${today}-${rolls[1]}`;
+          store.markDeleted(deadId);
+          store.markDeleting(dyingId);
+          const handed = [];
+          nodeCrypto.randomBytes = function (size, ...rest) {
+            if (size === 4 && rest.length === 0 && rolls.length > 0) {
+              const hex = rolls.shift();
+              handed.push(hex);
+              return Buffer.from(hex, 'hex');
+            }
+            return realRandomBytes.call(this, size, ...rest);
+          };
+          let created;
+          try {
+            created = await api(base11, 'POST', '/api/meetings', { title: 'Re-rolled' });
+          } finally {
+            nodeCrypto.randomBytes = realRandomBytes;
+            store.unmarkDeleting(dyingId);
+          }
+          check(
+            'a new meeting whose random id is deleted, then being deleted, gets another (#9)',
+            created.status === 201 && created.body?.id === `${today}-dead0003` && handed.length === 3,
+            `${created.status} ${created.body?.id}; ids tried ${handed.join(', ') || 'none from the patched source'}`,
+          );
+          if (created.body?.id) await api(base11, 'DELETE', `/api/meetings/${created.body.id}`);
+        }
+
+        // R8. A deleted meeting whose folder is back (a write that was under way).
+        const BACK = '2026-12-05-delback1';
+        store.markDeleted(BACK);
+        seedMeeting(BACK, { status: 'complete' }, { 'transcript.json': TRANSCRIPT });
+        const listedBack = (await listed(base11, [BACK])).length > 0;
+        const getBack = await api(base11, 'GET', `/api/meetings/${BACK}`);
+        check(
+          'a deleted meeting whose folder came back is not listed (#9)',
+          !listedBack,
+          `listed ${listedBack}`,
+        );
+        check(
+          'and opening it is a 404 that removes the folder (#9)',
+          getBack.status === 404 && !hasLocal(BACK),
+          `GET ${getBack.status}; local ${hasLocal(BACK) ? fs.readdirSync(meetingDir(BACK)).join(',') : 'gone'}`,
+        );
+
+        // R9. Deleted on another instance: one GET here removes what the bucket
+        //     still has of it, without waiting for a restart.
+        const ELSE = '2026-12-05-delelse2';
+        seedMeeting(ELSE, { status: 'complete' }, { 'transcript.json': TRANSCRIPT });
+        archivedMeeting(ELSE, 'ELSEWHERE-NINE');
+        put(tombName(ELSE), JSON.stringify({ deletedAt: new Date().toISOString() }));
+        const getElse = await api(base11, 'GET', `/api/meetings/${ELSE}`);
+        await until(() => objectsOf(ELSE).length === 0, 2_000);
+        check(
+          'opening a meeting tombstoned elsewhere removes its objects from the bucket, warm (#9)',
+          getElse.status === 404 && objectsOf(ELSE).length === 0 && bucket.has(tombName(ELSE)) && !hasLocal(ELSE),
+          `GET ${getElse.status}; left: ${shortNames(ELSE) || 'none'}; tombstone ${bucket.has(tombName(ELSE))}; local ${hasLocal(ELSE)}`,
+        );
+
+        // R10. A cold start that cannot list deleted/: each meeting is asked
+        //      about instead. Fresh ids: the deleted set outlives a boot here.
+        const KEEP = '2026-12-05-coldkeep';
+        const GONE = '2026-12-05-coldgone';
+        const ASK = '2026-12-05-coldask1';
+        archivedMeeting(KEEP, 'COLD-KEEP');
+        archivedMeeting(GONE, 'COLD-GONE');
+        archivedMeeting(ASK, 'COLD-ASK');
+        put(tombName(GONE), JSON.stringify({ deletedAt: new Date().toISOString() }));
+        failList = (prefix) => prefix === 'deleted/';
+        failExists.add(tombName(ASK));
+        let base12;
+        let listedCold;
+        try {
+          base12 = await coldStart();
+          listedCold = await listed(base12, [KEEP, GONE, ASK]);
+        } finally {
+          failList = null;
+          failExists.clear();
+        }
+        check(
+          'deleted/ unlistable at a cold start: meetings with no tombstone are still listed (#9)',
+          listedCold.includes(KEEP),
+          `listed ${listedCold.map((id) => id.slice(-8)).join(', ') || 'none'}`,
+        );
+        check(
+          'a tombstoned one is not listed, and is marked deleted (#9)',
+          !listedCold.includes(GONE) && store.isDeleted(GONE) && !hasLocal(GONE),
+          `listed ${listedCold.includes(GONE)}; ${marks(GONE)}; local ${hasLocal(GONE)}`,
+        );
+        check(
+          'one whose tombstone cannot be checked is left out of this boot, not marked (#9)',
+          !listedCold.includes(ASK) && !hasLocal(ASK) && !store.deletedOrDeleting(ASK),
+          `listed ${listedCold.includes(ASK)}; local ${hasLocal(ASK)}; ${marks(ASK)}`,
+        );
+        const getAsk = await api(base12, 'GET', `/api/meetings/${ASK}`);
+        check(
+          'and opening it once the bucket answers restores it (#9)',
+          getAsk.status === 200 && getAsk.body?.meta?.id === ASK,
+          `GET ${getAsk.status} ${getAsk.body?.meta?.status ?? getAsk.body?.error ?? ''}`,
         );
       }
     } finally {
