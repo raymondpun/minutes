@@ -3,6 +3,7 @@ import type {
   MeetingSnapshot,
   MeetingSource,
   MonthUsage,
+  SpeakerConfirmation,
   SpeakerIdentification,
   UploadOffer,
 } from '../types';
@@ -92,7 +93,7 @@ export const api = {
   stopMeeting: (id: string) =>
     request<MeetingMeta>(`/api/meetings/${id}/stop`, { method: 'POST' }),
 
-  confirmSpeakers: (id: string, speakers: SpeakerIdentification[]) =>
+  confirmSpeakers: (id: string, speakers: SpeakerConfirmation[]) =>
     request<{ speakers: SpeakerIdentification[] }>(`/api/meetings/${id}/speakers`, {
       method: 'PUT',
       body: JSON.stringify({ speakers }),
@@ -162,8 +163,12 @@ export const api = {
   deleteMeeting: (id: string) =>
     request<{ ok: boolean }>(`/api/meetings/${id}`, { method: 'DELETE' }),
 
+  /**
+   * One decimal place, so a clip asked for at a sentence's start picks that
+   * sentence and not a neighbour that overlaps it.
+   */
   clipUrl: (id: string, at: number) =>
-    `/api/meetings/${id}/clip?at=${encodeURIComponent(Math.max(0, Math.round(at)))}`,
+    `/api/meetings/${id}/clip?at=${encodeURIComponent(Math.round(Math.max(0, at) * 10) / 10)}`,
 
   docxUrl: (id: string) => `/api/meetings/${id}/minutes.docx`,
   minutesUrl: (id: string) => `/api/meetings/${id}/minutes.md`,
