@@ -32,20 +32,26 @@ export const STOPPED_FOR_DELETE =
   'This stopped because the meeting was being deleted. The delete did not go through, so the ' +
   'meeting has been kept; you can try again.';
 
-/** The delete in progress for each meeting. */
+/**
+ * The delete in progress for each meeting. A second DELETE of the same meeting
+ * waits for the first rather than starting its own: two attempts side by side
+ * could have the second, failing, undo what the first had confirmed.
+ */
 const attempts = new Map<string, Promise<Outcome>>();
 
 /**
  * Delete a meeting, or throw the answer: 503 when the bucket could not record
- * the delete (the meeting is then kept and can be deleted again).
+ * the delete (the meeting is then kept and can be deleted again). A meeting
+ * already deleted is a success.
  */
 export async function deleteMeeting(id: string, deps: DeleteDeps): Promise<void> {
   // The tombstone's name is built from the id: checked before anything.
   store.meetingDir(id);
-  const attempt = attemptDelete(id, deps).finally(() => {
-    if (attempts.get(id) === attempt) attempts.delete(id);
-  });
-  attempts.set(id, attempt);
+  let attempt = attempts.get(id);
+  if (!attempt) {
+    attempt = attemptDelete(id, deps).finally(() => attempts.delete(id));
+    attempts.set(id, attempt);
+  }
   if ((await attempt) === 'kept') throw new HttpError(503, NOT_DELETED);
 }
 
@@ -70,6 +76,11 @@ export async function deleteSettled(id: string): Promise<void> {
  *     pieces (see clearAway).
  */
 async function attemptDelete(id: string, deps: DeleteDeps): Promise<Outcome> {
+  if (store.isDeleted(id)) {
+    // Again: whatever a first delete could not remove goes now.
+    await clearAway(id);
+    return 'deleted';
+  }
   store.markDeleting(id);
   if (!(await recordInBucket(id))) {
     const refused = store.unmarkDeleting(id);
