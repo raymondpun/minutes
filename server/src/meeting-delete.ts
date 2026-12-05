@@ -23,11 +23,17 @@ type Outcome =
   /** No such meeting, here or in the bucket. Nothing was marked. */
   | 'missing'
   /** The bucket could not say whether the meeting exists. Nothing was marked. */
-  | 'unchecked';
+  | 'unchecked'
+  /**
+   * The tombstone write failed, and the bucket could not say whether it landed
+   * anyway. Nothing was removed here, but the next restore may yet remove it.
+   */
+  | 'unconfirmed';
 
 const NOT_DELETED =
   'The meeting could not be deleted just now, so it has been kept. Try again in a moment.';
 
+/** Promises nothing about the meeting: the bucket did not say where it stands. */
 const NOT_CHECKED = 'The meeting could not be deleted just now. Try again in a moment.';
 
 /**
@@ -47,8 +53,9 @@ const attempts = new Map<string, Promise<Outcome>>();
 
 /**
  * Delete a meeting, or throw the answer: 404 for one that exists nowhere, 503
- * when the bucket could not record the delete (the meeting is then kept and
- * can be deleted again). A meeting already deleted is a success.
+ * when the bucket could not record the delete (the meeting is then kept here
+ * and can be deleted again; it is said to be kept only when the bucket
+ * confirms it has no tombstone). A meeting already deleted is a success.
  */
 export async function deleteMeeting(id: string, deps: DeleteDeps): Promise<void> {
   // The tombstone's name, and every path, is built from the id.
@@ -61,7 +68,7 @@ export async function deleteMeeting(id: string, deps: DeleteDeps): Promise<void>
   const outcome = await attempt;
   if (outcome === 'missing') throw new HttpError(404, 'Meeting not found');
   if (outcome === 'kept') throw new HttpError(503, NOT_DELETED);
-  if (outcome === 'unchecked') throw new HttpError(503, NOT_CHECKED);
+  if (outcome === 'unchecked' || outcome === 'unconfirmed') throw new HttpError(503, NOT_CHECKED);
 }
 
 /**
@@ -100,14 +107,15 @@ async function attemptDelete(id: string, deps: DeleteDeps): Promise<Outcome> {
   }
 
   store.markDeleting(id);
-  if (!(await recordInBucket(id))) {
+  const recorded = await recordInBucket(id);
+  if (recorded !== 'recorded') {
     const refused = store.unmarkDeleting(id);
     // What was held back while the delete was tried. A pipeline stage that
     // was refused records its own failure (see recordFailure); an archive
     // that was refused is made up for here, or the bucket keeps an older copy
     // of the meeting than this one.
     if (refused) void deps.archive(id);
-    return 'kept';
+    return recorded === 'absent' ? 'kept' : 'unconfirmed';
   }
   store.markDeleted(id);
   await clearAway(id);
@@ -130,25 +138,27 @@ async function whereItIs(id: string): Promise<'here' | 'bucket' | 'tombstoned' |
  * failure can still have landed -- a timeout after the bucket took it -- so
  * the bucket is asked before the delete is given up: answering "kept" for a
  * meeting whose tombstone is there would have the next restore remove a
- * meeting the person was told is still there.
+ * meeting the person was told is still there. Hence `unknown` when the bucket
+ * cannot answer that either: the meeting is then not promised as kept.
  */
-async function recordInBucket(id: string): Promise<boolean> {
+async function recordInBucket(id: string): Promise<'recorded' | 'absent' | 'unknown'> {
   try {
     await gcs.writeTombstone(id);
-    return true;
+    return 'recorded';
   } catch (err) {
-    let landed = false;
+    let landed: boolean;
     try {
       landed = await gcs.tombstoned(id);
     } catch (checkErr) {
-      console.error(`[delete] could not check for the tombstone of ${id} either:`, checkErr);
+      console.error(`[delete] could not record the delete of ${id}, nor check whether it landed:`, err, checkErr);
+      return 'unknown';
     }
     if (landed) {
       console.warn(`[delete] the tombstone of ${id} was reported not written, but it is there; deleted:`, err);
-      return true;
+      return 'recorded';
     }
     console.error(`[delete] could not record the delete of ${id} in the bucket; kept:`, err);
-    return false;
+    return 'absent';
   }
 }
 

@@ -205,3 +205,13 @@ New delete-flow code goes in a new module, `server/src/meeting-delete.ts`. index
   `timeCreated + RETAIN_AUDIO_DAYS` falls within `uploadAbandonHours` of now. The local file would
   otherwise be the only copy to outlive the bucket's.
 - Remove the redundant `store.deleteUpload(id)` before `startAgain`.
+
+## Revision 3: after the final review (supersedes Revision 2 where they differ)
+
+**503 wording when the tombstone write and the check for it both fail.** Revision 2 step 3 answered
+"kept" in that case too, but the write may have landed, and the next restore would then remove a
+meeting the person was told is kept. Only when `tombstoned(id)` confirms the tombstone is absent
+does the 503 say "The meeting could not be deleted just now, so it has been kept. Try again in a
+moment." When that check also fails, `deleting` is still cleared and refused work is still made up
+for, but the 503 says only "The meeting could not be deleted just now. Try again in a moment.", the
+same wording as when the bucket cannot say whether the meeting exists.
