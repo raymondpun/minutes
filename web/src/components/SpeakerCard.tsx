@@ -144,6 +144,9 @@ export default function SpeakerCard({
         <div className="attendee-chips" role="group" aria-label={`Expected attendees for ${id}`}>
           {expectedAttendees.map((name) => {
             const pressed = mine !== '' && normalise(name) === mine;
+            // Dimmed, not disabled: the other card may be the wrong one, and
+            // one person split across two labels is fixed by merging, not by
+            // being unable to type the same name twice.
             const usedElsewhere = !pressed && taken.has(normalise(name));
             return (
               <button
@@ -167,6 +170,8 @@ export default function SpeakerCard({
             <label htmlFor={selectId}>Same person as…</label>
             <select
               id={selectId}
+              // An action, not a field: choosing merges, and the card then
+              // collapses to "Same person as…" with Undo, so it never shows a value.
               value=""
               onChange={(e) => e.target.value && onChange({ sameAs: e.target.value })}
             >
