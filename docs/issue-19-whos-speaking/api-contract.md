@@ -83,8 +83,9 @@ clears the name, a typed name that differs becomes `confidence: 'high'`). New ru
 - `sameAs` must be a string naming another speakerId in the saved list. Unknown or self → 400
   `{ error: "..." }`. Absent / null / '' → not merged.
 - Chains are flattened (C→B, B→A saves C→A). A cycle → 400.
-- A merged entry keeps its own `speakerId`, `segmentCount`, `evidence`; its `name` is cleared to null, `role`
-  is left as it was, `notParticipant` is removed. Its target is what counts.
+- A merged entry keeps its own `speakerId`, `segmentCount`, `evidence`; its `name` is cleared to null,
+  `notParticipant` is removed, and `role` follows the normal rule (a sent role, else the saved one). A merged
+  entry is left out of the minutes roster, so its role is never used. Its target is what counts.
 - `notParticipant`: `true` → stored as `true`; anything else → absent.
 - If, after merging, no unmerged speaker is a participant → 400 `"At least one speaker must be a participant."`.
   (Only when the saved list is non-empty.)
