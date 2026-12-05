@@ -103,14 +103,71 @@ const RETRYABLE_STATUS = new Set([429, 500, 502, 503, 504]);
 const RETRYABLE = /\b(?:429|500|502|503|504)\b|deadline|unavailable|overloaded|timeout/i;
 
 /**
- * The SDK puts the HTTP status on its errors, and that settles it. The text is
- * a guess for errors without one: a 400 that mentions "2,500 tokens" reads the
- * same as a 500.
+ * Codes for a connection that failed in a way the next attempt may not.
+ *
+ * Left out on purpose: ENOTFOUND, a host name that does not exist (a mistyped
+ * GOOGLE_CLOUD_LOCATION fails the same way every time), and
+ * UND_ERR_HEADERS_TIMEOUT. We set no request timeout, so that one is undici's
+ * own five minutes without an answer. Google may still be working on, and
+ * billing, that request, and the same request again would likely take as long
+ * at the same cost, up to four times over.
+ */
+const RETRYABLE_CODES = new Set([
+  'ECONNRESET',
+  'ECONNREFUSED',
+  'ETIMEDOUT',
+  'EPIPE',
+  'ECONNABORTED',
+  'ENETUNREACH',
+  'EHOSTUNREACH',
+  'ENETDOWN',
+  'EAI_AGAIN',
+  'UND_ERR_SOCKET',
+  'UND_ERR_CONNECT_TIMEOUT',
+  'UND_ERR_BODY_TIMEOUT',
+]);
+
+/**
+ * The reason a fetch failed. The SDK rethrows fetch's error unchanged: a
+ * TypeError saying only "fetch failed" or "terminated", with the reason as a
+ * code on its cause, sometimes a level or two further down, or on an
+ * AggregateError (one error per address tried) and the errors inside it.
+ */
+function networkCode(err: unknown): string | undefined {
+  let level: unknown[] = [err];
+  for (let depth = 0; depth < 5 && level.length > 0; depth++) {
+    const next: unknown[] = [];
+    for (const e of level) {
+      if (e === null || typeof e !== 'object') continue;
+      const { code, cause, errors } = e as { code?: unknown; cause?: unknown; errors?: unknown };
+      if (typeof code === 'string') return code;
+      if (cause !== undefined) next.push(cause);
+      if (Array.isArray(errors)) next.push(...errors);
+    }
+    level = next;
+  }
+  return undefined;
+}
+
+/**
+ * The SDK puts the HTTP status on its errors, and that settles it. Without one,
+ * a network error's code settles it. The text is a guess for errors with
+ * neither: a 400 that mentions "2,500 tokens" reads the same as a 500.
  */
 function isRetryable(err: unknown): boolean {
   const status = (err as { status?: unknown } | null | undefined)?.status;
   if (typeof status === 'number') return RETRYABLE_STATUS.has(status);
+  const code = networkCode(err);
+  if (code !== undefined) return RETRYABLE_CODES.has(code);
   return RETRYABLE.test(err instanceof Error ? err.message : String(err));
+}
+
+/** The error's message, with the network code when the message leaves it out. */
+function describe(err: unknown): string {
+  const message = err instanceof Error ? err.message : String(err);
+  const status = (err as { status?: unknown } | null | undefined)?.status;
+  const code = typeof status === 'number' ? undefined : networkCode(err);
+  return code === undefined || message.includes(code) ? message : `${message} (${code})`;
 }
 
 /**
@@ -224,7 +281,7 @@ async function callVertex(opts: GenerateOptions): Promise<string> {
     } catch (err) {
       if (err instanceof SpendLimitError || err instanceof LedgerUnavailable) throw err;
       lastError = err;
-      const message = err instanceof Error ? err.message : String(err);
+      const message = describe(err);
       const retryable = isRetryable(err) && attempt < maxAttempts;
       console.warn(
         `[gemini] ${opts.label} attempt ${attempt}/${maxAttempts} failed: ${message}`,
@@ -235,11 +292,7 @@ async function callVertex(opts: GenerateOptions): Promise<string> {
     }
   }
 
-  throw new Error(
-    `${opts.label} failed after retries: ${
-      lastError instanceof Error ? lastError.message : String(lastError)
-    }`,
-  );
+  throw new Error(`${opts.label} failed after retries: ${describe(lastError)}`);
 }
 
 export async function generateJson<T>(opts: GenerateOptions): Promise<T> {

@@ -697,7 +697,6 @@ try {
       ))],
       ['EAI_AGAIN', fetchFailed(causedBy('Error', 'getaddrinfo EAI_AGAIN europe-west4-aiplatform.googleapis.com', { errno: -3001, code: 'EAI_AGAIN', syscall: 'getaddrinfo', hostname: 'europe-west4-aiplatform.googleapis.com' }))],
       ['UND_ERR_CONNECT_TIMEOUT', fetchFailed(causedBy('ConnectTimeoutError', 'Connect Timeout Error (attempted address: europe-west4-aiplatform.googleapis.com:443, timeout: 10000ms)', { code: 'UND_ERR_CONNECT_TIMEOUT' }))],
-      ['UND_ERR_HEADERS_TIMEOUT', fetchFailed(causedBy('HeadersTimeoutError', 'Headers Timeout Error', { code: 'UND_ERR_HEADERS_TIMEOUT' }))],
       ['UND_ERR_BODY_TIMEOUT', fetchFailed(causedBy('BodyTimeoutError', 'Body Timeout Error', { code: 'UND_ERR_BODY_TIMEOUT' }), 'terminated')],
     ];
     for (const [what, err] of networkErrors) {
@@ -740,6 +739,23 @@ try {
       'not retried: ENOTFOUND, a host name that does not exist',
       typo.requests.length === 1 && Boolean(typo.error),
       `${typo.requests.length} call(s)`,
+    );
+    // Nor a headers timeout. We set no request timeout, so this is undici's own
+    // five minutes without an answer: Google may still be working on (and
+    // billing) the request, and the same call again would likely take as long.
+    const headersTimeout = fetchFailed(causedBy('HeadersTimeoutError', 'Headers Timeout Error', { code: 'UND_ERR_HEADERS_TIMEOUT' }));
+    check(
+      'the UND_ERR_HEADERS_TIMEOUT error is shaped as fetch throws it',
+      headersTimeout instanceof TypeError && headersTimeout.status === undefined && headersTimeout.message === 'fetch failed' && headersTimeout.cause?.code === 'UND_ERR_HEADERS_TIMEOUT',
+      `${headersTimeout.constructor.name}: ${headersTimeout.message}, cause ${headersTimeout.cause?.code}`,
+    );
+    const slow = await withSdk(() => {
+      throw headersTimeout;
+    }, () => call());
+    check(
+      'not retried: UND_ERR_HEADERS_TIMEOUT, five minutes with no answer',
+      slow.requests.length === 1 && slow.delays.length === 0 && Boolean(slow.error),
+      `${slow.requests.length} call(s), ${slow.error?.message ?? slow.result}`,
     );
     // And a refusal is still final, network errors retried or not.
     const refused = await withSdk(
