@@ -37,12 +37,13 @@ const NOT_DELETED =
 const NOT_CHECKED = 'The meeting could not be deleted just now. Try again in a moment.';
 
 /**
- * Said on work that stopped because a delete was tried and then failed: the
- * meeting is kept, but what was running for it was refused meanwhile.
+ * Said on work that stopped because a delete was tried and then failed: what
+ * was running for the meeting was refused meanwhile. It does not say the
+ * meeting was kept: when the bucket could not confirm the tombstone either
+ * way ('unconfirmed'), the next restore may still remove it.
  */
 export const STOPPED_FOR_DELETE =
-  'This stopped because the meeting was being deleted. The delete did not go through, so the ' +
-  'meeting has been kept; you can try again.';
+  'This stopped because the meeting was being deleted, and the delete did not go through. Try again.';
 
 /**
  * The delete in progress for each meeting. A second DELETE of the same meeting
