@@ -11,7 +11,12 @@ import { config } from './config.js';
 import * as store from './store.js';
 import * as gcs from './gcs.js';
 import { buildTranscript, discardTranscriptPieces } from './pipeline/transcribe.js';
-import { applySpeakerNames, identifySpeakers } from './pipeline/identify.js';
+import {
+  applySpeakerNames,
+  identifySpeakers,
+  resolveSpeakers,
+  speakerSamples,
+} from './pipeline/identify.js';
 import { draftMinutes, renderMarkdown } from './pipeline/minutes.js';
 import { renderDocx } from './pipeline/docx.js';
 import { pcmDurationSeconds, pcmToWav, secondsToByteOffset } from './wav.js';
@@ -180,6 +185,9 @@ app.get(
       meta,
       transcript,
       speakers,
+      // Only the confirm screen plays them, and the transcript they come from
+      // is already here, so there is nothing to store or keep in step.
+      speakerSamples: meta.status === 'awaiting_speakers' ? speakerSamples(transcript) : null,
       minutes: minutes?.minutes ?? null,
       markdown: minutes?.markdown ?? null,
       live,
@@ -314,6 +322,46 @@ app.post(
 );
 
 /**
+ * The label a speaker is said to be the same person as, or undefined for none.
+ * It must name another speaker of this meeting exactly; it is only ever
+ * compared, never used to build a path.
+ */
+function mergeTarget(value: unknown, self: string, known: ReadonlySet<string>): string | undefined {
+  if (value === undefined || value === null || value === '') return undefined;
+  if (typeof value !== 'string' || !known.has(value)) {
+    throw new BadInput('A speaker can only be merged with another speaker of this meeting.');
+  }
+  if (value === self) throw new BadInput('A speaker cannot be merged with itself.');
+  return value;
+}
+
+/**
+ * Point every merged speaker straight at the unmerged one it ends at (C->B,
+ * B->A saves C->A), so readers never follow a chain. A merged speaker stands
+ * for its target: its name is cleared and it cannot also be a non-participant.
+ * A circle has no speaker to end at and is refused.
+ */
+function flattenMerges(speakers: SpeakerIdentification[]): SpeakerIdentification[] {
+  const sameAs = new Map<string, string>();
+  for (const s of speakers) if (s.sameAs) sameAs.set(s.speakerId, s.sameAs);
+  const known = new Set(speakers.map((s) => s.speakerId));
+  return speakers.map((s) => {
+    if (!s.sameAs) return s;
+    const seen = new Set([s.speakerId]);
+    let at = s.sameAs;
+    while (sameAs.has(at)) {
+      if (seen.has(at)) throw new BadInput('Speakers cannot be merged in a circle.');
+      seen.add(at);
+      at = sameAs.get(at)!;
+    }
+    const { notParticipant: _notParticipant, sameAs: _sameAs, ...rest } = s;
+    // Only a hand-edited file can point outside the list; leave that one unmerged.
+    if (!known.has(at)) return rest;
+    return { ...rest, name: null, sameAs: at };
+  });
+}
+
+/**
  * Confirm or correct the speaker names, then draft. The human check sits here
  * on purpose: a name attached to the wrong resolution is the single most
  * damaging error this app can make, and it costs ten seconds to prevent.
@@ -335,25 +383,35 @@ app.put(
         'failed',
       ]);
       const existing = await store.readSpeakers(id);
+      const known = new Set(existing.map((s) => s.speakerId));
 
-      const merged: SpeakerIdentification[] = existing.map((s) => {
+      const patched: SpeakerIdentification[] = existing.map((s) => {
         const patch = incoming.find(
           (i: { speakerId?: string }) => i?.speakerId === s.speakerId,
         );
         if (!patch) return s;
-        const name = typeof patch.name === 'string' ? patch.name.trim() : '';
+        const typed = typeof patch.name === 'string' ? patch.name.trim() : '';
         // Names go into every line of the transcript the minutes are drafted from.
-        if (name.length > LIMITS.field || (typeof patch.role === 'string' && patch.role.trim().length > LIMITS.field)) {
+        if (typed.length > LIMITS.field || (typeof patch.role === 'string' && patch.role.trim().length > LIMITS.field)) {
           throw new BadInput(`A speaker's name or role is longer than ${LIMITS.field} characters.`);
         }
+        const sameAs = mergeTarget(patch.sameAs, s.speakerId, known);
+        // A merged label is named by its target; a name typed here as well is dropped.
+        const name = sameAs ? '' : typed;
+        // Written only when set, so an unmerged participant's entry keeps the
+        // shape it had before merging existed.
+        const { sameAs: _sameAs, notParticipant: _notParticipant, ...rest } = s;
         return {
-          ...s,
+          ...rest,
           name: name.length ? name : null,
           role: typeof patch.role === 'string' && patch.role.trim() ? patch.role.trim() : s.role,
           // A human typed it, so it is no longer a guess.
           confidence: name.length && name !== s.name ? 'high' : s.confidence,
+          ...(sameAs ? { sameAs } : {}),
+          ...(patch.notParticipant === true ? { notParticipant: true as const } : {}),
         };
       });
+      const merged = flattenMerges(patched);
 
       // Never let a cold instance's empty roster overwrite a real one. This
       // endpoint drives its merge from what is on disk, and readSpeakers returns
@@ -364,6 +422,11 @@ app.put(
           .status(409)
           .json({ error: 'The speaker list is not loaded on this server yet. Reopen the meeting and try again.' });
         return undefined;
+      }
+
+      // Minutes with nobody in them are not minutes; refuse before paying for them.
+      if (merged.length > 0 && !merged.some((s) => !s.sameAs && !s.notParticipant)) {
+        throw new BadInput('At least one speaker must be a participant.');
       }
 
       await store.writeSpeakers(id, merged);
@@ -1398,10 +1461,17 @@ async function runTranscription(
      * own "to verify before sign-off" list either way -- including the medium
      * confidence names this lets through, which the prompt defines as a single
      * piece of evidence rather than a heard introduction.
+     *
+     * An uploaded recording always stops. It had no roll call, so a confident
+     * name rests on someone being addressed rather than introducing themselves,
+     * and nobody was in the app to see the voices labelled as they spoke --
+     * a video played in the room or one voice split in two is only caught by
+     * someone listening.
      */
     const uncertain = speakers.filter((sp) => !sp.name || sp.confidence === 'low');
+    const upload = meta.source === 'upload';
 
-    if (uncertain.length === 0 && speakers.length > 0) {
+    if (uncertain.length === 0 && speakers.length > 0 && !upload) {
       console.log(`[pipeline] all ${speakers.length} speakers identified; drafting`);
       await store.setStatus(id, 'drafting', 'Drafting minutes');
       await archive(id);
@@ -1413,9 +1483,11 @@ async function runTranscription(
     await store.setStatus(
       id,
       'awaiting_speakers',
-      uncertain.length === 1
-        ? '1 speaker needs a name'
-        : `${uncertain.length} speakers need names`,
+      upload && uncertain.length === 0
+        ? 'Check who was speaking'
+        : uncertain.length === 1
+          ? '1 speaker needs a name'
+          : `${uncertain.length} speakers need names`,
     );
     await archive(id);
   } catch (err) {
@@ -1445,9 +1517,11 @@ async function runDrafting(id: string): Promise<void> {
       console.error(`[pipeline] the saved speaker names for ${id} are unreadable:`, err);
       throw new Error(UNREADABLE_SPEAKERS_FOR_DRAFT);
     });
+    // Merged labels become one person and drop out of the roster; a voice
+    // that is not a participant stays, described, so the prompt can say so.
     const named = applySpeakerNames(raw ?? [], speakers ?? []);
 
-    const minutes = await draftMinutes(meta, named, speakers ?? []);
+    const minutes = await draftMinutes(meta, named, resolveSpeakers(speakers ?? []));
     await store.writeMinutes(id, minutes, renderMarkdown(minutes));
 
     // What happens to the recording is a promise made to the room, so the code

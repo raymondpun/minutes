@@ -2,7 +2,12 @@ import { ThinkingLevel } from '@google/genai';
 import { config } from '../config.js';
 import { generateJson } from '../gemini.js';
 import { identifySpeakersPrompt, SPEAKERS_SCHEMA } from '../prompts.js';
-import type { SpeakerIdentification, TranscriptSegment } from '../types.js';
+import type {
+  SpeakerClip,
+  SpeakerIdentification,
+  SpeakerSample,
+  TranscriptSegment,
+} from '../types.js';
 
 interface RawSpeakers {
   speakers: Array<Omit<SpeakerIdentification, 'segmentCount'>>;
@@ -82,15 +87,173 @@ export async function identifySpeakers(
     });
 }
 
-/** Rewrite the transcript in place so speakers carry names instead of labels. */
+/**
+ * Rewrite the transcript so speakers carry names instead of labels.
+ *
+ * A label merged into another (diarization split one voice in two) takes the
+ * name of the label it was merged into, or that label itself when it has no
+ * name, so the minutes see one person. A voice marked as not a participant
+ * keeps its description, or its label -- the roster tells the model what it is.
+ */
 export function applySpeakerNames(
   transcript: TranscriptSegment[],
   speakers: SpeakerIdentification[],
 ): TranscriptSegment[] {
-  const nameFor = new Map(
-    speakers.filter((s) => s.name).map((s) => [s.speakerId, s.name!] as const),
-  );
-  return transcript.map((s) => ({ ...s, speaker: nameFor.get(s.speaker) ?? s.speaker }));
+  const byId = new Map(speakers.map((s) => [s.speakerId, s] as const));
+  const targets = mergeTargets(speakers);
+  const nameFor = (label: string): string => {
+    const target = targets.get(label);
+    const s = byId.get(target ?? label);
+    return s?.name || target || label;
+  };
+  return transcript.map((s) => ({ ...s, speaker: nameFor(s.speaker) }));
+}
+
+/**
+ * The roster the minutes step sees: merged labels removed, and each label
+ * they were merged into credited with their contributions. A list nobody
+ * merged comes back unchanged, so names confirmed before merging existed
+ * draft exactly as they did.
+ */
+export function resolveSpeakers(speakers: SpeakerIdentification[]): SpeakerIdentification[] {
+  const targets = mergeTargets(speakers);
+  if (targets.size === 0) return speakers;
+  const extra = new Map<string, number>();
+  for (const s of speakers) {
+    const target = targets.get(s.speakerId);
+    if (target) extra.set(target, (extra.get(target) ?? 0) + count(s.segmentCount));
+  }
+  return speakers
+    .filter((s) => !targets.has(s.speakerId))
+    .map((s) => {
+      const added = extra.get(s.speakerId);
+      return added ? { ...s, segmentCount: count(s.segmentCount) + added } : s;
+    });
+}
+
+/**
+ * Merged label -> the unmerged label it ends at. Saving flattens chains, but
+ * speakers.json can be edited by hand, so a `sameAs` naming an unknown label,
+ * itself, or a circle is ignored (the label counts as unmerged) rather than
+ * dropping a voice from the minutes.
+ */
+function mergeTargets(speakers: SpeakerIdentification[]): Map<string, string> {
+  const sameAs = new Map<string, string>();
+  for (const s of speakers) {
+    if (typeof s.sameAs === 'string' && s.sameAs && s.sameAs !== s.speakerId) {
+      sameAs.set(s.speakerId, s.sameAs);
+    }
+  }
+  const known = new Set(speakers.map((s) => s.speakerId));
+  const targets = new Map<string, string>();
+  for (const id of sameAs.keys()) {
+    const seen = new Set([id]);
+    let at = sameAs.get(id)!;
+    while (sameAs.has(at) && !seen.has(at)) {
+      seen.add(at);
+      at = sameAs.get(at)!;
+    }
+    if (known.has(at) && !sameAs.has(at)) targets.set(id, at);
+  }
+  return targets;
+}
+
+function count(n: unknown): number {
+  return typeof n === 'number' && Number.isFinite(n) && n > 0 ? n : 0;
+}
+
+/* ------------------------------------------------------ speaker samples --- */
+
+const CLIPS_PER_SPEAKER = 4;
+/** Long enough to recognise a voice, short enough to be one sentence. */
+const CLIP_MIN_SECONDS = 2;
+const CLIP_MAX_SECONDS = 20;
+
+interface Timed {
+  start: number;
+  end: number;
+  speaker: string;
+  text: string;
+  /** Another label talks during some of it, so the clip is not one voice. */
+  overlaps: boolean;
+}
+
+/**
+ * Per diarization label: how long it talked and a few of its sentences to play,
+ * so the person confirming names can hear each voice rather than guess from a
+ * label. Worked out from the transcript text alone -- no voiceprints. The
+ * transcript is read from disk and may be damaged, so anything malformed is
+ * skipped and a transcript that is not a list gives [] rather than an error.
+ */
+export function speakerSamples(transcript: unknown): SpeakerSample[] {
+  if (!Array.isArray(transcript)) return [];
+  const labels = new Set<string>();
+  const timed: Timed[] = [];
+  for (const raw of transcript as unknown[]) {
+    if (!raw || typeof raw !== 'object') continue;
+    const { speaker, start, end, text } = raw as Record<string, unknown>;
+    if (typeof speaker !== 'string' || !speaker) continue;
+    labels.add(speaker);
+    if (typeof start !== 'number' || typeof end !== 'number') continue;
+    if (!Number.isFinite(start) || !Number.isFinite(end) || start > end) continue;
+    timed.push({ start, end, speaker, text: typeof text === 'string' ? text : '', overlaps: false });
+  }
+
+  markOverlaps(timed);
+
+  return [...labels].sort(compareSpeakerLabel).map((speakerId) => {
+    const own = timed.filter((s) => s.speaker === speakerId).sort((a, b) => a.start - b.start);
+    const talkSeconds = own.reduce((n, s) => n + (s.end - s.start), 0);
+    return { speakerId, talkSeconds, clips: pickClips(own) };
+  });
+}
+
+/** Sweep in start order; a pair overlaps when they share more than an instant. */
+function markOverlaps(segments: Timed[]): void {
+  const byStart = [...segments].sort((a, b) => a.start - b.start);
+  for (let i = 0; i < byStart.length; i++) {
+    const a = byStart[i]!;
+    for (let j = i + 1; j < byStart.length && byStart[j]!.start < a.end; j++) {
+      const b = byStart[j]!;
+      if (b.speaker !== a.speaker && Math.min(a.end, b.end) > Math.max(a.start, b.start)) {
+        a.overlaps = true;
+        b.overlaps = true;
+      }
+    }
+  }
+}
+
+/**
+ * Up to four clips, best first: a clean sentence of a useful length, then a
+ * clean one of any length, then a useful length talked over, then anything.
+ * Within each tier they are spread across the meeting -- a voice heard at the
+ * start and the end is easier to tell apart than four sentences in a row from
+ * the roll call. Returned in time order.
+ */
+function pickClips(own: Timed[]): SpeakerClip[] {
+  const goodLength = (s: Timed) =>
+    s.end - s.start >= CLIP_MIN_SECONDS && s.end - s.start <= CLIP_MAX_SECONDS;
+  const tiers = [
+    own.filter((s) => goodLength(s) && !s.overlaps),
+    own.filter((s) => !goodLength(s) && !s.overlaps),
+    own.filter((s) => goodLength(s) && s.overlaps),
+    own.filter((s) => !goodLength(s) && s.overlaps),
+  ];
+  const picked: Timed[] = [];
+  for (const tier of tiers) {
+    const room = CLIPS_PER_SPEAKER - picked.length;
+    if (room <= 0) break;
+    picked.push(...spread(tier, room));
+  }
+  return picked
+    .sort((a, b) => a.start - b.start)
+    .map(({ start, end, text }) => ({ start, end, text }));
+}
+
+/** `k` items from evenly spaced positions of `items` (all of them if fewer). */
+function spread<T>(items: T[], k: number): T[] {
+  if (items.length <= k) return items;
+  return Array.from({ length: k }, (_, i) => items[Math.floor(((i + 0.5) * items.length) / k)]!);
 }
 
 function everyNth<T>(items: T[], n: number): T[] {

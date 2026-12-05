@@ -2,6 +2,7 @@ import { ThinkingLevel } from '@google/genai';
 import { config } from '../config.js';
 import { generateJson } from '../gemini.js';
 import { MINUTES_SCHEMA, minutesPrompt } from '../prompts.js';
+import { resolveSpeakers } from './identify.js';
 import type {
   MeetingMeta,
   Minutes,
@@ -19,18 +20,21 @@ export async function draftMinutes(
   if (transcript.length === 0) {
     throw new Error('Cannot draft minutes: the transcript is empty.');
   }
+  // Callers pass the resolved roster; resolving again changes nothing then,
+  // and keeps a raw list from flagging a merged label as never identified.
+  const roster = resolveSpeakers(speakers);
 
   const minutes = await generateJson<Minutes>({
     model: config.models.minutes,
     label: 'draft-minutes',
     meetingId: meta.id,
-    parts: [{ text: minutesPrompt({ meta, transcript, speakers }) }],
+    parts: [{ text: minutesPrompt({ meta, transcript, speakers: roster }) }],
     responseSchema: MINUTES_SCHEMA,
     maxOutputTokens: MINUTES_MAX_OUTPUT_TOKENS,
     thinkingLevel: ThinkingLevel.MEDIUM,
   });
 
-  return backfill(minutes, meta, speakers);
+  return backfill(minutes, meta, roster);
 }
 
 /**
@@ -38,15 +42,20 @@ export async function draftMinutes(
  * given. Fill those from meta rather than shipping a document with holes, and
  * make sure every unidentified speaker produces a review flag even if the model
  * forgot to raise one.
+ *
+ * `speakers` is the resolved roster (see resolveSpeakers). A voice marked as
+ * not a participant was decided by a person, so it raises no flag, and it is
+ * kept out of the attendance lists even when the model put it there.
  */
-function backfill(
+export function backfill(
   minutes: Minutes,
   meta: MeetingMeta,
   speakers: SpeakerIdentification[],
 ): Minutes {
   const flags = new Set(minutes.flaggedForReview ?? []);
+  const participants = speakers.filter((s) => !s.notParticipant);
 
-  for (const s of speakers) {
+  for (const s of participants) {
     if (!s.name) {
       flags.add(
         `${s.speakerId} was never identified (${s.segmentCount} contributions). Add their name before sign-off.`,
@@ -80,6 +89,18 @@ function backfill(
     }
   }
 
+  // By exact name only, and never a name a participant also has: two people
+  // can share a name, and dropping a member from the record is worse than
+  // leaving a description in it.
+  const participantNames = new Set(participants.map((s) => s.name).filter(Boolean));
+  const notAttending = new Set(
+    speakers
+      .filter((s) => s.notParticipant && s.name && !participantNames.has(s.name))
+      .map((s) => s.name!),
+  );
+  const attending = (names: string[]) => names.filter((n) => !notAttending.has(n));
+  const present = Array.isArray(minutes.present) ? attending(minutes.present) : [];
+
   return {
     ...minutes,
     bodyName: minutes.bodyName || meta.body || meta.title,
@@ -90,10 +111,10 @@ function backfill(
     endTime: minutes.endTime ?? meta.endedAt ?? null,
     chair: minutes.chair ?? meta.chair ?? null,
     secretary: minutes.secretary ?? meta.secretary ?? null,
-    present: minutes.present?.length
-      ? minutes.present
-      : speakers.filter((s) => s.name).map((s) => s.name!),
-    inAttendance: minutes.inAttendance ?? [],
+    present: present.length ? present : participants.filter((s) => s.name).map((s) => s.name!),
+    inAttendance: Array.isArray(minutes.inAttendance)
+      ? attending(minutes.inAttendance)
+      : (minutes.inAttendance ?? []),
     apologies: minutes.apologies?.length ? minutes.apologies : meta.apologies,
     items: minutes.items ?? [],
     flaggedForReview: [...flags],

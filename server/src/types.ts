@@ -194,6 +194,37 @@ export interface SpeakerIdentification {
   evidenceTime?: number | null;
   /** How much this speaker talked -- helps you spot a mis-split speaker. */
   segmentCount: number;
+  /**
+   * Set by the person confirming: this label is the same person as `sameAs`
+   * (another speakerId). Diarization sometimes splits one voice in two. Always
+   * points at a speaker that is not itself merged -- chains are flattened on
+   * save. Absent on unmerged speakers and on lists saved before merging existed.
+   */
+  sameAs?: string;
+  /**
+   * Set by the person confirming: this voice is not a member of the meeting (a
+   * video, a waiter, a passer-by). Its `name`, if any, is a description such as
+   * "Video clip". Absent = participant. Never set together with `sameAs`.
+   */
+  notParticipant?: true;
+}
+
+/** One sentence a speaker said, to play back on the confirm screen. */
+export interface SpeakerClip {
+  /** Seconds from the start; also the `at` passed to /clip. */
+  start: number;
+  end: number;
+  /** The sentence's verbatim text. */
+  text: string;
+}
+
+/** Worked out from transcript.json on each GET; never stored. */
+export interface SpeakerSample {
+  speakerId: string;
+  /** Sum of (end - start) of this label's own segments, in seconds, never negative. */
+  talkSeconds: number;
+  /** Up to 4, in time order. */
+  clips: SpeakerClip[];
 }
 
 /** Every substantive claim in the minutes points back at the recording. */
