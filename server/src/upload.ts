@@ -41,6 +41,16 @@ export interface UploadDeps {
   recordFailure: (id: string, stage: FailedStage, err: unknown) => Promise<void>;
   /** Whether this process holds the meeting for a run (a conversion included). */
   runningHere: (id: string) => boolean;
+  /** Do `work` holding the meeting's claim; undefined, without doing it, if it is already held. */
+  whileHeld: <T>(id: string, work: () => Promise<T>) => Promise<T | undefined>;
+  /** Whether a run's heartbeat says another instance is working on the meeting. */
+  leaseHeld: (meta: MeetingMeta) => boolean;
+}
+
+/** What the sweep is told: the time it is now, and how old counts as abandoned. */
+export interface SweepOptions {
+  now?: number;
+  hours?: number;
 }
 
 export interface Uploads {
@@ -54,6 +64,11 @@ export interface Uploads {
   sourceExists: (id: string) => Promise<boolean>;
   /** Back to setup with nothing received, saying why; the meeting can be uploaded to again. */
   startAgain: (id: string, why: string) => Promise<MeetingMeta>;
+  /**
+   * Clear the local files of uploads untouched for `hours` (UPLOAD_ABANDON_HOURS).
+   * Resolves to what was removed, as `<id>/<file>`.
+   */
+  sweep: (options?: SweepOptions) => Promise<string[]>;
 }
 
 /** Try again on a conversion whose file is no longer here. */
@@ -263,6 +278,28 @@ async function startAgain(id: string, why = LOST_ON_RESTART): Promise<MeetingMet
       replayedSeconds: undefined,
     },
   });
+}
+
+/** Said on a meeting whose abandoned upload the sweep cleared. */
+export const abandonedUpload = (hours: number) =>
+  `This upload was left unfinished for over ${hours} hours, so the part received was removed. ` +
+  'Choose the same file again to upload it.';
+
+/** Whether `file` was last written before `cutoff` (ms). A missing file is not. */
+async function writtenBefore(file: string, cutoff: number): Promise<boolean> {
+  try {
+    return (await fsp.stat(file)).mtimeMs < cutoff;
+  } catch {
+    return false;
+  }
+}
+
+let latestSweep: Uploads['sweep'] | undefined;
+
+/** The sweep of the server started last in this process: for tests to call directly. */
+export function sweepAbandonedUploads(options?: SweepOptions): Promise<string[]> {
+  if (!latestSweep) return Promise.reject(new Error('No server has registered the upload routes'));
+  return latestSweep(options);
 }
 
 const minutes = (seconds: number) => Math.floor(seconds / 60);
@@ -614,7 +651,76 @@ export function registerUploadRoutes(app: Express, deps: UploadDeps): Uploads {
     await deps.runTranscription(id);
   }
 
-  return { convert: convertToUploaded, sourceExists, startAgain };
+  /**
+   * An upload's large files are on this instance's disk -- on Cloud Run, its
+   * memory. One abandoned part way (the person walked away, or started a new
+   * meeting for the same file) reaches the server as nothing at all, so there
+   * is no moment to clean up at; nor does one converted and never confirmed.
+   * This sweep finds them by age instead: the file, and the meeting's record,
+   * both untouched for `hours`.
+   *
+   * Only ever an uploaded recording's meeting, in `setup`, `failed` at
+   * converting, or `uploaded`: never one being recorded, converted or
+   * processed, here or elsewhere, nor one deleted. Each is decided again under
+   * its upload queue and its claim, so a piece, a finish or a confirm cannot
+   * land in the middle.
+   */
+  async function sweep({ now = Date.now(), hours = config.uploadAbandonHours }: SweepOptions = {}) {
+    const removed: string[] = [];
+    if (!(hours > 0)) return removed;
+    const cutoff = now - hours * 3_600_000;
+    for (const seen of await store.listMeetings()) {
+      if (seen.source !== 'upload' || !['setup', 'failed', 'uploaded'].includes(seen.status)) continue;
+      // Pieces arriving, or a finish being taken: in use, not abandoned.
+      if (uploadQueues.has(seen.id)) continue;
+      try {
+        const files = await oneAtATime(seen.id, () =>
+          deps.whileHeld(seen.id, () => sweepOne(seen.id, cutoff, hours)),
+        );
+        removed.push(...(files ?? []));
+      } catch (err) {
+        // One meeting's failure does not stop the rest.
+        console.warn(`[sweep] could not clear the abandoned upload of ${seen.id}:`, err);
+      }
+    }
+    return removed;
+  }
+
+  async function sweepOne(id: string, cutoff: number, hours: number): Promise<string[]> {
+    // Again: the list can be minutes old by the time this meeting's turn comes.
+    const meta = await store.readMeta(id);
+    if (meta.source !== 'upload' || store.isDeleted(id) || deps.leaseHeld(meta)) return [];
+    if (!(await writtenBefore(store.metaPath(id), cutoff))) return [];
+
+    if (meta.status === 'setup' || (meta.status === 'failed' && meta.failedStage === 'converting')) {
+      if (!(await writtenBefore(store.uploadPath(id), cutoff))) return [];
+      await store.deleteUpload(id);
+      console.log(`[sweep] removed the abandoned upload of ${id}`);
+      await startAgain(id, abandonedUpload(hours));
+      await deps.archive(id);
+      return [`${id}/upload.src`];
+    }
+
+    if (meta.status === 'uploaded') {
+      // The converted audio, waiting for a confirm that never came. Only
+      // removed on the strength of the bucket's copy being the same audio:
+      // processing then fetches it from there.
+      if (!gcs.enabled() || !(await writtenBefore(store.pcmPath(id), cutoff))) return [];
+      const bytes = await store.pcmSize(id);
+      const kept = await gcs.audioMatchesFile(id, store.pcmPath(id), bytes).catch((err) => {
+        console.warn(`[sweep] could not compare the archived audio of ${id}; keeping it here:`, err);
+        return false;
+      });
+      if (!kept) return [];
+      await store.deletePcm(id);
+      console.log(`[sweep] removed the local audio of ${id}, unconfirmed for over ${hours} hours; the bucket has it`);
+      return [`${id}/audio.pcm`];
+    }
+    return [];
+  }
+
+  latestSweep = sweep;
+  return { convert: convertToUploaded, sourceExists, startAgain, sweep };
 }
 
 /** Statuses that only come after someone confirmed the recording. */

@@ -265,6 +265,15 @@ export const config = {
     memoryLimitBytes: Math.floor(nonNegativeNumber(process.env.FFMPEG_MEMORY_LIMIT_MB, 1024) * 1024 * 1024),
     ffprobePath: process.env.FFPROBE_PATH || 'ffprobe',
   },
+
+  /**
+   * Hours an upload may sit untouched before the sweep clears its files. 0 =
+   * never. An upload abandoned part way, or converted and never confirmed,
+   * otherwise holds hundreds of megabytes of the instance's disk -- on Cloud
+   * Run, its memory -- for as long as the instance lives. Unreadable or
+   * negative means the default.
+   */
+  uploadAbandonHours: nonNegativeNumber(process.env.UPLOAD_ABANDON_HOURS, 24),
 } as const;
 
 export type Config = typeof config;

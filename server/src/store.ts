@@ -387,6 +387,16 @@ export async function deleteUpload(id: string): Promise<void> {
   await fsp.rm(paths.upload(id), { force: true });
 }
 
+/**
+ * Remove only the local recording, for when the bucket's copy has been
+ * confirmed to be the same audio. The documents and the meeting stay.
+ */
+export async function deletePcm(id: string): Promise<void> {
+  await closePcm(id);
+  await fsp.rm(paths.pcm(id), { force: true });
+}
+
+export const metaPath = paths.meta;
 export const pcmPath = paths.pcm;
 export const wavPath = paths.wav;
 export const meetingDir = dir;

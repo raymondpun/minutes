@@ -808,6 +808,8 @@ const uploads = registerUploadRoutes(app, {
   runTranscription: (id) => runTranscription(id),
   recordFailure: (id, stage, err) => recordFailure(id, stage, err),
   runningHere: (id) => running.has(id),
+  whileHeld,
+  leaseHeld,
 });
 
 /* ------------------------------------------------------------ pipeline --- */
@@ -834,6 +836,20 @@ function claim(id: string): boolean {
   if (running.has(id)) return false;
   running.add(id);
   return true;
+}
+
+/**
+ * Do `work` holding the meeting's claim, so no run can start on it meanwhile;
+ * resolves undefined, without doing it, if the meeting is already claimed.
+ * For housekeeping that must not overlap a run, such as the upload sweep.
+ */
+async function whileHeld<T>(id: string, work: () => Promise<T>): Promise<T | undefined> {
+  if (!claim(id)) return undefined;
+  try {
+    return await work();
+  } finally {
+    running.delete(id);
+  }
 }
 
 /**
@@ -1784,6 +1800,13 @@ void indexRestored.then(async () => {
     console.warn('[boot] stall scan failed:', err);
   }
 });
+
+// Uploads abandoned part way, or converted and never confirmed: their files
+// are cleared once untouched for UPLOAD_ABANDON_HOURS (see upload.ts). After
+// the index restore, then hourly.
+const sweepUploads = () => uploads.sweep().catch((err) => console.warn('[sweep] failed:', err));
+void indexRestored.then(sweepUploads);
+if (config.uploadAbandonHours > 0) setInterval(() => void sweepUploads(), 60 * 60 * 1000).unref();
 
 server.listen(config.port, () => {
   console.log(`minutes server on :${config.port}`);
