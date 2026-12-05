@@ -302,6 +302,20 @@ async function writtenBefore(file: string, cutoff: number): Promise<boolean> {
   }
 }
 
+/**
+ * Whether `file` is gone. The removals in store do not all report a failure
+ * (deleteAudio settles each one), so the sweep looks before it says it removed
+ * anything. A file that cannot be looked at is not taken as gone.
+ */
+async function gone(file: string): Promise<boolean> {
+  try {
+    await fsp.stat(file);
+    return false;
+  } catch (err) {
+    return (err as NodeJS.ErrnoException).code === 'ENOENT';
+  }
+}
+
 let latestSweep: Uploads['sweep'] | undefined;
 
 /** The sweep of the server started last in this process: for tests to call directly. */
@@ -707,8 +721,13 @@ export function registerUploadRoutes(app: Express, deps: UploadDeps): Uploads {
       if (!(await archivedCopyAllows(id, meta, { required: false }))) return [];
       // upload.src goes with the rest of the old recording.
       await startAgain(id, abandonedUpload(hours));
-      console.log(`[sweep] removed the abandoned upload of ${id}`);
       await deps.archive(id);
+      if (!(await gone(store.uploadPath(id)))) {
+        // Back at setup all the same; a later sweep tries the file again.
+        console.warn(`[sweep] could not remove the abandoned upload of ${id}; it is still here`);
+        return [];
+      }
+      console.log(`[sweep] removed the abandoned upload of ${id}`);
       return [`${id}/upload.src`];
     }
 
@@ -744,6 +763,10 @@ export function registerUploadRoutes(app: Express, deps: UploadDeps): Uploads {
         });
       if (!same) return [];
       await store.deletePcm(id);
+      if (!(await gone(store.pcmPath(id)))) {
+        console.warn(`[sweep] could not remove the local audio of ${id}; it is still here`);
+        return [];
+      }
       console.log(`[sweep] removed the local audio of ${id}, unconfirmed for over ${hours} hours; the bucket has it`);
       return [`${id}/audio.pcm`];
     }
