@@ -705,9 +705,9 @@ export function registerUploadRoutes(app: Express, deps: UploadDeps): Uploads {
       // startAgain removes the bucket's recording and the archive below
       // replaces its record: only if no other instance has moved on since.
       if (!(await archivedCopyAllows(id, meta, { required: false }))) return [];
-      await store.deleteUpload(id);
-      console.log(`[sweep] removed the abandoned upload of ${id}`);
+      // upload.src goes with the rest of the old recording.
       await startAgain(id, abandonedUpload(hours));
+      console.log(`[sweep] removed the abandoned upload of ${id}`);
       await deps.archive(id);
       return [`${id}/upload.src`];
     }
