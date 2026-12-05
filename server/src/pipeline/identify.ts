@@ -168,6 +168,14 @@ const CLIPS_PER_SPEAKER = 4;
 /** Long enough to recognise a voice, short enough to be one sentence. */
 const CLIP_MIN_SECONDS = 2;
 const CLIP_MAX_SECONDS = 20;
+/**
+ * The most later sentences one sentence is checked against for talking over.
+ * A real sentence never has this many starting inside it, so this changes
+ * nothing for a real transcript; it stops a damaged one (thousands of segments
+ * all running to the end of the meeting) from making every poll of the
+ * meeting quadratic.
+ */
+const MAX_OVERLAP_CHECKS = 200;
 
 interface Timed {
   start: number;
@@ -199,21 +207,29 @@ export function speakerSamples(transcript: unknown): SpeakerSample[] {
     timed.push({ start, end, speaker, text: typeof text === 'string' ? text : '', overlaps: false });
   }
 
+  timed.sort((a, b) => a.start - b.start);
   markOverlaps(timed);
 
+  // One pass, in time order, rather than one pass of the whole transcript per label.
+  const byLabel = new Map<string, Timed[]>([...labels].map((l) => [l, []]));
+  for (const s of timed) byLabel.get(s.speaker)!.push(s);
+
   return [...labels].sort(compareSpeakerLabel).map((speakerId) => {
-    const own = timed.filter((s) => s.speaker === speakerId).sort((a, b) => a.start - b.start);
+    const own = byLabel.get(speakerId)!;
     const talkSeconds = own.reduce((n, s) => n + (s.end - s.start), 0);
     return { speakerId, talkSeconds, clips: pickClips(own) };
   });
 }
 
-/** Sweep in start order; a pair overlaps when they share more than an instant. */
-function markOverlaps(segments: Timed[]): void {
-  const byStart = [...segments].sort((a, b) => a.start - b.start);
+/**
+ * Sweep segments already sorted by start; a pair overlaps when they share more
+ * than an instant.
+ */
+function markOverlaps(byStart: Timed[]): void {
   for (let i = 0; i < byStart.length; i++) {
     const a = byStart[i]!;
-    for (let j = i + 1; j < byStart.length && byStart[j]!.start < a.end; j++) {
+    const last = Math.min(byStart.length, i + 1 + MAX_OVERLAP_CHECKS);
+    for (let j = i + 1; j < last && byStart[j]!.start < a.end; j++) {
       const b = byStart[j]!;
       if (b.speaker !== a.speaker && Math.min(a.end, b.end) > Math.max(a.start, b.start)) {
         a.overlaps = true;
