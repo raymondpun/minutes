@@ -68,29 +68,31 @@ export function causeText(reason: PauseReason | undefined): string {
   }
 }
 
-/** "14:05" in the phone's own time zone. */
-function wallClock(date: Date): string {
-  const hh = date.getHours().toString().padStart(2, '0');
-  const mm = date.getMinutes().toString().padStart(2, '0');
-  return `${hh}:${mm}`;
+/**
+ * How many minutes a pause lasted, from its two ISO times: at least 1, as "0
+ * min" reads as though nothing was lost. Null when either time is missing or
+ * unreadable, or the resume is stamped before the pause (two clocks that
+ * disagree).
+ */
+function pauseMinutes(pause: PauseEntry): number | null {
+  if (!pause.pausedAt || !pause.resumedAt) return null;
+  const ms = new Date(pause.resumedAt).getTime() - new Date(pause.pausedAt).getTime();
+  if (!Number.isFinite(ms) || ms < 0) return null;
+  return Math.max(1, Math.round(ms / 60_000));
 }
 
 /**
- * The row shown in the transcript where a pause was, worded as the server's:
- * "Not recorded: 14:05–14:09 (4 min) — the microphone was taken, probably by
- * a call", or "Recording paused here" when the wall times are not known, or
- * the resume is stamped before the pause (two clocks that disagree), as the
- * server's wallSpan() decides.
+ * The row shown in the transcript where a pause was, worded as the server's
+ * gapRow(): "Not recorded for about 4 min — the microphone was taken,
+ * probably by a call", or "Recording paused here" when how long it lasted is
+ * not known. No clock times: the row's place in the transcript already says
+ * where the gap is, and a time of day would depend on the time zone it is
+ * read in.
  */
 export function gapRowText(pause: PauseEntry): string {
-  if (!pause.pausedAt || !pause.resumedAt) return 'Recording paused here';
-  const from = new Date(pause.pausedAt);
-  const to = new Date(pause.resumedAt);
-  const ms = to.getTime() - from.getTime();
-  if (!Number.isFinite(ms) || ms < 0) return 'Recording paused here';
-  // At least one: "0 min" reads as though nothing was lost.
-  const minutes = Math.max(1, Math.round(ms / 60_000));
-  return `Not recorded: ${wallClock(from)}–${wallClock(to)} (${minutes} min) — ${causeText(pause.reason)}`;
+  const minutes = pauseMinutes(pause);
+  if (minutes === null) return 'Recording paused here';
+  return `Not recorded for about ${minutes} min — ${causeText(pause.reason)}`;
 }
 
 /** The live feed's line for a stretch with no live text. */
@@ -113,10 +115,13 @@ export function feedGapRows(pauses: readonly PauseEntry[], liveGaps: readonly Ga
 
 /**
  * Gap rows for a transcript, from `meta.pauses`, as the server renders them
- * (gapsIn in server/src/pauses.ts): entries without a usable `at` are dropped,
- * the rest go in recording order, and a meeting stopped while paused, whose
- * last pause never resumed and is at or past the end of the audio, has that
- * pause left out: nothing follows it.
+ * (gapsIn in server/src/pauses.ts): entries without a usable `at` are dropped
+ * and the rest go in recording order. The pause a meeting ended in is the end
+ * of the recording, not a gap in it, so the last pause is left out when it
+ * never resumed and either
+ *   - has a `pausedAt` (every pause since #27 has one, and every one but the
+ *     pause the meeting ended in has a `resumedAt`), or
+ *   - is an old `{ at }` entry at or past the end of the audio.
  */
 export function pauseRows(
   pauses: readonly PauseEntry[] | undefined,
@@ -131,8 +136,7 @@ export function pauseRows(
   if (
     last &&
     !last.resumedAt &&
-    typeof durationSeconds === 'number' &&
-    last.at >= durationSeconds
+    (last.pausedAt || (typeof durationSeconds === 'number' && last.at >= durationSeconds))
   ) {
     list.pop();
   }

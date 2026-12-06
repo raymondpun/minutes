@@ -140,33 +140,52 @@ describe('the wording of a gap', () => {
     assert.equal(causeText('stalled'), 'no sound reached the app');
   });
 
-  test('a pause with both wall times', () => {
+  test('a pause with both wall times says how long, and no clock times', () => {
     assert.equal(
       gapRowText({ at: 760, reason: 'muted', pausedAt: local(14, 5), resumedAt: local(14, 9) }),
-      'Not recorded: 14:05–14:09 (4 min) — the microphone was taken, probably by a call',
+      'Not recorded for about 4 min — the microphone was taken, probably by a call',
     );
   });
 
   test('an old pause with no reason reads as paused', () => {
     assert.equal(
       gapRowText({ at: 60, pausedAt: local(9, 0), resumedAt: local(9, 30) }),
-      'Not recorded: 09:00–09:30 (30 min) — paused',
+      'Not recorded for about 30 min — paused',
     );
   });
 
   test('a short pause still says a minute, not zero', () => {
     const pausedAt = new Date(2026, 11, 6, 10, 0, 0).toISOString();
     const resumedAt = new Date(2026, 11, 6, 10, 0, 20).toISOString();
-    assert.match(gapRowText({ at: 0, reason: 'stalled', pausedAt, resumedAt }), /\(1 min\)/);
+    assert.equal(
+      gapRowText({ at: 0, reason: 'stalled', pausedAt, resumedAt }),
+      'Not recorded for about 1 min — no sound reached the app',
+    );
   });
 
-  test('without both wall times: "Recording paused here"', () => {
+  test('minutes are rounded: 89 s is 1 min, 90 s is 2, 75 min is 75', () => {
+    const from = Date.parse('2026-12-06T10:00:00Z');
+    const lasting = (seconds) => ({
+      at: 0,
+      reason: 'ended',
+      pausedAt: new Date(from).toISOString(),
+      resumedAt: new Date(from + seconds * 1000).toISOString(),
+    });
+    assert.equal(gapRowText(lasting(89)), 'Not recorded for about 1 min — the microphone stopped');
+    assert.equal(gapRowText(lasting(90)), 'Not recorded for about 2 min — the microphone stopped');
+    assert.equal(gapRowText(lasting(75 * 60)), 'Not recorded for about 75 min — the microphone stopped');
+  });
+
+  test('without a valid span: "Recording paused here"', () => {
     assert.equal(gapRowText({ at: 60 }), 'Recording paused here');
     assert.equal(gapRowText({ at: 60, pausedAt: local(9, 0) }), 'Recording paused here');
+    assert.equal(gapRowText({ at: 60, resumedAt: local(9, 0) }), 'Recording paused here');
     assert.equal(
       gapRowText({ at: 60, pausedAt: 'not a time', resumedAt: local(9, 5) }),
       'Recording paused here',
     );
+    // The resume stamped before the pause: two clocks that disagree.
+    assert.equal(gapRowText({ at: 60, pausedAt: local(9, 5), resumedAt: local(9, 0) }), 'Recording paused here');
   });
 });
 
@@ -222,7 +241,7 @@ describe('where gap rows go', () => {
       [120, 600],
     );
     assert.match(rows[0].text, /^No live text for 02:00–03:00/);
-    assert.equal(rows[1].text, 'Not recorded: 10:00–10:05 (5 min) — paused');
+    assert.equal(rows[1].text, 'Not recorded for about 5 min — paused');
     assert.notEqual(rows[0].key, rows[1].key);
   });
 
@@ -248,14 +267,36 @@ describe('a meeting stopped while paused', () => {
     );
   });
 
-  test('an unresumed pause before the end of the audio stays', () => {
+  test('an old { at } pause before the end of the audio stays; one at the end is left out', () => {
     assert.deepEqual(
       pauseRows([{ at: 300 }], 600).map((r) => r.text),
       ['Recording paused here'],
     );
+    assert.deepEqual(
+      pauseRows([{ at: 100 }, { at: 600 }], 600).map((r) => r.at),
+      [100],
+    );
   });
 
-  test('a resumed last pause stays, and without a duration nothing is left out', () => {
+  // Contract revision 2, R1: a pause with a pausedAt and no resumedAt can only
+  // be the one the meeting ended in, wherever the audio ends.
+  test('its last pause with a pausedAt and no resumedAt is left out before the end of the audio too', () => {
+    const pauses = [
+      { at: 100, pausedAt: local(9, 0), resumedAt: local(9, 5) },
+      { at: 590, reason: 'muted', pausedAt: local(9, 20) },
+    ];
+    assert.deepEqual(
+      pauseRows(pauses, 600).map((r) => r.at),
+      [100],
+    );
+  });
+
+  test('and without a duration', () => {
+    assert.deepEqual(pauseRows([{ at: 590, reason: 'muted', pausedAt: local(9, 20) }]), []);
+    assert.deepEqual(pauseRows([{ at: 590, pausedAt: local(9, 20) }], null), []);
+  });
+
+  test('a resumed last pause stays, and without a duration an old { at } pause stays', () => {
     const resumed = [{ at: 600, pausedAt: local(9, 20), resumedAt: local(9, 25) }];
     assert.equal(pauseRows(resumed, 600).length, 1);
     assert.equal(pauseRows([{ at: 600 }]).length, 1);
@@ -265,6 +306,17 @@ describe('a meeting stopped while paused', () => {
     assert.deepEqual(
       pauseRows([{ at: 600 }, { at: 600, pausedAt: local(9, 0), resumedAt: local(9, 1) }], 600).length,
       2,
+    );
+    // An unresumed pause that is not the last stays, as "Recording paused here".
+    assert.deepEqual(
+      pauseRows(
+        [
+          { at: 100, pausedAt: local(9, 0) },
+          { at: 300, pausedAt: local(9, 10), resumedAt: local(9, 12) },
+        ],
+        600,
+      ).map((r) => r.text),
+      ['Recording paused here', 'Not recorded for about 2 min — paused'],
     );
   });
 });
