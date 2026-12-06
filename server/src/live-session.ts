@@ -3,6 +3,7 @@ import * as store from './store.js';
 import { transcribeChunk } from './pipeline/live.js';
 import { buildDigest } from './pipeline/digest.js';
 import { checkRollCall } from './pipeline/rollcall.js';
+import { LIVE_ATTEMPTS } from './gemini.js';
 import { SpendLimitError } from './spend.js';
 import { pcmDurationSeconds } from './wav.js';
 import type { ServerEvent, SpendScope } from './types.js';
@@ -69,6 +70,12 @@ export interface LiveSessionOptions {
   rollCall?: boolean;
   /** Called once per kind of limit, the first time a live call is refused by it. */
   onLimit?: (err: SpendLimitError) => void;
+  /**
+   * Attempts for each live chunk. A live meeting keeps LIVE_ATTEMPTS: its
+   * text is only useful while the meeting is still on that chunk. The upload
+   * replay passes REPLAY_LIVE_ATTEMPTS, and liveReplayCeiling prices that.
+   */
+  liveAttempts?: number;
 }
 
 export interface LiveSession {
@@ -104,6 +111,7 @@ interface LiveChunk {
 export function createLiveSession(opts: LiveSessionOptions): LiveSession {
   const { meetingId, send } = opts;
   const watchRollCall = opts.rollCall ?? true;
+  const liveAttempts = opts.liveAttempts ?? LIVE_ATTEMPTS;
 
   /** Work started but not awaited by its caller, so idle() can wait for it. */
   const inFlight = new Set<Promise<unknown>>();
@@ -307,7 +315,7 @@ export function createLiveSession(opts: LiveSessionOptions): LiveSession {
   const transcribeLive = async ({ index, audio, start, end }: LiveChunk): Promise<void> => {
     try {
       const text = cutToBytes(
-        await transcribeChunk(audio, tail, meetingId, () => !closed),
+        await transcribeChunk(audio, tail, meetingId, () => !closed, liveAttempts),
         LIVE_TEXT_MAX_BYTES,
       );
       if (!text) return;
@@ -340,11 +348,15 @@ export function createLiveSession(opts: LiveSessionOptions): LiveSession {
     },
 
     hold(frame) {
+      // Nothing is held for a session nobody reads: it would only be dropped.
+      if (closed) return;
       pending.push(frame);
       pendingBytes += frame.length;
     },
 
     reached(seconds, { final = false } = {}) {
+      // Nothing queues after close(), not even a roll call check.
+      if (closed) return;
       if (!rollCallDone && seconds >= config.rollCall.maxSeconds) {
         void track(maybeEndRollCall(seconds));
       }

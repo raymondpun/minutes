@@ -2623,7 +2623,7 @@ try {
     );
 
     section('9c. Live gaps, live attempts, and a roll call that ends during a pause (#22, #27)');
-    const { LIVE_ATTEMPTS } = await import('../dist/gemini.js');
+    const { LIVE_ATTEMPTS, REPLAY_LIVE_ATTEMPTS } = await import('../dist/gemini.js');
     const gaps = (sent) => JSON.stringify(sent.filter((e) => e.type === 'live_gap').map((e) => [e.start, e.end]));
     /** `seconds` more audio, cut into one live chunk ending at `to`. */
     const feed = (session, to, seconds) => {
@@ -2669,13 +2669,60 @@ try {
         `gaps ${gaps(sent2)}; ${requests.length - n1} call(s) out`,
       );
       queued.close();
-      // The call out fails in a way that is normally retried.
+      // The call out fails in a way that is normally retried. Any later call
+      // fails the same way at once, so a retry that should not happen shows
+      // up as a count, not as a call that never answers.
+      sdk = () => {
+        throw new ApiError({ status: 503, message: 'overloaded' });
+      };
       hung2[0].reject(new ApiError({ status: 503, message: 'overloaded' }));
-      await queued.idle();
+      const settled = await Promise.race([queued.idle().then(() => true), sleep(3_000).then(() => false)]);
       check(
         'after close(), the call out is not retried and the waiting chunk is never sent',
-        requests.length - n1 === 1,
-        `${requests.length - n1} call(s) in all`,
+        settled && requests.length - n1 === 1,
+        `${requests.length - n1} call(s) in all${settled ? '' : '; idle() had not resolved after 3 s'}`,
+      );
+
+      // Nothing after close() queues anything: audio handed over is not kept,
+      // and the recording reaching a chunk's length starts no call.
+      const shut = createLiveSession({ meetingId: '2026-12-06-gaps0003', send: () => {}, rollCall: false });
+      shut.close();
+      const n3 = requests.length;
+      const heldBefore = buffersHeld();
+      // 1,000 seconds of audio in separate buffers: 32 MB, if they were kept.
+      for (let s = 1; s <= 1_000; s++) shut.hold(Buffer.alloc(bytesPerSecond));
+      // Freed buffers are counted out after the collection, not during it.
+      buffersHeld();
+      await sleep(50);
+      const heldAfter = buffersHeld() - heldBefore;
+      check(
+        'after close(), hold() keeps no audio',
+        heldAfter < 8e6,
+        `${(heldAfter / 1e6).toFixed(1)} MB more held after 1,000 s of frames`,
+      );
+      feed(shut, 20, 20);
+      await shut.idle();
+      check(
+        'after close(), reaching a chunk\'s length sends no live call',
+        requests.length === n3 && shut.chunkIndex === 0,
+        `${requests.length - n3} call(s), chunk index ${shut.chunkIndex}`,
+      );
+
+      // The upload replay's option: more attempts for each live chunk.
+      const sent4 = [];
+      const patient = createLiveSession({
+        meetingId: '2026-12-06-gaps0004',
+        send: (e) => sent4.push(e),
+        rollCall: false,
+        liveAttempts: REPLAY_LIVE_ATTEMPTS,
+      });
+      const n4 = requests.length;
+      feed(patient, 20, 20);
+      await patient.idle();
+      check(
+        `with liveAttempts: REPLAY_LIVE_ATTEMPTS, a live chunk is tried ${REPLAY_LIVE_ATTEMPTS} times (MAX_ATTEMPTS), then reported as a gap`,
+        REPLAY_LIVE_ATTEMPTS === MAX_ATTEMPTS && requests.length - n4 === REPLAY_LIVE_ATTEMPTS && gaps(sent4) === '[[0,20]]',
+        `${requests.length - n4} attempt(s); gaps ${gaps(sent4)}`,
       );
     } finally {
       sdk = null;
@@ -2716,6 +2763,28 @@ try {
         sdk = null;
         rollCall.close();
         await api(base, 'DELETE', `/api/meetings/${R}`);
+      }
+    }
+
+    // A closed session's reached() starts nothing, not even the roll call's
+    // time limit, which would otherwise end a roll call nobody is recording.
+    {
+      const C = (await api(base, 'POST', '/api/meetings', { title: 'closed roll call' })).body.id;
+      await api(base, 'POST', `/api/meetings/${C}/start`);
+      const sent = [];
+      const closedSession = createLiveSession({ meetingId: C, send: (e) => sent.push(e) });
+      try {
+        closedSession.close();
+        closedSession.reached(config.rollCall.maxSeconds + 1);
+        await closedSession.idle();
+        const after = (await api(base, 'GET', `/api/meetings/${C}`)).body.meta;
+        check(
+          'after close(), reached() past the roll call\'s time limit does not end it',
+          after.status === 'roll_call' && after.rollCallEndedAt === undefined && !sent.some((e) => e.type === 'roll_call_ended'),
+          JSON.stringify({ status: after.status, rollCallEndedAt: after.rollCallEndedAt, events: sent.map((e) => e.type) }),
+        );
+      } finally {
+        await api(base, 'DELETE', `/api/meetings/${C}`);
       }
     }
   }

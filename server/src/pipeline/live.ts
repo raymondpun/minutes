@@ -19,6 +19,8 @@ export async function transcribeChunk(
   meetingId?: string,
   /** False once nobody is left to read the text: no retry is paid for then. */
   shouldRetry?: () => boolean,
+  /** Attempts at most. A live meeting's chunk gets LIVE_ATTEMPTS. */
+  maxAttempts: number = LIVE_ATTEMPTS,
 ): Promise<string> {
   const wav = pcmToWav(pcm);
 
@@ -38,7 +40,7 @@ export async function transcribeChunk(
     // screen.
     maxOutputTokens: 4_096,
     thinkingLevel: ThinkingLevel.MINIMAL,
-    maxAttempts: LIVE_ATTEMPTS,
+    maxAttempts,
     shouldRetry,
   });
 

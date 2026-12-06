@@ -238,6 +238,14 @@ export const MAX_ATTEMPTS = 4;
  */
 export const LIVE_ATTEMPTS = 2;
 
+/**
+ * Attempts for one live chunk of an uploaded recording being read through.
+ * Nobody is watching it, and the replay waits for each chunk before sending
+ * the next, so a slow answer costs only time: a chunk gets the full retries
+ * rather than a gap in the live text the summaries are made from.
+ */
+export const REPLAY_LIVE_ATTEMPTS = MAX_ATTEMPTS;
+
 async function callVertex(opts: GenerateOptions): Promise<string> {
   const maxAttempts = opts.maxAttempts ?? MAX_ATTEMPTS;
   const mayRetry = () => opts.shouldRetry?.() ?? true;

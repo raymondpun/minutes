@@ -230,7 +230,7 @@ globalThis.setTimeout = function (fn, ms, ...args) {
 };
 
 const { config } = await import('../dist/config.js');
-const { __setGeneratorForTests, ai, LIVE_ATTEMPTS, MAX_ATTEMPTS } = await import('../dist/gemini.js');
+const { __setGeneratorForTests, ai, LIVE_ATTEMPTS, MAX_ATTEMPTS, REPLAY_LIVE_ATTEMPTS } = await import('../dist/gemini.js');
 const { ApiError } = await import('@google/genai');
 const { SpendLimitError } = await import('../dist/ledger.js');
 const spend = await import('../dist/spend.js');
@@ -1337,8 +1337,9 @@ try {
     check('with a meeting limit out of reach, it is not capped', big.total > share && big.total < 500e9, `${big.total}`);
     resetLimits();
 
-    // Exactly: every live chunk at LIVE_ATTEMPTS (2), every summary at
-    // MAX_ATTEMPTS (4) (#22). One more 20 s chunk adds one live call, and to
+    // Exactly: every live chunk at the replay's REPLAY_LIVE_ATTEMPTS (4, not a
+    // live meeting's LIVE_ATTEMPTS of 2), every summary at MAX_ATTEMPTS (4)
+    // (#22, #27). One more 20 s chunk adds one live call, and to
     // every summary one chunk's text at its cap. Measured with one summary and
     // with two, the two multipliers come apart, with no copy of how the
     // summary prompt is sized.
@@ -1367,17 +1368,22 @@ try {
       const summaryAttempts = (step(35) - step(1_000)) / chunkText;
       const liveAttempts = (step(1_000) - summaryAttempts * chunkText) / liveCall;
       check(
-        'liveReplayCeiling is exactly live chunks x 2 + summaries x 4',
-        liveAttempts === 2 && summaryAttempts === 4 && liveAttempts === LIVE_ATTEMPTS && summaryAttempts === MAX_ATTEMPTS,
-        `live chunks x ${liveAttempts}, summaries x ${summaryAttempts} (LIVE_ATTEMPTS ${LIVE_ATTEMPTS}, MAX_ATTEMPTS ${MAX_ATTEMPTS})`,
+        'liveReplayCeiling is exactly live chunks x 4 (the replay\'s attempts) + summaries x 4',
+        liveAttempts === 4 &&
+          summaryAttempts === 4 &&
+          liveAttempts === REPLAY_LIVE_ATTEMPTS &&
+          REPLAY_LIVE_ATTEMPTS === MAX_ATTEMPTS &&
+          LIVE_ATTEMPTS === 2 &&
+          summaryAttempts === MAX_ATTEMPTS,
+        `live chunks x ${liveAttempts}, summaries x ${summaryAttempts} (REPLAY_LIVE_ATTEMPTS ${REPLAY_LIVE_ATTEMPTS}, LIVE_ATTEMPTS ${LIVE_ATTEMPTS}, MAX_ATTEMPTS ${MAX_ATTEMPTS})`,
       );
       // The same, whole: the 20 s recording's total, less its one live call at
-      // two attempts, is its one summary at four, a whole number of nano-dollars.
-      const oneSummary = (ceilingFor(20, 1_000).total - 2 * liveCall) / 4;
+      // four attempts, is its one summary at four, a whole number of nano-dollars.
+      const oneSummary = (ceilingFor(20, 1_000).total - 4 * liveCall) / 4;
       check(
-        'and a 20 s recording is one live call x 2 + one summary x 4',
-        Number.isInteger(oneSummary) && oneSummary > 0 && ceilingFor(40, 1_000).total === 2 * 2 * liveCall + 4 * (oneSummary + chunkText),
-        `${ceilingFor(20, 1_000).total} = 2 x ${liveCall} + 4 x ${oneSummary}`,
+        'and a 20 s recording is one live call x 4 + one summary x 4',
+        Number.isInteger(oneSummary) && oneSummary > 0 && ceilingFor(40, 1_000).total === 2 * 4 * liveCall + 4 * (oneSummary + chunkText),
+        `${ceilingFor(20, 1_000).total} = 4 x ${liveCall} + 4 x ${oneSummary}`,
       );
       resetLimits();
     }
@@ -1435,7 +1441,8 @@ try {
     // The SDK itself stubbed, so every call goes through the real reservation
     // and the real ledger. Each call fails with a 503 on every attempt but its
     // last, and succeeds on that one: the most attempts a call can be
-    // reserved for (LIVE_ATTEMPTS for live text, MAX_ATTEMPTS for the rest).
+    // reserved for (REPLAY_LIVE_ATTEMPTS for the replay's live text,
+    // MAX_ATTEMPTS for the rest).
     async function reservedRun(bytes, fakes = {}) {
       config.spend.meetingUsd = 1_000;
       config.spend.monthUsd = 10_000;
@@ -1451,6 +1458,8 @@ try {
         return realReserve(op);
       };
       const attempts = new Map();
+      /** The live text requests, each one chunk's attempts. */
+      const liveKeys = new Set();
       const usage = { promptTokenCount: 1_000, candidatesTokenCount: 200, totalTokenCount: 1_200 };
       const ok = (text) => ({ text, candidates: [{ finishReason: 'STOP' }], usageMetadata: usage });
       __setGeneratorForTests(undefined);
@@ -1459,8 +1468,10 @@ try {
         const key = createHash('sha256').update(JSON.stringify([req.contents, req.config.responseSchema ?? null])).digest('hex');
         const n = (attempts.get(key) ?? 0) + 1;
         attempts.set(key, n);
-        // Live text (the one request with no schema) has fewer attempts.
-        if (n < (req.config.responseSchema ? MAX_ATTEMPTS : LIVE_ATTEMPTS)) throw new ApiError({ status: 503, message: 'overloaded' });
+        // Live text is the one request with no schema; the replay's has
+        // REPLAY_LIVE_ATTEMPTS.
+        if (!req.config.responseSchema) liveKeys.add(key);
+        if (n < (req.config.responseSchema ? MAX_ATTEMPTS : REPLAY_LIVE_ATTEMPTS)) throw new ApiError({ status: 503, message: 'overloaded' });
         const schema = JSON.stringify(req.config.responseSchema ?? {});
         if (/heading/.test(schema)) return ok(JSON.stringify(DIGEST));
         if (/segments/.test(schema)) return ok(JSON.stringify({ segments: TRANSCRIPT }));
@@ -1481,13 +1492,21 @@ try {
       stubModel();
       resetLimits();
       const nano = (stages) => stages.reduce((n, s) => n + (reserved[s] ?? 0), 0);
-      return { id, offer, r, confirmed, meta: metaOf(id), reserved, liveNano: nano(['live', 'digest', 'rollcall']), allNano: nano(Object.keys(reserved)) };
+      const liveAttempts = [...liveKeys].map((key) => attempts.get(key));
+      return { id, offer, r, confirmed, meta: metaOf(id), reserved, liveAttempts, liveNano: nano(['live', 'digest', 'rollcall']), allNano: nano(Object.keys(reserved)) };
     }
 
     const SECONDS = 420; // past the ramp, more than one summary window
     const run = await reservedRun(audioBytes(SECONDS));
     check('the run completed with every call retried to its last attempt', run.r.status === 200 && run.confirmed.paused && run.meta.status === 'complete', `process ${short(run.r)}; ${confirmShown(run.confirmed)}; ${run.meta.status} ${run.meta.failedStage ?? ''} ${run.meta.error ?? ''}`);
     check('live steps and summaries were reserved', (run.reserved.live ?? 0) > 0 && (run.reserved.digest ?? 0) > 0, JSON.stringify(run.reserved));
+    check(
+      `the replay tries each live chunk ${REPLAY_LIVE_ATTEMPTS} times (MAX_ATTEMPTS), not a live meeting's ${LIVE_ATTEMPTS}`,
+      REPLAY_LIVE_ATTEMPTS === MAX_ATTEMPTS &&
+        run.liveAttempts.length >= 5 &&
+        run.liveAttempts.every((n) => n === REPLAY_LIVE_ATTEMPTS),
+      `${run.liveAttempts.length} live chunk(s), attempts ${JSON.stringify(run.liveAttempts)}`,
+    );
     check(
       'what the live steps reserved is within liveReplayCeiling for that length',
       run.liveNano <= liveReplayCeiling(SECONDS, Date.now()).total,
@@ -2454,7 +2473,7 @@ try {
         attempts.set(key, k);
         const schema = JSON.stringify(req.config.responseSchema ?? {});
         // Every summary fails on every attempt; everything else on all but its last.
-        if (/continuesPrevious/.test(schema) || k < (req.config.responseSchema ? MAX_ATTEMPTS : LIVE_ATTEMPTS)) throw new ApiError({ status: 503, message: 'overloaded' });
+        if (/continuesPrevious/.test(schema) || k < (req.config.responseSchema ? MAX_ATTEMPTS : REPLAY_LIVE_ATTEMPTS)) throw new ApiError({ status: 503, message: 'overloaded' });
         if (/segments/.test(schema)) return ok(JSON.stringify({ segments: TRANSCRIPT }));
         if (/speakerId/.test(schema)) return ok(JSON.stringify(SPEAKERS_RAW));
         if (req.config.responseSchema) return ok(JSON.stringify(MINUTES));
