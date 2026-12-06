@@ -27,7 +27,8 @@
  * exception is the worklet's answer to the flush asked for at the
  * interruption: audio captured before it. Only that first answer is passed
  * on, and before the gate opens again the worklet is told to drop what it
- * buffered meanwhile.
+ * buffered meanwhile and start a new epoch. Frames from an older epoch, posted
+ * before the worklet read that and still on their way, are not passed on.
  *
  * The page going hidden is only a notice (onVisibility). On Android capture
  * keeps working in the background; on iPhone a hidden page whose capture stops
@@ -75,16 +76,20 @@ class CaptureProcessor extends AudioWorkletProcessor {
     // quarter of a second of audio -- the last word of the meeting, and again
     // at every pause -- so the main thread can ask for it before tearing down.
     // That answer is wrapped as { flush }, so it is passed on even while the
-    // main thread is dropping frames after an interruption. 'drop' throws
-    // away what was buffered while the main thread was dropping frames, so
-    // none of it is posted once recording continues.
+    // main thread is dropping frames after an interruption.
+    // { drop: epoch } throws away what was buffered while the main thread was
+    // dropping frames, and starts a new epoch. Every post carries the epoch
+    // it was captured in, so the main thread can tell frames from before the
+    // drop, already on their way, from those after it.
+    this.epoch = 0;
     this.port.onmessage = (e) => {
       if (e.data === 'flush') {
         const merged = this.take();
-        if (merged) this.port.postMessage({ flush: merged }, [merged.buffer]);
-      } else if (e.data === 'drop') {
+        if (merged) this.port.postMessage({ flush: merged, epoch: this.epoch }, [merged.buffer]);
+      } else if (e.data && typeof e.data.drop === 'number') {
         this.buffer = [];
         this.count = 0;
+        this.epoch = e.data.drop;
       }
     };
   }
@@ -104,7 +109,7 @@ class CaptureProcessor extends AudioWorkletProcessor {
       this.count += channel.length;
       if (this.count >= this.threshold) {
         const merged = this.take();
-        this.port.postMessage(merged, [merged.buffer]);
+        this.port.postMessage({ frame: merged, epoch: this.epoch }, [merged.buffer]);
       }
     }
     return true;
@@ -112,6 +117,14 @@ class CaptureProcessor extends AudioWorkletProcessor {
 }
 registerProcessor('capture-processor', CaptureProcessor);
 `;
+
+/**
+ * What the worklet posts: about a quarter of a second of audio, or its answer
+ * to 'flush'. Each carries the epoch it was captured in (see 'drop').
+ */
+type WorkletPost =
+  | { frame: Float32Array; epoch: number }
+  | { flush: Float32Array; epoch: number };
 
 export interface RecorderCallbacks {
   /** Called with ~1s of 16 kHz mono little-endian 16-bit PCM. */
@@ -250,6 +263,13 @@ export async function startRecorder(
    * captured before the interruption. Any later one is not.
    */
   let tailAwaited = false;
+  /**
+   * Bumped each time the gate opens again, and sent to the worklet with
+   * 'drop'. Only frames carrying it are passed on: one with an older epoch
+   * was captured while the gate was shut, and posted before the worklet read
+   * the drop, so it can arrive after the gate opens.
+   */
+  let epoch = 0;
   let lastFrameAt = Date.now();
   /** A frame has arrived since the watchdog last looked. */
   let frameSinceCheck = false;
@@ -307,7 +327,7 @@ export async function startRecorder(
     }
   };
 
-  const tellWorklet = (message: 'flush' | 'drop') => {
+  const tellWorklet = (message: 'flush' | { drop: number }) => {
     try {
       node.port.postMessage(message);
     } catch {
@@ -317,25 +337,28 @@ export async function startRecorder(
   /** Ask the worklet for what it holds below its post threshold. */
   const askForTail = () => tellWorklet('flush');
 
-  node.port.onmessage = (event: MessageEvent<Float32Array | { flush: Float32Array }>) => {
+  node.port.onmessage = (event: MessageEvent<WorkletPost>) => {
     try {
       const data = event.data;
-      if (data instanceof Float32Array) {
+      if (data && 'frame' in data && data.frame instanceof Float32Array) {
         lastFrameAt = Date.now();
         frameSinceCheck = true;
         // After an interruption nothing more is the meeting until the app
-        // says recording continues.
-        if (gateShut) return;
+        // says recording continues, and nothing captured before it does.
+        if (gateShut || data.epoch !== epoch) return;
         // Level meter off the raw signal, before any resampling.
         if (levelCounter++ % 2 === 0) {
-          callbacks.onLevel(rms(data));
+          callbacks.onLevel(rms(data.frame));
         }
-        take(data, false);
-      } else if (data && data.flush instanceof Float32Array) {
+        take(data.frame, false);
+      } else if (data && 'flush' in data && data.flush instanceof Float32Array) {
         // The worklet's tail, asked for at an interruption or at stop: audio
         // captured before it, so it is passed on whole even with the gate
         // shut. With the gate shut only the first answer is: anything after
-        // it was captured after the interruption.
+        // it was captured after the interruption. Its epoch is not checked:
+        // one from before a resume is the interruption's own tail, and the
+        // worklet posted it before reading the drop, so it still arrives
+        // ahead of every frame of the new epoch.
         if (gateShut) {
           if (!tailAwaited) return;
           tailAwaited = false;
@@ -481,9 +504,9 @@ export async function startRecorder(
     restore('interrupted');
     if (causes.size > 0) return false;
     // What the worklet buffered while the gate was shut is not the meeting:
-    // drop it before letting frames through again.
-    tellWorklet('drop');
-    tailAwaited = false;
+    // drop it, and pass on only frames posted after the drop.
+    epoch++;
+    tellWorklet({ drop: epoch });
     gateShut = false;
     lastFrameAt = Date.now();
     frameSinceCheck = false;

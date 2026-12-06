@@ -34,7 +34,10 @@
  *   track's silence is not the meeting. The one exception is the worklet's
  *   first answer to the flush asked for at the interruption, which is audio
  *   from before it. Before resumeContext() lets frames through again, the
- *   worklet is told to 'drop' what it buffered meanwhile (contract R1).
+ *   worklet is told to 'drop' what it buffered meanwhile (contract R1), as
+ *   { drop: epoch }. The worklet tags each post with its epoch, and only
+ *   frames of the current one are passed on, however late a frame from
+ *   before the drop arrives (contract R9).
  *
  * The watchdog must use setTimeout / setInterval and Date.now (faked here),
  * not performance.now. A module the recorder imports must be imported with
@@ -122,7 +125,24 @@ class FakeContext extends FakeTarget {
 class FakeWorkletNode {
   static last = null;
   constructor() {
-    this.port = { onmessage: null, postMessage() {} };
+    /** Every message the recorder sent the worklet, in order. */
+    this.posted = [];
+    /**
+     * The epoch the worklet is in: the last { drop } it was sent (contract
+     * R9). The helpers below tag what they deliver with it.
+     */
+    this.epoch = 0;
+    /** Called with each message the recorder sends, to answer it. */
+    this.onPost = null;
+    const node = this;
+    this.port = {
+      onmessage: null,
+      postMessage(message) {
+        node.posted.push(message);
+        if (message && typeof message.drop === 'number') node.epoch = message.drop;
+        node.onPost?.(message);
+      },
+    };
     FakeWorkletNode.last = this;
   }
   connect() {}
@@ -188,8 +208,7 @@ const secondsSent = () => calls.filter((c) => c.name === 'onAudio').length;
 function audioFor(ms, value = 0.1) {
   const frames = Math.round(ms / FRAME_MS);
   for (let i = 0; i < frames; i++) {
-    const samples = new Float32Array(FRAME_SAMPLES).fill(value);
-    FakeWorkletNode.last.port.onmessage?.({ data: samples });
+    frame(value);
     mock.timers.tick(FRAME_MS);
   }
 }
@@ -212,14 +231,17 @@ function silenceInSteps(ms, step = 10) {
   return null;
 }
 
-/** One worklet post, as it arrives on the main thread. */
-function frame(value = 0.1, samples = FRAME_SAMPLES) {
-  FakeWorkletNode.last.port.onmessage?.({ data: new Float32Array(samples).fill(value) });
+/**
+ * One worklet post, as it arrives on the main thread, tagged with the epoch
+ * it was captured in: by default the worklet's current one.
+ */
+function frame(value = 0.1, samples = FRAME_SAMPLES, epoch = FakeWorkletNode.last.epoch) {
+  FakeWorkletNode.last.port.onmessage?.({ data: { frame: new Float32Array(samples).fill(value), epoch } });
 }
 
 /** The worklet's answer to 'flush': what it held below its post threshold. */
-function flushAnswer(samples) {
-  FakeWorkletNode.last.port.onmessage?.({ data: { flush: new Float32Array(samples).fill(0.1) } });
+function flushAnswer(samples, epoch = FakeWorkletNode.last.epoch) {
+  FakeWorkletNode.last.port.onmessage?.({ data: { flush: new Float32Array(samples).fill(0.1), epoch } });
 }
 
 /** onAudio sizes, in order, since `calls` was last cleared. */
@@ -527,13 +549,12 @@ describe('everything captured before an interruption is passed on', () => {
   });
 
   test("the worklet's tail is asked for, and passed on although later frames are not", () => {
-    const posted = [];
-    FakeWorkletNode.last.port.postMessage = (message) => posted.push(message);
+    const { posted } = FakeWorkletNode.last;
     track.mute();
     assert.deepEqual(posted, ['flush']);
     calls = calls.filter((c) => c.name !== 'onAudio');
-    FakeWorkletNode.last.port.onmessage?.({ data: { flush: new Float32Array(1000).fill(0.1) } });
-    FakeWorkletNode.last.port.onmessage?.({ data: new Float32Array(FRAME_SAMPLES * 8) });
+    flushAnswer(1000);
+    frame(0, FRAME_SAMPLES * 8);
     assert.deepEqual(
       calls.filter((c) => c.name === 'onAudio').map((c) => c.arg),
       ['2000 bytes'],
@@ -565,8 +586,7 @@ describe('nothing captured after an interruption is passed on before the resume'
   });
 
   test('stop() does not ask for the tail while the gate is shut', async () => {
-    const posted = [];
-    FakeWorkletNode.last.port.postMessage = (message) => posted.push(message);
+    const { posted } = FakeWorkletNode.last;
     track.mute();
     flushAnswer(1000);
     calls = [];
@@ -588,9 +608,8 @@ describe('nothing captured after an interruption is passed on before the resume'
   });
 
   test('stop() with nothing wrong asks for the tail and passes it on', async () => {
-    const posted = [];
-    FakeWorkletNode.last.port.postMessage = (message) => {
-      posted.push(message);
+    const { posted } = FakeWorkletNode.last;
+    FakeWorkletNode.last.onPost = (message) => {
       if (message === 'flush') flushAnswer(500);
     };
     calls = [];
@@ -603,14 +622,13 @@ describe('nothing captured after an interruption is passed on before the resume'
   });
 
   test("the worklet is told to 'drop' before frames are let through again", async () => {
-    const posted = [];
-    FakeWorkletNode.last.port.postMessage = (message) => {
-      posted.push(message);
-      // A frame and a flush answer the worklet sent before it read 'drop':
+    const { posted } = FakeWorkletNode.last;
+    FakeWorkletNode.last.onPost = (message) => {
+      // A frame and a flush answer the worklet sent before it read the drop:
       // they arrive while the gate is still shut.
-      if (message === 'drop') {
-        frame();
-        flushAnswer(700);
+      if (message?.drop !== undefined) {
+        frame(0.1, FRAME_SAMPLES, 0);
+        flushAnswer(700, 0);
       }
     };
     track.mute();
@@ -618,10 +636,55 @@ describe('nothing captured after an interruption is passed on before the resume'
     track.unmute();
     calls = [];
     assert.equal(await recorder.resumeContext(), true);
-    assert.deepEqual(posted, ['flush', 'drop']);
+    assert.deepEqual(posted, ['flush', { drop: 1 }]);
     assert.deepEqual(audioSent(), [], `while the worklet dropped its buffer, the recorder said: ${said()}`);
     audioFor(2_000);
     assert.ok(audioSent().length >= 1, `after the resume the recorder said: ${said()}`);
+  });
+
+  // Contract R9. A port delivers in order, but the main thread can open the
+  // gate before it has handled frames the worklet posted before it read the
+  // drop: they arrive after the gate opens, and are still not the meeting.
+  test('frames from before the drop that arrive after the gate opens are not passed on', async () => {
+    track.mute();
+    flushAnswer(1000);
+    track.unmute();
+    assert.equal(await recorder.resumeContext(), true);
+    assert.deepEqual(FakeWorkletNode.last.posted.at(-1), { drop: 1 });
+    calls = [];
+    // Two seconds the worklet captured while the gate was shut, still on their way.
+    for (let i = 0; i < 8; i++) frame(0.1, FRAME_SAMPLES, 0);
+    assert.deepEqual(audioSent(), [], `frames from before the drop reached onAudio: ${said()}`);
+    // Then the frames captured after it.
+    for (let i = 0; i < 8; i++) frame(0.1, FRAME_SAMPLES, 1);
+    assert.deepEqual(audioSent(), ['32000 bytes', '32000 bytes'], `after the drop the recorder said: ${said()}`);
+  });
+
+  test('each resume starts a new epoch, and frames of the one before are not passed on', async () => {
+    track.mute();
+    track.unmute();
+    assert.equal(await recorder.resumeContext(), true);
+    FakeContext.last.setState('suspended');
+    assert.equal(await recorder.resumeContext(), true);
+    assert.deepEqual(
+      FakeWorkletNode.last.posted.filter((m) => m !== 'flush'),
+      [{ drop: 1 }, { drop: 2 }],
+    );
+    calls = [];
+    for (let i = 0; i < 8; i++) frame(0.1, FRAME_SAMPLES, 1);
+    assert.deepEqual(audioSent(), [], `frames from the epoch before reached onAudio: ${said()}`);
+    for (let i = 0; i < 4; i++) frame(0.1, FRAME_SAMPLES, 2);
+    assert.deepEqual(audioSent(), ['32000 bytes']);
+  });
+
+  test("the interruption's own tail, arriving after the resume, is still passed on, ahead of the new frames", async () => {
+    track.mute();
+    track.unmute();
+    assert.equal(await recorder.resumeContext(), true);
+    calls = [];
+    flushAnswer(1000, 0);
+    frame(0.1, FRAME_SAMPLES * 4, 1);
+    assert.deepEqual(audioSent(), ['2000 bytes', '32000 bytes'], `after the resume the recorder said: ${said()}`);
   });
 
   test('from the interruption to the resume, only the audio from before it reaches onAudio', async () => {
@@ -765,7 +828,7 @@ describe('the worklet', () => {
   test("throws away what it holds on 'drop': nothing to flush, and the next post starts afresh", () => {
     const worklet = loadWorklet();
     render(worklet, 10);
-    worklet.port.onmessage({ data: 'drop' });
+    worklet.port.onmessage({ data: { drop: 1 } });
     worklet.port.onmessage({ data: 'flush' });
     assert.deepEqual(worklet.port.posted, [], "after 'drop', 'flush' found something");
     // 31 quanta is 3968 samples: below the threshold unless the dropped
@@ -774,7 +837,27 @@ describe('the worklet', () => {
     assert.deepEqual(worklet.port.posted, [], "after 'drop', the held samples counted toward a post");
     render(worklet, 1);
     assert.equal(worklet.port.posted.length, 1);
-    assert.equal(worklet.port.posted[0].length, 4096);
+    assert.equal(worklet.port.posted[0].frame.length, 4096);
+  });
+
+  test('tags every frame and flush answer with its epoch, which a drop sets', () => {
+    const worklet = loadWorklet();
+    render(worklet, 32);
+    render(worklet, 10);
+    worklet.port.onmessage({ data: 'flush' });
+    worklet.port.onmessage({ data: { drop: 3 } });
+    render(worklet, 32);
+    render(worklet, 10);
+    worklet.port.onmessage({ data: 'flush' });
+    assert.deepEqual(
+      worklet.port.posted.map((m) => [m.frame ? 'frame' : 'flush', (m.frame ?? m.flush).length, m.epoch]),
+      [
+        ['frame', 4096, 0],
+        ['flush', 1280, 0],
+        ['frame', 4096, 3],
+        ['flush', 1280, 3],
+      ],
+    );
   });
 });
 
