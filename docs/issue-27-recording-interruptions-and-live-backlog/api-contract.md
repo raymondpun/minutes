@@ -329,3 +329,51 @@ Each change answers a review finding. Where it differs from the sections above, 
 - **`Recording.tsx`:** move `DebugLog` and `Notices` into `web/src/components/`.
 - **`/pause` with malformed JSON** keeps Express's 400. The client never sends it, and this
   replaces the earlier "invalid body means manual" wording for unparseable JSON.
+
+---
+
+## Revision 3 (after the second code and security review)
+
+Where it differs from the sections above, this section wins.
+
+### R6. Each pause has an id, so a late or repeated report of it is recognised (code review 2, SF1 and SF2)
+
+- **The client makes an id for each pause it starts:** 16 random characters from `[A-Za-z0-9_-]`,
+  using `crypto.getRandomValues`.
+  - It sends the id as `{ reason, pauseId }` on `/pause`, and as `{ pause: { reason, pausedAt, pauseId } }`
+    on `/resume`.
+  - It reuses that id for every retry, and for every report of the same pause.
+- **The server accepts `pauseId`** only if it matches `^[A-Za-z0-9_-]{8,40}$`; otherwise it is
+  ignored, as if absent. A valid one is stored as `id` on the entry. It is never rendered, sent to
+  the model, or shown.
+  - **On `/pause`:** if an entry with that id already exists, answer 200 with the meta unchanged.
+    That covers a late `/pause` after a `/resume` that reported it, and a retry.
+  - **On `/resume`:** if the reported pause's id already exists, add nothing, and resume or no-op as
+    usual. That covers a resume carrying a missed pause that is sent twice.
+  - A merge (R4) keeps the existing entry's `id` when it has one; otherwise it takes the new one.
+- **Types,** in both copies: `Pause` gains `id?: string`.
+- **Client:** in the catch of the pause request, when the token has changed (the person continued
+  or ended) and the error is not a 4xx refusal, take the same path as a success that lands after a
+  resume: once the resume task settles, send a resume if the screen is not paused. A resume with no
+  body is a no-op on a meeting that is recording.
+
+### R7. Clamping a reported pause (code review 2 SF1, security I1)
+- The lower bound is the later of the meeting's `createdAt` and the last entry's `resumedAt`.
+- If neither can be used (missing, unparseable, or later than now), the pause's `pausedAt` is now.
+
+### R8. Folding past the cap (code review 2 suggestion, security I2)
+- When a pause folds into the last entry at a **different** `at` (only possible at the cap), drop
+  that entry's `pausedAt` and `resumedAt`, so it reads "Recording paused here" instead of
+  overstating the time lost.
+- A fold at the same `at` (R4) is unchanged.
+
+### R9. Web details (code review 2 suggestions)
+- **The live feed** merges a gap at the same position as the last gap, matching the server's R4.
+- **Recorder, `'drop'`:** use an epoch instead of relying on message order.
+  - The main thread sends `{ drop: epoch }`, and the worklet tags every frame and flush answer with
+    its current epoch.
+  - The main thread passes on only frames carrying the current epoch.
+  - No acknowledgement is needed.
+- **Remove the redundant `tailAwaited = false`** in `resumeContext()`.
+
+Splitting `recorder.ts` and `pauseController.ts` is left to #26.
