@@ -62,8 +62,10 @@ gcloud projects add-iam-policy-binding "$PROJECT" \
   --quiet >/dev/null
 
 # These go to --set-env-vars below, which replaces every env var already on the
-# service. MODEL_*, SPEND_LIMIT_* and RUN_* are not passed, so any set by hand
-# are removed and the defaults in server/src/config.ts apply (spending limits
+# service. MODEL_*, SPEND_LIMIT_*, RUN_*, UPLOAD_*, FFMPEG_*, LIVE_*,
+# DIGEST_INTERVAL_SECONDS, ROLL_CALL_MAX_SECONDS and TRANSCRIBE_PIECE_SECONDS
+# are not passed, so any set by hand are removed and the defaults in
+# server/src/config.ts apply (spending limits
 # $3.90 a meeting, $5.00 a UTC day, $13.00 a UTC month); set them again after
 # deploying if you need other values. A plain `gcloud run deploy`, as the GitHub
 # Actions deploy runs, keeps them instead.

@@ -261,7 +261,8 @@ pipeline.
 You need a GCP project with billing, and `gcloud`. **There are no API keys.**
 Vertex authenticates with Application Default Credentials — one `gcloud`
 command locally, and the attached service account on Cloud Run. Nothing to
-create, paste, rotate or leak; the only thing in `.env` is the project id.
+create, paste, rotate or leak; the only thing you must set in `.env` is the
+project id.
 
 ```bash
 git clone <this repo> && cd minutes
@@ -336,7 +337,7 @@ npm run check -- ~/Downloads/test.m4a
 
 Record two minutes on your phone with a colleague, both saying your names, and
 run it through. It prints the transcript with speakers, the name mapping and
-the evidence behind it, drafts the minutes to `preflight-minutes.md`, and
+the evidence behind it, drafts the minutes to `server/preflight-minutes.md`, and
 checks the one failure that hides best: whether the model is quietly rewriting
 spoken Cantonese (係 唔係 嘅 咗) into formal 書面語 (是 不是 的 了), which would
 destroy the transcript's value as evidence.
@@ -642,7 +643,9 @@ Auto-Lock → Never**, and do not switch apps.
 - The recording is kept for `RETAIN_AUDIO_DAYS` — 30 days by default, enforced by
   the bucket — and then deleted. `0` deletes it as soon as the minutes are
   drafted; `forever` never does. Transcript and minutes are always kept. See
-  [Retention](#retention).
+  [Retention](#retention). Without a bucket nothing enforces it: the copy on
+  the server's disk is kept until you delete it, unless `RETAIN_AUDIO_DAYS` is
+  `0`.
 - The app makes you confirm you have told the room before it will start. You are
   recording colleagues; under the PDPO they are entitled to know what is being
   collected and why. For an uploaded recording, you confirm that everyone in it
@@ -670,7 +673,9 @@ data/meetings/<meeting-id>/
   meta.json          title, attendees, agenda, status, pause marks
   upload.src         an uploaded file as it arrived, until it is converted.
                      Always this name; the file's own name is for display only
-  audio.pcm          raw 16 kHz mono PCM, deleted after drafting
+  audio.pcm          raw 16 kHz mono PCM, deleted after drafting once the
+                     bucket has a copy, or with RETAIN_AUDIO_DAYS=0;
+                     otherwise kept
   live.jsonl         the rough live transcript, one line per chunk
   digest.jsonl       the rolling summary blocks
   transcript-pieces/ NN.json per finished piece of a transcript made in
@@ -691,10 +696,13 @@ there is one, otherwise under `DATA_DIR/usage`. Deleting a meeting deletes its
 `usage.jsonl` but leaves its cost in that monthly record. See
 [Spending limits](#spending-limits).
 
-Locally that is `./data`. On Cloud Run it is the instance's disk, **which does
-not survive the instance** — and with scale-to-zero the instance is reclaimed
-between meetings. So with a bucket configured, every document above is mirrored
-to `gs://<bucket>/meetings/<id>/` when a stage completes, and restored at boot.
+Locally that is `DATA_DIR`, `./data` relative to the folder the server starts
+in: `server/data` under `npm run dev`. On Cloud Run it is the instance's disk,
+**which does not survive the instance** — and with scale-to-zero the instance is
+reclaimed between meetings. So with a bucket configured, every document above is mirrored
+to `gs://<bucket>/meetings/<id>/` when a stage completes, and restored from
+there: the meeting index at boot, the rest when a meeting is opened (see
+[Cold start](#cold-start)).
 That is what makes scale-to-zero safe rather than lossy.
 
 **Without a bucket, run it locally**, or past meetings will disappear.
@@ -1071,8 +1079,9 @@ without one. Per-meeting and per-day totals are in the same document.
   writes out pending settlements first.
 - **`npm run check` uses the same record**, under the id `preflight`: the daily
   and monthly limits apply, the meeting limit does not. With `GCS_BUCKET` in
-  `.env` it shares the deployed service's record; without, it uses `./data/usage`
-  on the machine you run it on.
+  `.env` it shares the deployed service's record; without, it uses
+  `DATA_DIR/usage` (`server/data/usage` by default) on the machine you run it
+  on.
 
 ### Seeing what was spent
 
@@ -1226,6 +1235,7 @@ rejects it, the app sends `LOW` instead.
 server/src/
   index.ts            HTTP + websocket, job orchestration
   config.ts           all env and audio constants
+  types.ts            the shared types
   env.ts              reads .env from the repo root and server/
   live-session.ts     the live steps: live text, summaries, roll call
   upload.ts           Use a recording: upload, convert, confirm, read through
@@ -1233,6 +1243,10 @@ server/src/
   align.ts            fits transcript times to the recording
   http-errors.ts      error answers in plain English
   store.ts            one directory per meeting, no database
+  gcs.ts              the bucket: archive and restore, the recording, pieces,
+                        delete markers
+  meeting-delete.ts   deleting a meeting, here and in the bucket
+  space.ts            free space in DATA_DIR, counting Cloud Run's memory limit
   wav.ts              PCM framing
   gemini.ts           Vertex client, retries, JSON coercion
   net-errors.ts       reading the network reason out of an error: the code,
@@ -1246,10 +1260,13 @@ server/src/
                         formal-minutes house style.
   pipeline/
     live.ts           20s chunk → rough text
+    digest.ts         live text → summary block
+    rollcall.ts       have the introductions finished?
     transcribe.ts     full recording → diarized transcript, in pieces if long
     identify.ts       roll-call → real names; merges, voices that are not
                         participants, and the voice samples to listen to
     minutes.ts        transcript → formal minutes + markdown
+    docx.ts           minutes → Word document
 web/src/
   lib/recorder.ts     AudioWorklet → 16 kHz PCM (see the comment on why not
                       MediaRecorder)
@@ -1291,7 +1308,7 @@ and it should be the first thing you run.
 
 ## Known limits
 
-- **One meeting at a time.** Not a code limit — the server is per-meeting-id
+- **One server instance.** Not a code limit — the server is per-meeting-id
   throughout and two concurrent meetings would work on one instance. The cap is
   `--max-instances 1`, because audio streams to instance-local disk and a second
   instance could not see the first's recording. Lifting it means streaming audio

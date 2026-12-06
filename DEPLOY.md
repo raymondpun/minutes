@@ -107,13 +107,14 @@ Takes a minute. If this errors about billing, go back to 1.2.
 
 Optional, but do it. Without a bucket:
 
-- Meetings over ~5 minutes are transcribed in segments, and speaker labels drift
+- Meetings over ~5½ minutes are transcribed in segments, and speaker labels drift
   across every seam.
 - **Nothing survives a restart**, and with scale-to-zero that is between every
   meeting. Your history disappears.
 - The record of AI spending is lost at every restart too, so the
   [spending limits](README.md#spending-limits) start again from zero each time.
-- Audio cannot be retained, so the play buttons under each quote never work.
+- Audio is kept only on the instance, so the play buttons under each quote stop
+  working when it is replaced.
 - An uploaded recording has to be uploaded again after any restart between
   the upload and the end of the read-through.
 
@@ -407,7 +408,7 @@ terminal's **⋮ menu → Upload → File** and run:
 
 ```bash
 npm run check -- ~/test.m4a
-cat preflight-minutes.md
+cat server/preflight-minutes.md
 ```
 
 That prints the transcript, the name mapping with its evidence, and counts
@@ -443,23 +444,32 @@ locks, iOS suspends the audio context and recording stops.
 
 # Part 5 — Deploy automatically on every push
 
-Optional. After this, pushing to `develop` redeploys with no terminal at all.
+Optional. `.github/workflows/deploy.yml` deploys on every push to `main`. It
+runs `npm run typecheck` and `npm test`, then `gcloud run deploy --source .`.
+It signs in to Google Cloud through Workload Identity Federation, so no key is
+stored in GitHub.
+
+Set that up once, in Cloud Shell, in the `minutes` folder, after the first
+`./deploy.sh` (it needs the `minutes-run` service account that `deploy.sh`
+creates):
 
 ```bash
-gcloud builds triggers create github \
-  --name=minutes-deploy \
-  --repo-name=minutes \
-  --repo-owner=raymondpun \
-  --branch-pattern='^develop$' \
-  --build-config=cloudbuild.yaml \
-  --region=europe-west1
+./setup-cicd.sh ray-minutes-app raymondpun/minutes
 ```
 
-You will be sent to the console once to **connect the GitHub repository** and
-install the Cloud Build GitHub App. The repo needs a `cloudbuild.yaml` — not
-present yet; ask and I'll add one.
+The workflow names the project (`ray-minutes-app`), the region
+(`europe-west1`), the identity provider and the deploy account itself. For
+another project, put the two values the script prints into `deploy.yml`, and
+change the project and region there too.
 
-Until then, updating is Part 2 again — still no `npm install`:
+It passes no env vars and leaves the permissions as they are, so the service
+keeps its configuration and stays private. Its last step reads `/api/health`
+without a token: while the service is private that answers `403`, and the run
+shows as failed even though the deploy went through.
+
+**Nothing runs it yet.** `main` is an empty commit (see [2.1](#21-get-the-code)),
+so until the code is on `main`, updating is Part 2 again — still no
+`npm install`:
 
 ```bash
 cd ~/minutes && git pull
@@ -477,7 +487,8 @@ export GCS_BUCKET=ray-minutes-app-recordings
 set them on the service yourself.
 
 > **`deploy.sh` removes anything else.** It does not pass `MODEL_*`,
-> `SPEND_LIMIT_*`, `RUN_*`, `UPLOAD_*`, `FFMPEG_*` or
+> `SPEND_LIMIT_*`, `RUN_*`, `UPLOAD_*`, `FFMPEG_*`, `LIVE_*`,
+> `DIGEST_INTERVAL_SECONDS`, `ROLL_CALL_MAX_SECONDS` or
 > `TRANSCRIBE_PIECE_SECONDS`, and its `--set-env-vars` replaces all existing env
 > vars. Any you set by hand are gone after the next `./deploy.sh` and have to be
 > set again; until then the defaults below apply. Its location comes from
@@ -612,8 +623,8 @@ so identity comes from the environment rather than a string you paste:
   Google injects a token automatically. Nothing is stored anywhere.
 
 There is no key to rotate, none to leak in a screenshot, and nothing in this
-repo would be dangerous if it were public. `.env` holds a project ID, a region,
-a bucket name and a number.
+repo would be dangerous if it were public. `.env` holds a project ID, locations,
+a bucket name, model ids and numbers.
 
 ### If you ever do add a real secret
 
@@ -858,8 +869,8 @@ If you deploy with `./deploy.sh`, it removes all of them, so pass
 anything. To stop pinning a single region, use the
 [EU multi-region](#23-two-locations-not-one).
 
-**4. Check it.** `curl -s $URL/api/health` ([3.1](#31-confirm-the-config-landed))
-lists the model for each stage. An old `.env` overrides the defaults for
+**4. Check it.** The `/api/health` call in
+[3.1](#31-confirm-the-config-landed) lists the model for each stage. An old `.env` overrides the defaults for
 `npm run check` and `npm run dev` in the same way, so update that as well.
 
 ---
