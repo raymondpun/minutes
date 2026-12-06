@@ -712,8 +712,6 @@ console.log('\n10. Gaps where the recording was paused (#27)');
 {
   const { gapPromptLine, gapRow, gapsIn, linesWithGaps, pauseReason } = await import('../dist/pauses.js');
   const { minutesPrompt } = await import('../dist/prompts.js');
-  // The rows use the server's own clock, as the meeting's start and end times do.
-  const hhmm = (iso) => new Date(iso).toLocaleTimeString('en-GB', { hour: '2-digit', minute: '2-digit' });
 
   check(
     'pause reasons: each listed one kept, anything else manual',
@@ -723,9 +721,23 @@ console.log('\n10. Gaps where the recording was paused (#27)');
 
   const muted = { at: 760, reason: 'muted', pausedAt: '2026-12-06T02:05:10Z', resumedAt: '2026-12-06T02:09:05Z', resumeTo: 'recording' };
   check(
-    'a pause with both wall times: times, minutes and cause',
-    gapRow(muted) === `Not recorded: ${hhmm(muted.pausedAt)}–${hhmm(muted.resumedAt)} (4 min) — the microphone was taken, probably by a call`,
+    'a pause with both wall times: how long, and the cause, with no clock times (R2)',
+    gapRow(muted) === 'Not recorded for about 4 min — the microphone was taken, probably by a call',
     gapRow(muted),
+  );
+  // The same row in every time zone: no wall clock is read.
+  {
+    const zones = ['UTC', 'Asia/Hong_Kong', 'America/Los_Angeles', 'Pacific/Chatham'];
+    const script = `import('${new URL('../dist/pauses.js', import.meta.url).href}').then((m) => process.stdout.write(m.gapRow(${JSON.stringify(muted)})))`;
+    const rows = zones.map((TZ) => spawnSync(process.execPath, ['-e', script], { env: { ...process.env, TZ }, encoding: 'utf8' }).stdout);
+    check('the row is the same in every time zone', rows.every((r) => r === gapRow(muted)), JSON.stringify(rows));
+  }
+  check(
+    'minutes are rounded: 1 min 29 s is 1, 1 min 30 s is 2, 90 min is 90',
+    gapRow({ ...muted, resumedAt: '2026-12-06T02:06:39Z' }) === 'Not recorded for about 1 min — the microphone was taken, probably by a call' &&
+      gapRow({ ...muted, resumedAt: '2026-12-06T02:06:40Z' }) === 'Not recorded for about 2 min — the microphone was taken, probably by a call' &&
+      gapRow({ ...muted, reason: 'manual', resumedAt: '2026-12-06T03:35:10Z' }) === 'Not recorded for about 90 min — paused',
+    [gapRow({ ...muted, resumedAt: '2026-12-06T02:06:39Z' }), gapRow({ ...muted, resumedAt: '2026-12-06T02:06:40Z' }), gapRow({ ...muted, reason: 'manual', resumedAt: '2026-12-06T03:35:10Z' })].join(' | '),
   );
   const causes = { manual: 'paused', ended: 'the microphone stopped', stalled: 'no sound reached the app', suspended: 'the microphone was taken, probably by a call', interrupted: 'the microphone was taken, probably by a call' };
   check(
@@ -733,12 +745,21 @@ console.log('\n10. Gaps where the recording was paused (#27)');
     Object.entries(causes).every(([reason, words]) => gapRow({ ...muted, reason }).endsWith(`— ${words}`)),
   );
   check('an old entry (no reason) reads as paused', gapRow({ ...muted, reason: undefined }).endsWith('— paused'));
-  check('a pause of seconds is 1 min, not 0', /\(1 min\)/.test(gapRow({ ...muted, resumedAt: '2026-12-06T02:05:30Z' })), gapRow({ ...muted, resumedAt: '2026-12-06T02:05:30Z' }));
   check(
-    'without both wall times: "Recording paused here"',
+    'a pause of seconds, or of none, is about 1 min, not 0',
+    gapRow({ ...muted, resumedAt: '2026-12-06T02:05:30Z' }) === 'Not recorded for about 1 min — the microphone was taken, probably by a call' &&
+      gapRow({ ...muted, resumedAt: muted.pausedAt }) === 'Not recorded for about 1 min — the microphone was taken, probably by a call',
+    gapRow({ ...muted, resumedAt: '2026-12-06T02:05:30Z' }),
+  );
+  check(
+    'without a valid span: "Recording paused here"',
     gapRow({ at: 5 }) === 'Recording paused here' &&
       gapRow({ ...muted, resumedAt: undefined }) === 'Recording paused here' &&
-      gapRow({ ...muted, resumedAt: 'not a date' }) === 'Recording paused here',
+      gapRow({ ...muted, pausedAt: undefined }) === 'Recording paused here' &&
+      gapRow({ ...muted, resumedAt: 'not a date' }) === 'Recording paused here' &&
+      gapRow({ ...muted, pausedAt: 'not a date' }) === 'Recording paused here' &&
+      // A resume stamped before its pause (two instances' clocks apart).
+      gapRow({ ...muted, resumedAt: '2026-12-06T02:05:09Z' }) === 'Recording paused here',
   );
 
   check(
@@ -761,6 +782,29 @@ console.log('\n10. Gaps where the recording was paused (#27)');
     JSON.stringify(gapsIn({ pauses: [muted, old, ended], durationSeconds: 900 }).map((p) => p.at)),
   );
   check('a meta.json with no pauses at all has none', gapsIn({}).length === 0);
+  // R1: the pause the meeting ended in, with a few hundred ms of audio after
+  // its position (the recorder's last frames, flushed after it).
+  check(
+    'the pause the meeting ended in is no gap, even with audio recorded after its position (R1)',
+    JSON.stringify(gapsIn({ pauses: [muted, old, ended], durationSeconds: 900.4 }).map((p) => p.at)) === '[300,760]',
+    JSON.stringify(gapsIn({ pauses: [muted, old, ended], durationSeconds: 900.4 }).map((p) => p.at)),
+  );
+  check(
+    'and so without a durationSeconds at all',
+    JSON.stringify(gapsIn({ pauses: [muted, ended] }).map((p) => p.at)) === '[760]',
+    JSON.stringify(gapsIn({ pauses: [muted, ended] }).map((p) => p.at)),
+  );
+  check(
+    'an old { at } pause last: a gap when the recording went on after it, none when it ends there',
+    JSON.stringify(gapsIn({ pauses: [old], durationSeconds: 300.4 }).map((p) => p.at)) === '[300]' &&
+      JSON.stringify(gapsIn({ pauses: [{ at: 900 }], durationSeconds: 900 }).map((p) => p.at)) === '[]' &&
+      JSON.stringify(gapsIn({ pauses: [{ at: 900 }] }).map((p) => p.at)) === '[900]',
+    JSON.stringify(gapsIn({ pauses: [old], durationSeconds: 300.4 }).map((p) => p.at)),
+  );
+  check(
+    'a resumed last pause is always a gap',
+    JSON.stringify(gapsIn({ pauses: [muted], durationSeconds: 760 }).map((p) => p.at)) === '[760]',
+  );
 
   const seg = (start, text) => ({ start, end: start + 5, speaker: 'Speaker 1', text });
   const transcript = [seg(10, 'a'), seg(300, 'b'), seg(700, 'c'), seg(800, 'd')];

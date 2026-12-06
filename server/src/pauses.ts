@@ -49,6 +49,12 @@ export function pauseCause(reason: PauseReason | undefined): string {
  * The pauses to show, in recording order. A meeting stopped while paused has
  * a last pause with nothing after it: that is the end of the recording, not a
  * gap in it, so it is left out.
+ *
+ * A pause stored with its wall time but no resume can only be that one: every
+ * other pause is stamped when the meeting resumes. It is left out even when a
+ * little audio landed after its position (the last frames of a recorder being
+ * flushed). An old `{ at }` entry carries no wall times, so for one of those
+ * only its position says whether the recording went on after it.
  */
 export function gapsIn(meta: Pick<MeetingMeta, 'pauses' | 'durationSeconds'>): Pause[] {
   const pauses = (Array.isArray(meta.pauses) ? meta.pauses : [])
@@ -58,8 +64,8 @@ export function gapsIn(meta: Pick<MeetingMeta, 'pauses' | 'durationSeconds'>): P
   if (
     last &&
     !last.resumedAt &&
-    typeof meta.durationSeconds === 'number' &&
-    last.at >= meta.durationSeconds
+    (Boolean(last.pausedAt) ||
+      (typeof meta.durationSeconds === 'number' && last.at >= meta.durationSeconds))
   ) {
     pauses.pop();
   }
@@ -67,25 +73,16 @@ export function gapsIn(meta: Pick<MeetingMeta, 'pauses' | 'durationSeconds'>): P
 }
 
 /**
- * How long the pause lasted on the wall clock, from its two ISO times. Null
- * when either is missing or unreadable, or the clock went backwards.
+ * How long the pause lasted on the wall clock, in whole minutes, from its two
+ * ISO times. Null when either is missing or unreadable, or the clock went
+ * backwards.
  */
-function wallSpan(pause: Pause): { from: Date; to: Date; minutes: number } | null {
+function minutesPaused(pause: Pause): number | null {
   if (!pause.pausedAt || !pause.resumedAt) return null;
-  const from = new Date(pause.pausedAt);
-  const to = new Date(pause.resumedAt);
-  const ms = to.getTime() - from.getTime();
+  const ms = new Date(pause.resumedAt).getTime() - new Date(pause.pausedAt).getTime();
   if (!Number.isFinite(ms) || ms < 0) return null;
   // At least one: "0 min" reads as though nothing was lost.
-  return { from, to, minutes: Math.max(1, Math.round(ms / 60_000)) };
-}
-
-/**
- * HH:MM in the server's time zone, the same clock the meeting's start and end
- * times are written in (localTime in index.ts), so the three agree.
- */
-function wallTime(date: Date): string {
-  return date.toLocaleTimeString('en-GB', { hour: '2-digit', minute: '2-digit' });
+  return Math.max(1, Math.round(ms / 60_000));
 }
 
 /** Recording-seconds as m:ss or h:mm:ss. */
@@ -100,15 +97,16 @@ export function recordingClock(seconds: number): string {
 
 /**
  * The row a person reads in the transcript where a pause was, e.g.
- * "Not recorded: 10:05–10:09 (4 min) — the microphone was taken, probably by a call".
+ * "Not recorded for about 4 min — the microphone was taken, probably by a call".
+ *
+ * No clock times: the row sits at its position in the recording, which the
+ * transcript already shows, and a wall time would be in whichever time zone
+ * the server or the browser happens to run in.
  */
 export function gapRow(pause: Pause): string {
-  const span = wallSpan(pause);
-  if (!span) return 'Recording paused here';
-  return (
-    `Not recorded: ${wallTime(span.from)}–${wallTime(span.to)} (${span.minutes} min) — ` +
-    pauseCause(pause.reason)
-  );
+  const minutes = minutesPaused(pause);
+  if (minutes === null) return 'Recording paused here';
+  return `Not recorded for about ${minutes} min — ${pauseCause(pause.reason)}`;
 }
 
 /**
@@ -116,9 +114,8 @@ export function gapRow(pause: Pause): string {
  * model does not present the two sides of it as one continuous discussion.
  */
 export function gapPromptLine(pause: Pause): string {
-  const span = wallSpan(pause);
-  const lasted =
-    span === null ? '' : ` for about ${span.minutes} minute${span.minutes === 1 ? '' : 's'}`;
+  const minutes = minutesPaused(pause);
+  const lasted = minutes === null ? '' : ` for about ${minutes} minute${minutes === 1 ? '' : 's'}`;
   // "(paused)" after "was paused" would say nothing.
   const reason = pause.reason ?? 'manual';
   const cause = reason === 'manual' ? '' : ` (${pauseCause(reason)})`;

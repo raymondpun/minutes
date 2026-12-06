@@ -217,7 +217,7 @@ try {
   check(
     'transcript.txt has a gap row at the pause, then the transcript',
     txt.status === 200 &&
-      /^\[00:00\] Not recorded: \d\d:\d\d–\d\d:\d\d \(1 min\) — the microphone was taken, probably by a call$/.test(txtLines[0]) &&
+      txtLines[0] === '[00:00] Not recorded for about 1 min — the microphone was taken, probably by a call' &&
       txtLines[1] === '[00:00] Speaker 1: hello' &&
       txtLines[2] === '[00:02] Speaker 2: world' &&
       txtLines.length === 3,
