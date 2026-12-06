@@ -68,6 +68,58 @@ describe('live gaps merge when they touch or overlap', () => {
   });
 });
 
+describe('live gaps: edge cases of merging', () => {
+  test('up to a second apart they touch; more than a second apart they do not', () => {
+    assert.deepEqual(addGap([{ start: 0, end: 10 }], { start: 11, end: 20 }), [{ start: 0, end: 20 }]);
+    assert.deepEqual(addGap([{ start: 0, end: 10 }], { start: 11.5, end: 20 }), [
+      { start: 0, end: 10 },
+      { start: 11.5, end: 20 },
+    ]);
+    // The same from the other side: a gap ending a second before one starts.
+    assert.deepEqual(addGap([{ start: 21, end: 30 }], { start: 0, end: 20 }), [{ start: 0, end: 30 }]);
+  });
+
+  test('a gap inside one already there changes nothing', () => {
+    assert.deepEqual(addGap([{ start: 0, end: 60 }], { start: 20, end: 25 }), [{ start: 0, end: 60 }]);
+  });
+
+  test('the same gap twice is one gap', () => {
+    assert.deepEqual(addGap([{ start: 20, end: 25 }], { start: 20, end: 25 }), [{ start: 20, end: 25 }]);
+  });
+
+  test('a gap covering several swallows them all, and leaves the rest', () => {
+    const gaps = [
+      { start: 0, end: 5 },
+      { start: 30, end: 35 },
+      { start: 50, end: 55 },
+      { start: 200, end: 220 },
+    ];
+    assert.deepEqual(addGap(gaps, { start: 20, end: 60 }), [
+      { start: 0, end: 5 },
+      { start: 20, end: 60 },
+      { start: 200, end: 220 },
+    ]);
+  });
+
+  test('gaps arriving out of order (a replaced chunk is told before an older one fails) end up as one', () => {
+    // Chunk 20–25 is replaced while 0–20 is still being tried; 0–20 fails after.
+    let gaps = addGap([], { start: 20, end: 25 });
+    gaps = addGap(gaps, { start: 0, end: 20 });
+    gaps = addGap(gaps, { start: 25, end: 30 });
+    assert.deepEqual(gaps, [{ start: 0, end: 30 }]);
+  });
+
+  test('start and end given the wrong way round are put right', () => {
+    assert.deepEqual(addGap([], { start: 40, end: 20 }), [{ start: 20, end: 40 }]);
+    assert.deepEqual(addGap([{ start: 0, end: 20 }], { start: 40, end: 21 }), [{ start: 0, end: 40 }]);
+  });
+
+  test('a zero-length gap is kept, and merges with a neighbour', () => {
+    assert.deepEqual(addGap([], { start: 10, end: 10 }), [{ start: 10, end: 10 }]);
+    assert.deepEqual(addGap([{ start: 10, end: 10 }], { start: 11, end: 20 }), [{ start: 10, end: 20 }]);
+  });
+});
+
 describe('the wording of a gap', () => {
   test('a stretch with no live text says why, and that recording continues', () => {
     assert.equal(
