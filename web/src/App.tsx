@@ -1229,6 +1229,8 @@ function ReviewBody({
         minutes={minutes}
         markdown={markdown}
         transcript={transcript}
+        pauses={meta.pauses}
+        durationSeconds={meta.durationSeconds}
         usage={snapshot.usage}
         redraftError={meta.error}
         failedStage={meta.failedStage}
