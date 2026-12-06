@@ -1103,13 +1103,15 @@ describe('9. an interruption while continuing', () => {
     h.c.interrupted(1, 'stalled');
     await flush();
     // Nothing yet: the resume is still going.
-    assert.equal(h.c.gaps().length, 1);
+    assert.equal(h.c.pauseState().reason, 'muted');
+    assert.equal(h.count('pause'), 0);
     gate.resolve();
     await resumed;
     await flush();
     assert.equal(h.c.phase(), 'paused');
     assert.equal(h.c.pauseState().reason, 'stalled');
-    assert.equal(h.c.gaps().length, 2);
+    // No audio between the two: one gap, as the server keeps it (R9).
+    assert.deepEqual(h.c.gaps().map((g) => [g.at, g.reason, g.resumedAt]), [[90, 'stalled', undefined]]);
     assert.deepEqual(h.calls, ['resumeContext 1', 'resume', 'vibrate 200', 'stop 1', 'drain 5000', 'pause stalled']);
   });
 
@@ -1123,7 +1125,8 @@ describe('9. an interruption while continuing', () => {
     await h.c.resumeCapture('tap');
     await flush();
     assert.equal(h.c.phase(), 'paused');
-    assert.equal(h.c.gaps().length, 2);
+    assert.equal(h.count('pause'), 1);
+    assert.equal(h.c.gaps().length, 1);
   });
 });
 
@@ -1226,6 +1229,8 @@ describe('12. a recorder that has been let go', () => {
     assert.deepEqual(h.calls, []);
     assert.equal(h.c.isCurrent(1), false);
 
+    // The second recorder has recorded a while: a new gap, not the first one again.
+    h.bytes += 30 * BYTES_PER_SECOND;
     h.c.interrupted(second.gen, 'muted');
     await flush();
     assert.equal(h.c.phase(), 'paused');
@@ -1285,6 +1290,35 @@ describe('13. each pause has an id (contract R6)', () => {
     const h = await paused('manual');
     await h.c.pauseCapture('stalled');
     assert.equal(h.idsMade, 1);
+  });
+});
+
+describe('14. the live feed: a pause where the last one was is the same gap (R9)', () => {
+  test('no audio since the last pause: one gap, its first time, the new reason, not resumed', async () => {
+    const h = await recording();
+    h.now = T0 + 60_000;
+    await h.c.pauseCapture('manual');
+    h.now = T0 + 120_000;
+    await h.c.resumeCapture('tap');
+    h.now = T0 + 130_000;
+    await h.c.pauseCapture('muted');
+    assert.deepEqual(h.c.gaps(), [
+      { at: 90, reason: 'muted', pausedAt: new Date(T0 + 60_000).toISOString(), resumeTo: 'recording' },
+    ]);
+    h.now = T0 + 200_000;
+    await h.c.resumeCapture('tap');
+    assert.deepEqual(
+      h.c.gaps().map((g) => [g.at, g.pausedAt, g.resumedAt]),
+      [[90, new Date(T0 + 60_000).toISOString(), new Date(T0 + 200_000).toISOString()]],
+    );
+  });
+
+  test('audio since the last pause: a gap of its own', async () => {
+    const h = await paused('manual');
+    await h.c.resumeCapture('tap');
+    h.bytes += BYTES_PER_SECOND;
+    await h.c.pauseCapture('manual');
+    assert.deepEqual(h.c.gaps().map((g) => g.at), [90, 91]);
   });
 });
 

@@ -9,6 +9,7 @@ import { describe, test } from 'node:test';
 
 const {
   addGap,
+  addPause,
   causeText,
   feedGapRows,
   gapRowText,
@@ -372,5 +373,43 @@ describe('the gaps in the live feed when it shows only its tail', () => {
       const tail = interleave(feed.slice(cut), startOf, gapsInTail(feed, cut, startOf, gaps)).map(key);
       assert.deepEqual(tail, expected, `cut at ${cut}`);
     }
+  });
+});
+
+// Contract R9: the live feed keeps a recording's pauses as the server does
+// (R4), so a pause with no audio since the last one is not a second gap line.
+describe('a pause added to the live feed', () => {
+  const first = { at: 90, reason: 'manual', pausedAt: local(10, 0), resumedAt: local(10, 5), resumeTo: 'recording' };
+
+  test('at a new place: a new entry', () => {
+    const next = { at: 120, reason: 'muted', pausedAt: local(10, 7), resumeTo: 'recording' };
+    assert.deepEqual(addPause([first], next), [first, next]);
+    assert.deepEqual(addPause([], next), [next]);
+  });
+
+  test('at the same place: the last entry, with its first time and the new reason, not resumed', () => {
+    const again = { at: 90, reason: 'stalled', pausedAt: local(10, 6), resumeTo: 'roll_call' };
+    assert.deepEqual(addPause([first], again), [
+      { at: 90, reason: 'stalled', pausedAt: local(10, 0), resumeTo: 'roll_call' },
+    ]);
+  });
+
+  test('only the last entry is reused', () => {
+    const second = { at: 120, reason: 'muted', pausedAt: local(10, 7), resumedAt: local(10, 8) };
+    const again = { at: 90, reason: 'ended', pausedAt: local(10, 9) };
+    assert.equal(addPause([first, second], again).length, 3);
+  });
+
+  test("the reused entry keeps its id, or takes the new one's", () => {
+    const again = { at: 90, reason: 'muted', pausedAt: local(10, 6), id: 'new-id-000000001' };
+    assert.equal(addPause([{ ...first, id: 'old-id-000000001' }], again)[0].id, 'old-id-000000001');
+    assert.equal(addPause([first], again)[0].id, 'new-id-000000001');
+    assert.equal('id' in addPause([first], { at: 90, reason: 'muted' })[0], false);
+  });
+
+  test('the list it was given is not changed', () => {
+    const list = [first];
+    addPause(list, { at: 90, reason: 'muted' });
+    assert.deepEqual(list, [first]);
   });
 });

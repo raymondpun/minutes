@@ -51,6 +51,33 @@ export function addGap(gaps: readonly Gap[], gap: Gap): Gap[] {
   return kept.sort((a, b) => a.start - b.start);
 }
 
+/**
+ * A recording's pauses with `entry` added, as the server adds it
+ * (withPause in server/src/pauses.ts, contract R4). When no audio was recorded
+ * since the last pause (the same `at`), the last one is reused: it keeps its
+ * place, the time it first paused at and its id, and takes the new reason, the
+ * new phase to return to, and the new entry's resume time, which for a pause
+ * still running is none. Two pauses at one place would be two gap lines for
+ * one gap.
+ */
+export function addPause(pauses: readonly PauseEntry[], entry: PauseEntry): PauseEntry[] {
+  const last = pauses[pauses.length - 1];
+  if (!last || last.at !== entry.at) return [...pauses, entry];
+  const merged: PauseEntry = {
+    ...last,
+    reason: entry.reason,
+    pausedAt: last.pausedAt ?? entry.pausedAt,
+    resumedAt: entry.resumedAt,
+    resumeTo: entry.resumeTo,
+    id: last.id ?? entry.id,
+  };
+  // Absent rather than undefined, as on a fresh entry.
+  for (const key of ['reason', 'pausedAt', 'resumedAt', 'resumeTo', 'id'] as const) {
+    if (merged[key] === undefined) delete merged[key];
+  }
+  return [...pauses.slice(0, -1), merged];
+}
+
 /** What a pause's cause is called in a gap row. */
 export function causeText(reason: PauseReason | undefined): string {
   switch (reason) {

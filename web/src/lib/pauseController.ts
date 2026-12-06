@@ -13,7 +13,7 @@
  * extension, and only erasable TypeScript is used.
  */
 import { continuedText, keepsMic, MIC_STILL_IN_USE, secondsFromBytes } from './pauses.ts';
-import type { PauseEntry } from './gaps.ts';
+import { addPause, type PauseEntry } from './gaps.ts';
 import type { PauseReason } from '../types.ts';
 import type { Phase } from '../screens/Recording.tsx';
 
@@ -348,7 +348,8 @@ export function createPauseController<U extends UplinkLike, R extends RecorderLi
       const entry: PauseRecord = { reason, pausedAt, pauseId: deps.newPauseId(), heard: false };
       record = entry;
       setPause({ reason, at, since, retrying: false });
-      setGaps([...gaps, { at, reason, pausedAt, resumeTo: from }]);
+      // No audio since the last pause: the same gap, as the server keeps it.
+      setGaps(addPause(gaps, { at, reason, pausedAt, resumeTo: from }));
       on.onContinued(null);
       setPhase('paused');
       on.onLevel(0);

@@ -274,3 +274,29 @@ describe('where the rows go: the web and the server both place them so', () => {
     assert.deepEqual(serverLines(transcript, pauses, 40), expected, 'server');
   });
 });
+
+// Contract R9: the live feed adds a pause as the server records it (R4). Below
+// the server's cap of 200 entries, and without ids, both lists are the same.
+describe('adding a pause: the web and the server keep the same list', () => {
+  const before = [
+    { at: 30, reason: 'manual', pausedAt: iso('2026-12-06T10:00:00Z'), resumedAt: iso('2026-12-06T10:01:00Z'), resumeTo: 'recording' },
+    { at: 90, reason: 'muted', pausedAt: iso('2026-12-06T10:03:00Z'), resumedAt: iso('2026-12-06T10:05:00Z'), resumeTo: 'roll_call' },
+  ];
+  const CASES = {
+    'a new place': { at: 120, reason: 'stalled', pausedAt: iso('2026-12-06T10:07:00Z'), resumeTo: 'recording' },
+    'the same place as the last': { at: 90, reason: 'ended', pausedAt: iso('2026-12-06T10:06:00Z'), resumeTo: 'recording' },
+    'the same place, as a reported pause already resumed': {
+      at: 90,
+      reason: 'manual',
+      pausedAt: iso('2026-12-06T10:06:00Z'),
+      resumedAt: iso('2026-12-06T10:08:00Z'),
+      resumeTo: 'recording',
+    },
+    'the same place as an earlier one, not the last': { at: 30, reason: 'muted', pausedAt: iso('2026-12-06T10:06:00Z') },
+  };
+  for (const [name, entry] of Object.entries(CASES)) {
+    test(name, () => {
+      assert.deepEqual(web.addPause(before, entry), server.withPause(before, entry));
+    });
+  }
+});
