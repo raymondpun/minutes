@@ -248,3 +248,84 @@ on the server, read from `meta.pauses`.
 - No new route.
 - `?debug=1` shows only event names and times: no audio, no transcript text, no ids beyond what
   the page already shows.
+
+---
+
+## Revision 2 (after the first code and security review)
+
+Each change answers a review finding. Where it differs from the sections above, this section wins.
+
+### R1. The pause the meeting ended in is not a gap (code review SF1)
+- **Recorder:**
+  - After an interruption, pass on only the **first** flush answer from the worklet. Drop any later
+    flush answers while the gate is shut, and skip asking for the tail in `stop()` when the gate is
+    shut.
+  - Before `resumeContext()` opens the gate, tell the worklet to drop what it buffered while gated
+    (a `'drop'` message).
+  - Nothing captured after an interruption may reach `onAudio` before the resume.
+- **Gap rules, identical in `server/src/pauses.ts` `gapsIn` and `web/src/lib/gaps.ts` `pauseRows`:**
+  - Also leave out the final pause when it has `pausedAt` but no `resumedAt`. In the new format,
+    that can only be the pause the meeting ended in.
+  - Keep the `at >= durationSeconds` rule for old `{at}` entries.
+
+### R2. No wall-clock times in gap rows (code review SF2; time zones filed as #33)
+- **Both copies,** with identical wording:
+  - `Not recorded for about <n> min — <cause>` when `pausedAt` and `resumedAt` give a valid span,
+    where `n = max(1, round(minutes))`;
+  - otherwise `Recording paused here`.
+  - The row's position in the recording, already shown by the transcript, says where the gap is.
+  - Cause wording is unchanged.
+- **The minutes prompt line** already uses the position in the recording, not a clock time. Keep
+  it.
+
+### R3. A pause the server never heard about is recorded on resume (code review SF3)
+- **`POST /resume`** accepts an optional body: `{ pause?: { reason: PauseReason, pausedAt: string } }`.
+- **When the meeting is still `recording` or `roll_call`:** if `pause` is present, the server
+  appends `{ at: recordedSeconds, reason, pausedAt, resumedAt: now, resumeTo: <current status> }`
+  and answers 200.
+  - `reason`: validated as for `/pause`. Anything invalid becomes `'manual'`.
+  - `pausedAt`: parsed as a date. Anything unparseable, later than now, or earlier than the
+    meeting's creation is clamped into that range. It is stored as the server's own
+    `toISOString()`, never as the client's string.
+  - With no `pause` in the body, today's behaviour is unchanged: 200 and nothing changes.
+- **When the meeting is `paused`:** behaviour is unchanged, and any `pause` in the body is ignored.
+- **The client:**
+  - A tap still stops the pause retries.
+  - If no pause attempt has succeeded, the client sends `/resume` with that `pause`, so the gap is
+    kept.
+  - This replaces "retry until the person acts" as the way a missed pause is recorded.
+
+### R4. Pauses are bounded (security finding 1)
+- **Merging:** if the last entry's `at` equals the new pause's `at` (no audio since), reuse that
+  entry instead of appending:
+  - update its `reason`;
+  - keep its first `pausedAt`;
+  - clear its `resumedAt`.
+
+  The same rule applies to R3's appended entry: when its `at` equals the last entry's `at`, the
+  last entry gets the new `resumedAt`.
+- **Hard cap of 200 entries:** past it, the new pause folds into the last entry. A pause is never
+  refused, because refusing one would stop a real recording from pausing.
+- **The minutes prompt** gets at most 50 gap lines, then one line: `…and <K> further pauses.`
+
+### R5. Small fixes
+- **Recorder:** a new recorder whose track is already `muted` reports `interrupt('muted')` at once
+  (code review SF4).
+- **Watchdog:**
+  - report `stalled` only after two checks in a row see no frame;
+  - run the check on becoming visible again with `setTimeout(check, 0)`, so worklet messages
+    already waiting are handled first.
+- **Pause controller:** a `roll_call_ended` that arrives while a resume is in flight is applied
+  after the phase is set.
+- **Live session:**
+  - `hold()` and `reached()` start with `if (closed) return;` (security finding 2);
+  - the upload replay uses `MAX_ATTEMPTS` for its live calls, through an option on the live
+    session, because the replay waits for each chunk and is not in a hurry;
+  - live meetings keep 2 attempts;
+  - `liveReplayCeiling` follows the replay's attempt count.
+- **The `spend.mjs` 9c check** "after close(), the call out is not retried" fails by name within a
+  few seconds instead of hanging (code review SF5).
+- **The root `package.json` `engines`:** `>=22.18`.
+- **`Recording.tsx`:** move `DebugLog` and `Notices` into `web/src/components/`.
+- **`/pause` with malformed JSON** keeps Express's 400. The client never sends it, and this
+  replaces the earlier "invalid body means manual" wording for unparseable JSON.
