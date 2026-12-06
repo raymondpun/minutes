@@ -3,6 +3,7 @@ import type {
   MeetingSnapshot,
   MeetingSource,
   MonthUsage,
+  PauseReason,
   SpeakerConfirmation,
   SpeakerIdentification,
   UploadOffer,
@@ -84,8 +85,12 @@ export const api = {
   rollCallDone: (id: string) =>
     request<MeetingMeta>(`/api/meetings/${id}/roll-call-done`, { method: 'POST' }),
 
-  pauseMeeting: (id: string) =>
-    request<MeetingMeta>(`/api/meetings/${id}/pause`, { method: 'POST' }),
+  /** Safe to repeat: an already paused meeting answers with its meta. */
+  pauseMeeting: (id: string, reason: PauseReason = 'manual') =>
+    request<MeetingMeta>(`/api/meetings/${id}/pause`, {
+      method: 'POST',
+      body: JSON.stringify({ reason }),
+    }),
 
   resumeMeeting: (id: string) =>
     request<MeetingMeta>(`/api/meetings/${id}/resume`, { method: 'POST' }),

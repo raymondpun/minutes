@@ -16,12 +16,40 @@
  *
  * Works identically on iOS Safari and Android Chrome -- there is no codec to
  * negotiate, which is the other half of why MediaRecorder is not used here.
+ *
+ * Interruptions (#27). A phone call takes the microphone, and each browser
+ * says so differently: Android mutes the track, iPhone suspends the audio
+ * context (Safari's own state for it is 'interrupted'), the OS can end the
+ * track outright, and sometimes the frames simply stop. Each of these is
+ * reported once through onInterrupted. From then on nothing more is passed to
+ * onAudio -- a muted track's silence is not the meeting -- until the app calls
+ * resumeContext(), so the app decides when recording continues.
+ *
+ * The page going hidden is only a notice (onVisibility). On Android capture
+ * keeps working in the background; on iPhone a hidden page whose capture stops
+ * is caught by the context's state, the track's mute or the watchdog, which
+ * also checks at once when the page is visible again (timers may not have run
+ * while it was hidden).
+ *
+ * This module is loaded by plain Node in web/scripts (type stripping): any
+ * import must carry its .ts extension, and only erasable syntax is allowed.
  */
+
+import type { InterruptionReason } from '../types.ts';
+
+export type { InterruptionReason };
 
 const TARGET_SAMPLE_RATE = 16_000;
 
 /** Post ~1s of audio at a time: small enough to feel live, large enough to be cheap. */
 const EMIT_SAMPLES = TARGET_SAMPLE_RATE;
+
+/** No frame for longer than this while recording means capture has stopped. */
+const STALL_MS = 3_000;
+/** How often the watchdog looks. */
+const WATCHDOG_MS = 1_000;
+/** How long resumeContext() waits for the context, which can hang on iPhone mid-call. */
+const RESUME_TIMEOUT_MS = 2_000;
 
 const WORKLET_SOURCE = `
 class CaptureProcessor extends AudioWorkletProcessor {
@@ -35,25 +63,33 @@ class CaptureProcessor extends AudioWorkletProcessor {
     // Up to 4095 samples sit here below the threshold. On stop that is a
     // quarter of a second of audio -- the last word of the meeting, and again
     // at every pause -- so the main thread can ask for it before tearing down.
+    // That answer is wrapped as { flush }, so it is passed on even while the
+    // main thread is dropping frames after an interruption.
     this.port.onmessage = (e) => {
-      if (e.data === 'flush') this.flush();
+      if (e.data === 'flush') {
+        const merged = this.take();
+        if (merged) this.port.postMessage({ flush: merged }, [merged.buffer]);
+      }
     };
   }
-  flush() {
-    if (!this.count) return;
+  take() {
+    if (!this.count) return null;
     const merged = new Float32Array(this.count);
     let offset = 0;
     for (const b of this.buffer) { merged.set(b, offset); offset += b.length; }
-    this.port.postMessage(merged, [merged.buffer]);
     this.buffer = [];
     this.count = 0;
+    return merged;
   }
   process(inputs) {
     const channel = inputs[0] && inputs[0][0];
     if (channel && channel.length) {
       this.buffer.push(new Float32Array(channel));
       this.count += channel.length;
-      if (this.count >= this.threshold) this.flush();
+      if (this.count >= this.threshold) {
+        const merged = this.take();
+        this.port.postMessage(merged, [merged.buffer]);
+      }
     }
     return true;
   }
@@ -67,10 +103,36 @@ export interface RecorderCallbacks {
   /** 0..1, for the level meter. Fires ~10x/second. */
   onLevel: (level: number) => void;
   onError: (error: Error) => void;
+  /**
+   * Capture has stopped, or what arrives is not the room. Once per cause: at
+   * once for an event, after ~3 s without a frame for 'stalled'. Everything
+   * captured before it has already gone to onAudio.
+   */
+  onInterrupted: (reason: InterruptionReason) => void;
+  /**
+   * That cause has cleared by itself (unmute, the context running again).
+   * Audio still does not flow until resumeContext() succeeds.
+   */
+  onRestored: (reason: InterruptionReason) => void;
+  /** The page was hidden or shown. A notice only: capture carries on. */
+  onVisibility?: (hidden: boolean) => void;
+  /** Every raw event, in words, for the ?debug=1 log. No audio, no text. */
+  onEvent?: (event: string) => void;
 }
 
 export interface RecorderHandle {
+  /** Pass on what is still held, then release the mic and the context. */
   stop: () => Promise<void>;
+  /**
+   * After an interruption: resume the context if needed and, if the mic is
+   * live, unmuted and running, let audio flow again. False means it cannot,
+   * and the caller starts a new recorder instead.
+   */
+  resumeContext: () => Promise<boolean>;
+  /** The first cause still in force, or null when none is. */
+  interruption: () => InterruptionReason | null;
+  /** The context's state as the browser reports it, including Safari's 'interrupted'. */
+  contextState: () => string;
   /** Actual hardware sample rate, useful when diagnosing a bad recording. */
   sampleRate: number;
   deviceLabel: string;
@@ -161,77 +223,231 @@ export async function startRecorder(
   let inputCarry = new Float32Array(0);
   let levelCounter = 0;
 
-  node.port.onmessage = (event: MessageEvent<Float32Array>) => {
+  let stopped = false;
+  /** The causes in force now. 'ended' and 'stalled' never clear by themselves. */
+  const causes = new Set<InterruptionReason>();
+  /** Shut at the first interruption, opened again only by resumeContext(). */
+  let gateShut = false;
+  let lastFrameAt = Date.now();
+
+  const note = (event: string) => {
     try {
-      const incoming = event.data;
+      callbacks.onEvent?.(event);
+    } catch {
+      /* the log is never worth breaking capture for */
+    }
+  };
 
-      // Level meter off the raw signal, before any resampling.
-      if (levelCounter++ % 2 === 0) {
-        callbacks.onLevel(rms(incoming));
+  const fail = (err: unknown) =>
+    callbacks.onError(err instanceof Error ? err : new Error(String(err)));
+
+  /** Resample, add to the carry, and pass on each whole second (and the rest if `all`). */
+  const take = (incoming: Float32Array, all: boolean) => {
+    let samples: Float32Array;
+    if (needsResample) {
+      // Resample across the block boundary, not within it. Restarting at
+      // phase zero every block silently discarded the remainder each time --
+      // at 48 kHz that is 2 samples per 4096, a 0.024% timebase error that
+      // deletes over a second from a 90 minute meeting and shifts every
+      // timestamp with it, plus a sampling discontinuity ~12 times a second
+      // that is audible as roughness on every voice in the room.
+      const merged = concat(inputCarry, incoming);
+      const { out, consumed } = downsample(merged, inputRate / TARGET_SAMPLE_RATE);
+      inputCarry = merged.slice(consumed);
+      samples = out;
+    } else {
+      samples = incoming;
+    }
+
+    const merged = new Float32Array(carry.length + samples.length);
+    merged.set(carry, 0);
+    merged.set(samples, carry.length);
+
+    let offset = 0;
+    while (merged.length - offset >= EMIT_SAMPLES) {
+      const slice = merged.subarray(offset, offset + EMIT_SAMPLES);
+      callbacks.onAudio(floatToInt16(slice));
+      offset += EMIT_SAMPLES;
+    }
+    carry = merged.slice(offset);
+    if (all) passCarry();
+  };
+
+  /** The partial second held between posts. */
+  const passCarry = () => {
+    if (carry.length > 0) {
+      callbacks.onAudio(floatToInt16(carry));
+      carry = new Float32Array(0);
+    }
+  };
+
+  /** Ask the worklet for what it holds below its post threshold. */
+  const askForTail = () => {
+    try {
+      node.port.postMessage('flush');
+    } catch {
+      /* already gone */
+    }
+  };
+
+  node.port.onmessage = (event: MessageEvent<Float32Array | { flush: Float32Array }>) => {
+    try {
+      const data = event.data;
+      if (data instanceof Float32Array) {
+        lastFrameAt = Date.now();
+        // After an interruption nothing more is the meeting until the app
+        // says recording continues.
+        if (gateShut) return;
+        // Level meter off the raw signal, before any resampling.
+        if (levelCounter++ % 2 === 0) {
+          callbacks.onLevel(rms(data));
+        }
+        take(data, false);
+      } else if (data && data.flush instanceof Float32Array) {
+        // The worklet's tail, asked for at an interruption or at stop: audio
+        // captured before it, so it is passed on whole even with the gate shut.
+        take(data.flush, true);
       }
-
-      let samples: Float32Array;
-      if (needsResample) {
-        // Resample across the block boundary, not within it. Restarting at
-        // phase zero every block silently discarded the remainder each time --
-        // at 48 kHz that is 2 samples per 4096, a 0.024% timebase error that
-        // deletes over a second from a 90 minute meeting and shifts every
-        // timestamp with it, plus a sampling discontinuity ~12 times a second
-        // that is audible as roughness on every voice in the room.
-        const merged = concat(inputCarry, incoming);
-        const { out, consumed } = downsample(merged, inputRate / TARGET_SAMPLE_RATE);
-        inputCarry = merged.slice(consumed);
-        samples = out;
-      } else {
-        samples = incoming;
-      }
-
-      const merged = new Float32Array(carry.length + samples.length);
-      merged.set(carry, 0);
-      merged.set(samples, carry.length);
-
-      let offset = 0;
-      while (merged.length - offset >= EMIT_SAMPLES) {
-        const slice = merged.subarray(offset, offset + EMIT_SAMPLES);
-        callbacks.onAudio(floatToInt16(slice));
-        offset += EMIT_SAMPLES;
-      }
-      carry = merged.slice(offset);
     } catch (err) {
-      callbacks.onError(err instanceof Error ? err : new Error(String(err)));
+      fail(err);
     }
   };
 
   source.connect(node);
 
-  // A track ending mid-meeting means the OS took the mic away -- another app
-  // grabbed it, or the headset disconnected. Silent failure here would cost the
-  // whole meeting, so it surfaces immediately.
-  track?.addEventListener('ended', () => {
-    callbacks.onError(
-      new Error('The microphone stopped. Another app may have taken it, or a headset disconnected.'),
-    );
-  });
+  const interrupt = (reason: InterruptionReason) => {
+    if (stopped || causes.has(reason)) return;
+    causes.add(reason);
+    note(`interrupted: ${reason}`);
+    if (!gateShut) {
+      gateShut = true;
+      // Everything actually captured goes on first: the partial second now,
+      // the worklet's tail when it answers.
+      try {
+        passCarry();
+      } catch (err) {
+        fail(err);
+      }
+      askForTail();
+    }
+    callbacks.onInterrupted(reason);
+  };
 
-  let stopped = false;
+  const restore = (reason: InterruptionReason) => {
+    if (stopped || !causes.has(reason)) return;
+    causes.delete(reason);
+    note(`restored: ${reason}`);
+    callbacks.onRestored(reason);
+  };
+
+  // A track ending mid-meeting means the OS took the mic away -- another app
+  // grabbed it, a call, or the headset disconnected. A track the page stops
+  // itself does not fire this.
+  const onEnded = () => {
+    note('track ended');
+    interrupt('ended');
+  };
+  // Android mutes the track for the length of a call; it renders silence.
+  const onMute = () => {
+    note('track mute');
+    interrupt('muted');
+  };
+  const onUnmute = () => {
+    note('track unmute');
+    restore('muted');
+  };
+  track?.addEventListener('ended', onEnded);
+  track?.addEventListener('mute', onMute);
+  track?.addEventListener('unmute', onUnmute);
+
+  const onStateChange = () => {
+    // 'interrupted' is Safari's, and not in the DOM typings.
+    const state = ctx.state as string;
+    note(`context ${state}`);
+    if (state === 'suspended') interrupt('suspended');
+    else if (state === 'interrupted') interrupt('interrupted');
+    else if (state === 'running') {
+      restore('suspended');
+      restore('interrupted');
+    } else if (state === 'closed' && !stopped) interrupt('ended');
+  };
+  ctx.addEventListener('statechange', onStateChange);
+
+  /** No frames for too long while audio should be flowing: report it. */
+  const checkFrames = () => {
+    if (stopped || gateShut) return;
+    const quiet = Date.now() - lastFrameAt;
+    if (quiet > STALL_MS) {
+      note(`watchdog: no audio for ${Math.round(quiet / 1000)} s`);
+      interrupt('stalled');
+    }
+  };
+  const watchdog = setInterval(checkFrames, WATCHDOG_MS);
+
+  const onVisibilityChange = () => {
+    const hidden = document.visibilityState === 'hidden';
+    note(hidden ? 'page hidden' : 'page visible');
+    callbacks.onVisibility?.(hidden);
+    // Timers may not have run while hidden, so look now rather than in a second.
+    if (!hidden) checkFrames();
+  };
+  document.addEventListener('visibilitychange', onVisibilityChange);
+
+  const resumeContext = async (): Promise<boolean> => {
+    if (stopped) return false;
+    if (causes.has('ended') || causes.has('stalled')) return false;
+    if (track && track.readyState !== 'live') {
+      interrupt('ended');
+      return false;
+    }
+    if (track?.muted) {
+      interrupt('muted');
+      return false;
+    }
+    if ((ctx.state as string) !== 'running') {
+      note('context resume requested');
+      let timer: ReturnType<typeof setTimeout> | undefined;
+      try {
+        await Promise.race([
+          ctx.resume(),
+          new Promise((resolve) => {
+            timer = setTimeout(resolve, RESUME_TIMEOUT_MS);
+          }),
+        ]);
+      } catch {
+        /* refused: the state check below says so */
+      } finally {
+        clearTimeout(timer);
+      }
+    }
+    if (stopped || (ctx.state as string) !== 'running') return false;
+    // Running, whether or not a statechange said so.
+    restore('suspended');
+    restore('interrupted');
+    if (causes.size > 0) return false;
+    gateShut = false;
+    lastFrameAt = Date.now();
+    note('capture continued');
+    return true;
+  };
+
   const stop = async () => {
     if (stopped) return;
     stopped = true;
+    clearInterval(watchdog);
+    track?.removeEventListener('ended', onEnded);
+    track?.removeEventListener('mute', onMute);
+    track?.removeEventListener('unmute', onUnmute);
+    ctx.removeEventListener('statechange', onStateChange);
+    document.removeEventListener('visibilitychange', onVisibilityChange);
 
     // Ask the worklet for whatever it is still holding below its post
     // threshold, and give it a moment to arrive, before tearing anything down.
-    try {
-      node.port.postMessage('flush');
-      await new Promise((r) => setTimeout(r, 60));
-    } catch {
-      /* already gone */
-    }
+    askForTail();
+    await new Promise((r) => setTimeout(r, 60));
 
     // Flush the tail so the last partial second is not thrown away.
-    if (carry.length > 0) {
-      callbacks.onAudio(floatToInt16(carry));
-      carry = new Float32Array(0);
-    }
+    passCarry();
 
     node.port.onmessage = null;
     try {
@@ -244,10 +460,21 @@ export async function startRecorder(
     await ctx.close().catch(() => {});
   };
 
-  return { stop, sampleRate: inputRate, deviceLabel };
+  const interruption = (): InterruptionReason | null => {
+    for (const cause of causes) return cause;
+    return null;
+  };
+
+  return {
+    stop,
+    resumeContext,
+    interruption,
+    contextState: () => ctx.state as string,
+    sampleRate: inputRate,
+    deviceLabel,
+  };
   }
 }
-
 /**
  * Downsample by averaging each output sample's window of input.
  *

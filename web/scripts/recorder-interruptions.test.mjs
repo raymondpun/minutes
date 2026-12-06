@@ -12,7 +12,7 @@
  * The contract the recorder is expected to meet (the fix adds it):
  *
  *   type InterruptionReason =
- *     'ended' | 'muted' | 'suspended' | 'interrupted' | 'hidden' | 'stalled';
+ *     'ended' | 'muted' | 'suspended' | 'interrupted' | 'stalled';
  *
  *   RecorderCallbacks gains
  *     onInterrupted(reason: InterruptionReason): void
@@ -21,6 +21,11 @@
  *       'stalled'.
  *     onRestored(reason: InterruptionReason): void
  *       that cause has cleared by itself (unmute, the context running again).
+ *     onVisibility(hidden: boolean): void
+ *       the page was hidden or shown. A notice only (contract decision D2):
+ *       hiding the page is not an interruption. On Android capture keeps
+ *       working in the background; on iPhone a hidden page whose frames stop
+ *       is reported as 'stalled', at the latest when it is visible again.
  *
  *   While interrupted the recorder passes nothing on through onAudio: a muted
  *   track's silence is not the meeting.
@@ -160,6 +165,8 @@ function said() {
 
 const interruptions = () => calls.filter((c) => c.name === 'onInterrupted').map((c) => c.arg);
 const restorations = () => calls.filter((c) => c.name === 'onRestored').map((c) => c.arg);
+const visibility = () => calls.filter((c) => c.name === 'onVisibility').map((c) => c.arg);
+const secondsSent = () => calls.filter((c) => c.name === 'onAudio').length;
 
 /** Frames arriving from the worklet in real time, the clock moving with them. */
 function audioFor(ms, value = 0.1) {
@@ -189,6 +196,7 @@ beforeEach(async () => {
     onError: record('onError'),
     onInterrupted: record('onInterrupted'),
     onRestored: record('onRestored'),
+    onVisibility: record('onVisibility'),
   });
   // A few seconds of a normal meeting first.
   audioFor(3_000);
@@ -241,15 +249,6 @@ describe('the recorder notices each way capture can stop', () => {
     );
   });
 
-  test('the page goes hidden', () => {
-    setVisibility('hidden');
-    assert.deepEqual(
-      interruptions(),
-      ['hidden'],
-      `after visibilitychange to 'hidden' the recorder said: ${said()}`,
-    );
-  });
-
   test('no frames for about 3 seconds while recording (watchdog)', () => {
     // Nothing reports this: the worklet simply stops posting.
     silenceFor(4_000);
@@ -263,6 +262,64 @@ describe('the recorder notices each way capture can stop', () => {
   test('a normal meeting is not reported as interrupted', () => {
     audioFor(20_000);
     assert.deepEqual(interruptions(), [], `with audio flowing the recorder said: ${said()}`);
+  });
+});
+
+// Contract decision D2: the page going hidden is a notice, not a pause. What
+// matters is whether audio keeps arriving.
+describe('the page going hidden', () => {
+  test('hidden with audio still arriving (Android in the background) records on', () => {
+    setVisibility('hidden');
+    audioFor(5_000);
+    assert.deepEqual(
+      interruptions(),
+      [],
+      `hidden with frames arriving, the recorder said: ${said()}`,
+    );
+    assert.ok(
+      secondsSent() >= 4,
+      `hidden with 5 s of frames arriving, only ${secondsSent()} second(s) reached onAudio`,
+    );
+    assert.deepEqual(visibility(), [true], `on hiding, the recorder said: ${said()}`);
+
+    setVisibility('visible');
+    assert.deepEqual(
+      interruptions(),
+      [],
+      `visible again after frames kept arriving, the recorder said: ${said()}`,
+    );
+    assert.deepEqual(visibility(), [true, false], `on showing, the recorder said: ${said()}`);
+  });
+
+  test('hidden and the frames stop, timers frozen (iPhone): stalled on coming back', () => {
+    setVisibility('hidden');
+    // Ten seconds pass with no frames and no timer running.
+    mock.timers.setTime(Date.now() + 10_000);
+    setVisibility('visible');
+    assert.deepEqual(
+      interruptions(),
+      ['stalled'],
+      `visible again after 10 s hidden with no frames, the recorder said: ${said()}`,
+    );
+    calls = calls.filter((c) => c.name !== 'onAudio');
+    audioFor(2_000);
+    assert.equal(
+      secondsSent(),
+      0,
+      `after 'stalled', ${secondsSent()} second(s) of later frames went to onAudio`,
+    );
+  });
+
+  test('hidden and the frames stop, timers running: stalled after about 3 s', () => {
+    setVisibility('hidden');
+    silenceFor(2_000);
+    assert.deepEqual(interruptions(), [], `2 s hidden with no frames, the recorder said: ${said()}`);
+    silenceFor(2_000);
+    assert.deepEqual(
+      interruptions(),
+      ['stalled'],
+      `4 s hidden with no frames, the recorder said: ${said()}`,
+    );
   });
 });
 
@@ -300,5 +357,96 @@ describe('the recorder says when the cause clears', () => {
       ['suspended'],
       `after 'suspended' then 'running' the recorder said: ${said()}`,
     );
+  });
+});
+
+describe('continuing after an interruption', () => {
+  test('nothing flows when the cause clears until resumeContext() says so', async () => {
+    FakeContext.last.setState('suspended');
+    FakeContext.last.setState('running');
+    calls = calls.filter((c) => c.name !== 'onAudio');
+    audioFor(3_000);
+    assert.equal(secondsSent(), 0, `before resumeContext(), ${secondsSent()} second(s) went to onAudio`);
+
+    assert.equal(await recorder.resumeContext(), true);
+    audioFor(3_000);
+    assert.ok(secondsSent() >= 2, `after resumeContext(), only ${secondsSent()} second(s) went to onAudio`);
+  });
+
+  test('resumeContext() resumes a suspended context itself (the one tap)', async () => {
+    FakeContext.last.setState('suspended');
+    assert.equal(await recorder.resumeContext(), true);
+    assert.equal(recorder.contextState(), 'running');
+    assert.deepEqual(restorations(), ['suspended']);
+    assert.equal(recorder.interruption(), null);
+  });
+
+  test('resumeContext() refuses while the track is still muted, and succeeds once unmuted', async () => {
+    track.mute();
+    assert.equal(await recorder.resumeContext(), false);
+    assert.equal(recorder.interruption(), 'muted');
+    track.unmute();
+    assert.equal(await recorder.resumeContext(), true);
+  });
+
+  test('resumeContext() refuses after the track ended: a new recorder is needed', async () => {
+    track.endByOS();
+    assert.equal(await recorder.resumeContext(), false);
+    assert.equal(recorder.interruption(), 'ended');
+  });
+
+  test('the watchdog stays quiet while interrupted, and restarts its count on continuing', async () => {
+    track.mute();
+    silenceFor(10_000);
+    assert.deepEqual(interruptions(), ['muted'], `while muted the recorder said: ${said()}`);
+    track.unmute();
+    assert.equal(await recorder.resumeContext(), true);
+    silenceFor(2_000);
+    assert.deepEqual(interruptions(), ['muted'], `2 s after continuing the recorder said: ${said()}`);
+    silenceFor(2_000);
+    assert.deepEqual(interruptions(), ['muted', 'stalled']);
+  });
+});
+
+describe('everything captured before an interruption is passed on', () => {
+  test('the partial second goes to onAudio before onInterrupted', () => {
+    // beforeEach left 3 s of frames: 12 x 4096 samples, 1152 short of a whole second.
+    track.mute();
+    assert.deepEqual(
+      calls.map((c) => c.name),
+      ['onAudio', 'onInterrupted'],
+      `at the mute the recorder said: ${said()}`,
+    );
+    assert.equal(calls[0].arg, `${(12 * 4096 - 3 * 16_000) * 2} bytes`);
+  });
+
+  test("the worklet's tail is asked for, and passed on although later frames are not", () => {
+    const posted = [];
+    FakeWorkletNode.last.port.postMessage = (message) => posted.push(message);
+    track.mute();
+    assert.deepEqual(posted, ['flush']);
+    calls = calls.filter((c) => c.name !== 'onAudio');
+    FakeWorkletNode.last.port.onmessage?.({ data: { flush: new Float32Array(1000).fill(0.1) } });
+    FakeWorkletNode.last.port.onmessage?.({ data: new Float32Array(FRAME_SAMPLES * 8) });
+    assert.deepEqual(
+      calls.filter((c) => c.name === 'onAudio').map((c) => c.arg),
+      ['2000 bytes'],
+      `after the tail and later frames the recorder said: ${said()}`,
+    );
+  });
+});
+
+describe('stop() leaves nothing behind', () => {
+  test('no events, no watchdog and no visibility notices after stop', async () => {
+    const stopping = recorder.stop();
+    mock.timers.tick(100);
+    await stopping;
+    calls = [];
+    track.mute();
+    FakeContext.last.setState('suspended');
+    setVisibility('hidden');
+    setVisibility('visible');
+    silenceFor(10_000);
+    assert.deepEqual(calls, [], `after stop() the recorder said: ${said()}`);
   });
 });
