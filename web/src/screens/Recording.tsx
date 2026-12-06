@@ -1,17 +1,15 @@
 import { useEffect, useMemo, useRef, useState } from 'react';
+import DebugLog from '../components/DebugLog';
 import LiveFeed, { GapLine, type FeedTab } from '../components/LiveFeed';
+import Notices, { type SpendLimitNotice } from '../components/Notices';
 import { feedGapRows, interleave, type Gap, type PauseEntry } from '../lib/gaps';
-import { logTime, pauseHeadline, savedUpToText, type DebugEntry } from '../lib/pauses';
+import { pauseHeadline, savedUpToText, type DebugEntry } from '../lib/pauses';
 import { formatElapsed } from '../lib/time';
-import type { DigestBlock, LiveLine, MeetingMeta, PauseReason, SpendScope } from '../types';
+import type { DigestBlock, LiveLine, MeetingMeta, PauseReason } from '../types';
+
+export type { SpendLimitNotice };
 
 export type Phase = 'roll_call' | 'recording' | 'paused';
-
-/** The strictest spending limit live text has hit during this recording. */
-export interface SpendLimitNotice {
-  scope: SpendScope;
-  message: string;
-}
 
 /** The pause in force. */
 export interface PauseNotice {
@@ -348,50 +346,6 @@ export default function Recording({
   );
 }
 
-const LIMIT_TEXT: Record<SpendScope, string> = {
-  month: 'The monthly AI spending limit has been reached.',
-  day:
-    'Today’s AI spending limit has been reached. It resets at midnight UTC, and the ' +
-    'transcript and minutes may have to wait until then.',
-  meeting: 'This meeting’s AI spending limit has been reached.',
-  live:
-    'Live text has used its share of this meeting’s AI spending limit. The rest is kept ' +
-    'for the transcript and minutes.',
-};
-
-/**
- * A spending limit only stops the live text. The chair's first worry is the
- * recording, so the notice says up front that it is still running.
- */
-function Notices({
-  spendLimit,
-  continued,
-  onDismiss,
-}: {
-  spendLimit: SpendLimitNotice | null;
-  continued: string | null;
-  onDismiss: () => void;
-}) {
-  return (
-    <div className="notices" role="status" aria-live="polite">
-      {continued && (
-        <div className="banner warn notice-row">
-          <span>{continued}</span>
-          <button className="notice-dismiss" onClick={onDismiss} aria-label="Dismiss this notice">
-            OK
-          </button>
-        </div>
-      )}
-      {spendLimit && (
-        <div className="banner warn">
-          <strong>Live text has paused. Recording continues.</strong>{' '}
-          {LIMIT_TEXT[spendLimit.scope]}
-        </div>
-      )}
-    </div>
-  );
-}
-
 function Meter({
   history,
   level,
@@ -418,31 +372,6 @@ function Meter({
         {quiet ? 'Hearing almost nothing — check the mic is not covered' : note}
       </div>
     </div>
-  );
-}
-
-/**
- * ?debug=1: the recorder's last events with their times, for checking on a
- * phone what a call or a locked screen actually did. Event names and times
- * only.
- */
-function DebugLog({ log }: { log: DebugEntry[] | null }) {
-  if (!log) return null;
-  return (
-    <section className="debug-log" aria-label="Recorder events">
-      <h2>Recorder events (newest first)</h2>
-      {log.length === 0 ? (
-        <p>None yet.</p>
-      ) : (
-        <ol>
-          {[...log].reverse().map((entry, i) => (
-            <li key={`${entry.at}-${i}`}>
-              <time>{logTime(entry.at)}</time> {entry.text}
-            </li>
-          ))}
-        </ol>
-      )}
-    </section>
   );
 }
 
