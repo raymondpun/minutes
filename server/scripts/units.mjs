@@ -935,7 +935,7 @@ console.log('\n10. Gaps where the recording was paused (#27)');
   {
     const created = '2026-12-06T01:00:00.000Z';
     const now = new Date('2026-12-06T02:00:00.000Z');
-    const read = (value) => reportedPause(value, created, now);
+    const read = (value) => reportedPause(value, { createdAt: created, pauses: [] }, now);
     check(
       'a valid reported pause is kept, its time rewritten as the server\'s ISO string (R3)',
       JSON.stringify(read({ reason: 'muted', pausedAt: '2026-12-06T09:30:00+08:00' })) ===
@@ -970,10 +970,69 @@ console.log('\n10. Gaps where the recording was paused (#27)');
       'no pause object: nothing to record',
       [undefined, null, 'muted', 3, true, ['muted']].every((value) => read(value) === null),
     );
+  }
+
+  // R7: the lower bound is the later of the meeting's creation and the last
+  // entry's resume; with neither usable, the pause is now.
+  {
+    const now = new Date('2026-12-06T02:00:00.000Z');
+    const created = '2026-12-06T01:00:00.000Z';
+    const lastResumed = '2026-12-06T01:40:00.000Z';
+    const resumedEntry = { at: 10, reason: 'muted', pausedAt: '2026-12-06T01:35:00.000Z', resumedAt: lastResumed, resumeTo: 'recording' };
+    const at = (pausedAt, meta) => reportedPause({ reason: 'muted', pausedAt }, meta, now)?.pausedAt;
     check(
-      'a meeting with no readable creation time clamps only to now',
-      reportedPause({ pausedAt: '2020-01-01T00:00:00Z' }, undefined, now).pausedAt === '2020-01-01T00:00:00.000Z' &&
-        reportedPause({ pausedAt: '2020-01-01T00:00:00Z' }, 'garbage', now).pausedAt === '2020-01-01T00:00:00.000Z',
+      'a time before the last pause\'s resume is that resume, though the meeting was created earlier (R7)',
+      at('2026-12-06T01:20:00Z', { createdAt: created, pauses: [{ at: 2 }, resumedEntry] }) === lastResumed,
+      at('2026-12-06T01:20:00Z', { createdAt: created, pauses: [{ at: 2 }, resumedEntry] }),
+    );
+    check(
+      'a time between the last resume and now is kept (R7)',
+      at('2026-12-06T01:50:00Z', { createdAt: created, pauses: [resumedEntry] }) === '2026-12-06T01:50:00.000Z',
+    );
+    check(
+      'only the last entry\'s resume counts, not an earlier one (R7)',
+      at('2026-12-06T01:20:00Z', { createdAt: created, pauses: [resumedEntry, { at: 20, pausedAt: '2026-12-06T01:45:00.000Z' }] }) ===
+        '2026-12-06T01:20:00.000Z',
+      at('2026-12-06T01:20:00Z', { createdAt: created, pauses: [resumedEntry, { at: 20, pausedAt: '2026-12-06T01:45:00.000Z' }] }),
+    );
+    check(
+      'a creation later than the last resume is the bound: the later of the two wins (R7)',
+      at('2026-12-06T01:20:00Z', { createdAt: '2026-12-06T01:45:00.000Z', pauses: [resumedEntry] }) === '2026-12-06T01:45:00.000Z',
+    );
+    const unusable = [undefined, '', 'garbage', '2099-01-01T00:00:00.000Z', 1_765_000_000_000];
+    check(
+      'a last resume that is missing, unreadable or after now is not used: creation is the bound (R7)',
+      unusable.every(
+        (resumedAt) => at('2020-01-01T00:00:00Z', { createdAt: created, pauses: [{ ...resumedEntry, resumedAt }] }) === created,
+      ),
+      unusable.map((resumedAt) => at('2020-01-01T00:00:00Z', { createdAt: created, pauses: [{ ...resumedEntry, resumedAt }] })).join(' '),
+    );
+    check(
+      'a creation that is missing, unreadable or after now is not used: the last resume is the bound (R7)',
+      unusable.every(
+        (createdAt) => at('2020-01-01T00:00:00Z', { createdAt, pauses: [resumedEntry] }) === lastResumed,
+      ),
+      unusable.map((createdAt) => at('2020-01-01T00:00:00Z', { createdAt, pauses: [resumedEntry] })).join(' '),
+    );
+    const neither = [
+      {},
+      { createdAt: undefined, pauses: [] },
+      { createdAt: 'garbage', pauses: [{ at: 1 }] },
+      { createdAt: '2099-01-01T00:00:00.000Z', pauses: [{ ...resumedEntry, resumedAt: '2099-01-01T00:00:00.000Z' }] },
+      { createdAt: '', pauses: 'not a list' },
+    ];
+    check(
+      'with neither bound usable, the pause is now, whatever the phone sent (R7)',
+      neither.every(
+        (meta) =>
+          at('2020-01-01T00:00:00Z', meta) === now.toISOString() &&
+          at('2026-12-06T01:59:00Z', meta) === now.toISOString(),
+      ),
+      neither.map((meta) => at('2020-01-01T00:00:00Z', meta)).join(' '),
+    );
+    check(
+      'a time after now is still now, with both bounds in place (R7)',
+      at('2099-01-01T00:00:00Z', { createdAt: created, pauses: [resumedEntry] }) === now.toISOString(),
     );
   }
 
@@ -1021,7 +1080,7 @@ console.log('\n10. Gaps where the recording was paused (#27)');
 
     const created = '2026-12-06T01:00:00.000Z';
     const now = new Date('2026-12-06T02:00:00.000Z');
-    const withId = reportedPause({ reason: 'muted', pausedAt: '2026-12-06T01:30:00Z', pauseId: good }, created, now);
+    const withId = reportedPause({ reason: 'muted', pausedAt: '2026-12-06T01:30:00Z', pauseId: good }, { createdAt: created }, now);
     check(
       'a reported pause keeps a valid id as `id` (R6)',
       JSON.stringify(withId) === JSON.stringify({ reason: 'muted', pausedAt: '2026-12-06T01:30:00.000Z', id: good }),
@@ -1031,18 +1090,18 @@ console.log('\n10. Gaps where the recording was paused (#27)');
     check(
       'a reported pause with a bad id is still recorded, with no id key (R6)',
       badIds.every((pauseId) => {
-        const r = reportedPause({ reason: 'muted', pausedAt: '2026-12-06T01:30:00Z', pauseId }, created, now);
+        const r = reportedPause({ reason: 'muted', pausedAt: '2026-12-06T01:30:00Z', pauseId }, { createdAt: created }, now);
         return r && r.reason === 'muted' && !('id' in r);
       }),
     );
     check(
       'an old client\'s reported pause, with no id, is read as before (R6)',
-      JSON.stringify(reportedPause({ reason: 'muted', pausedAt: '2026-12-06T01:30:00Z' }, created, now)) ===
+      JSON.stringify(reportedPause({ reason: 'muted', pausedAt: '2026-12-06T01:30:00Z' }, { createdAt: created }, now)) ===
         JSON.stringify({ reason: 'muted', pausedAt: '2026-12-06T01:30:00.000Z' }),
     );
     check(
       'only `pauseId` gives the id: an `id` field in the request is not read (R6)',
-      !('id' in reportedPause({ reason: 'muted', pausedAt: '2026-12-06T01:30:00Z', id: good }, created, now)),
+      !('id' in reportedPause({ reason: 'muted', pausedAt: '2026-12-06T01:30:00Z', id: good }, { createdAt: created }, now)),
     );
 
     const first = { at: 10, reason: 'muted', pausedAt: '2026-12-06T02:00:00.000Z', resumedAt: '2026-12-06T02:01:00.000Z', resumeTo: 'recording', id: 'firstid123' };

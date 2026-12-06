@@ -92,25 +92,37 @@ export function withPause(pauses: Pause[] | undefined, entry: Pause): Pause[] {
 /**
  * A pause the client made but the server never heard of, sent with the
  * resume as `{ reason, pausedAt, pauseId }`. The reason and the id are
- * checked as a pause request's are. The time comes from the phone's clock, so
- * it is kept within what the server knows: not after now, and not before the
- * meeting was created; an unreadable time is now. It is stored as the
- * server's own ISO string, never as the text that came in. Null when there is
- * no pause object.
+ * checked as a pause request's are.
+ *
+ * The time comes from the phone's clock, so it is kept within what the
+ * server knows: not after now, and not before the later of the meeting's
+ * creation and the last pause's resume, since this pause began after both.
+ * A bound that is missing, unreadable or later than now is not used; with
+ * neither usable there is nothing to hold the phone's time to, and the pause
+ * is put at now. An unreadable time is now too. It is stored as the server's
+ * own ISO string, never as the text that came in. Null when there is no pause
+ * object.
  */
 export function reportedPause(
   value: unknown,
-  createdAt: string | undefined,
+  meta: Partial<Pick<MeetingMeta, 'createdAt' | 'pauses'>>,
   now: Date,
 ): { reason: PauseReason; pausedAt: string; id?: string } | null {
   if (typeof value !== 'object' || value === null || Array.isArray(value)) return null;
   const { reason, pausedAt, pauseId: sentId } = value as { reason?: unknown; pausedAt?: unknown; pauseId?: unknown };
   const id = pauseId(sentId);
   const latest = now.getTime();
+  const usable = (iso: unknown): number => {
+    const ms = typeof iso === 'string' ? Date.parse(iso) : NaN;
+    return Number.isFinite(ms) && ms <= latest ? ms : NaN;
+  };
+  const lastPause = Array.isArray(meta.pauses) ? meta.pauses.at(-1) : undefined;
+  const bounds = [usable(meta.createdAt), usable(lastPause?.resumedAt)].filter(Number.isFinite);
   const parsed = typeof pausedAt === 'string' ? Date.parse(pausedAt) : NaN;
-  let at = Number.isFinite(parsed) ? Math.min(parsed, latest) : latest;
-  const created = typeof createdAt === 'string' ? Date.parse(createdAt) : NaN;
-  if (Number.isFinite(created) && created <= latest) at = Math.max(at, created);
+  const at =
+    bounds.length === 0 || !Number.isFinite(parsed)
+      ? latest
+      : Math.max(Math.min(parsed, latest), ...bounds);
   // Absent rather than undefined when there is none, as on an old client's pause.
   return { reason: pauseReason(reason), pausedAt: new Date(at).toISOString(), ...(id ? { id } : {}) };
 }

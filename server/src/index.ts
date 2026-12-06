@@ -331,7 +331,7 @@ app.post(
     const updated = await store.updateMeta(id, async (meta) => {
       if (meta.status === 'recording' || meta.status === 'roll_call') {
         const now = new Date();
-        const missed = reportedPause(body.pause, meta.createdAt, now);
+        const missed = reportedPause(body.pause, meta, now);
         if (!missed || hasPause(meta.pauses, missed.id)) return null;
         const pause: Pause = {
           at: await store.recordedSeconds(id),

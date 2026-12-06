@@ -277,13 +277,48 @@ try {
       JSON.stringify(fp),
     );
 
+    // R7: this pause began after the last one ended, so a time before that
+    // resume (or before the meeting was created) is that resume.
     addAudio(1);
     const early = await post('resume', { pause: { reason: 'muted', pausedAt: '2020-01-01T00:00:00Z' } });
     check(
-      'a pausedAt before the meeting was created is clamped to its creation',
-      early.status === 200 && early.meta.pauses.at(-1).at === 7 && early.meta.pauses.at(-1).pausedAt === iso(createdMs),
-      JSON.stringify(early.meta.pauses.at(-1)),
+      'a pausedAt before the last pause\'s resume is clamped to that resume, not to the meeting\'s creation (R7)',
+      early.status === 200 &&
+        early.meta.pauses.at(-1).at === 7 &&
+        early.meta.pauses.at(-1).pausedAt === fp.resumedAt &&
+        Date.parse(fp.resumedAt) > createdMs,
+      `${JSON.stringify(early.meta.pauses.at(-1))} last resumed ${fp.resumedAt}`,
     );
+    addAudio(1);
+    const between = new Date(Date.parse(early.meta.pauses.at(-1).resumedAt) + 1);
+    await sleep(5);
+    const kept = await post('resume', { pause: { reason: 'muted', pausedAt: between.toISOString() } });
+    check(
+      'a pausedAt after the last resume and before now is kept (R7)',
+      kept.status === 200 && kept.meta.pauses.at(-1).at === 8 && kept.meta.pauses.at(-1).pausedAt === between.toISOString(),
+      JSON.stringify(kept.meta.pauses.at(-1)),
+    );
+    {
+      // A meeting with no pauses yet: the creation is the only bound.
+      const fresh = await (await fetch(`${BASE}/api/meetings`, {
+        method: 'POST',
+        headers: { 'Content-Type': 'application/json' },
+        body: JSON.stringify({ title: 'First reported pause' }),
+      })).json();
+      const freshPost = (route, body) =>
+        fetch(`${BASE}/api/meetings/${fresh.id}/${route}`, {
+          method: 'POST',
+          ...(body === undefined ? {} : { headers: { 'Content-Type': 'application/json' }, body: JSON.stringify(body) }),
+        }).then((r) => r.json());
+      await freshPost('start');
+      const firstReported = await freshPost('resume', { pause: { reason: 'muted', pausedAt: '2020-01-01T00:00:00Z' } });
+      check(
+        'with no earlier pause, a pausedAt before the meeting was created is clamped to its creation (R7)',
+        firstReported.pauses?.length === 1 && firstReported.pauses[0].pausedAt === fresh.createdAt,
+        JSON.stringify(firstReported.pauses),
+      );
+      await fetch(`${BASE}/api/meetings/${fresh.id}`, { method: 'DELETE' });
+    }
 
     addAudio(1);
     const u0 = Date.now();
@@ -292,7 +327,7 @@ try {
     const gp = garbled.meta.pauses.at(-1);
     check(
       'an unreadable pausedAt is now, and never stored as sent',
-      garbled.status === 200 && gp.at === 8 && gp.reason === 'ended' && Date.parse(gp.pausedAt) >= u0 - 5 && Date.parse(gp.pausedAt) <= u1 + 5,
+      garbled.status === 200 && gp.at === 9 && gp.reason === 'ended' && Date.parse(gp.pausedAt) >= u0 - 5 && Date.parse(gp.pausedAt) <= u1 + 5,
       JSON.stringify(gp),
     );
 
