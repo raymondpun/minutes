@@ -316,7 +316,10 @@ export function createPauseController<U extends UplinkLike, R extends RecorderLi
     if (how === 'tap') on.onError(null);
     deps.log(how === 'auto' ? 'continue: the cause cleared' : 'continue: tapped');
 
-    cancelPauseRequest();
+    // The person acting stops the pause request being retried. An automatic
+    // continue is not the person acting: captureRestored() has already waited
+    // for the request, so the server hears the pause, then the resume.
+    if (how === 'tap') cancelPauseRequest();
     await settlePause();
     const paused = pause;
     if (!live || phase !== 'paused') {
@@ -397,13 +400,36 @@ export function createPauseController<U extends UplinkLike, R extends RecorderLi
     }
   };
 
-  /** D1: the cause cleared by itself and the context is running, so carry on. */
-  const captureRestored = () => {
+  /** The pause can end by itself: its cause has cleared and the held mic is running. */
+  const canContinueAlone = () => {
     const held = recorder;
     const paused = pause;
-    if (phase !== 'paused' || !paused || !keepsMic(paused.reason) || !held) return;
-    if (held.interruption() !== null || held.contextState() !== 'running') return;
-    void resumeCapture('auto');
+    if (phase !== 'paused' || !paused || !keepsMic(paused.reason) || !held) return false;
+    return held.interruption() === null && held.contextState() === 'running';
+  };
+
+  /**
+   * D1: the cause cleared by itself and the context is running, so carry on.
+   * A pause request still going (draining, in flight, or waiting to retry) is
+   * left to finish first, however long that takes: cancelling it would leave
+   * the server never knowing about the pause, and the transcript and minutes
+   * without its gap. Meanwhile Continue recording still works, and cancels it.
+   */
+  const captureRestored = () => {
+    if (!canContinueAlone()) return;
+    const task = pauseTask;
+    if (!task) {
+      void resumeCapture('auto');
+      return;
+    }
+    deps.log('continue: waiting for the pause request');
+    void task
+      .catch(() => {})
+      .then(() => {
+        // Anything may have happened meanwhile: the person continued or
+        // ended the meeting, or the mic was lost for good.
+        if (live && !resuming && canContinueAlone()) void resumeCapture('auto');
+      });
   };
 
   const isCurrent = (gen: number) => gen === generation && live;

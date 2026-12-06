@@ -555,6 +555,115 @@ describe('8. carrying on by itself (the cause cleared)', () => {
     assert.deepEqual(h2.calls, []);
   });
 
+  // Carrying on by itself is not the person acting: the pause request must
+  // still reach the server, and then the resume, in that order. Cancelling it
+  // left the server never knowing about the pause, and the transcript and
+  // minutes without its gap.
+  const pauseAndResume = (h) => h.calls.filter((c) => /^(pause|resume|resumeContext)\b/.test(c));
+
+  test('a pause request being retried is not dropped: it lands, then the resume', async () => {
+    const h = await recording();
+    let failures = 2;
+    h.pauseReply = () => (failures-- > 0 ? Promise.reject(offline()) : Promise.resolve({}));
+    void h.c.pauseCapture('muted');
+    await flush();
+    h.c.restored(1);
+    await flush();
+    assert.equal(h.c.phase(), 'paused');
+    assert.deepEqual(pauseAndResume(h), ['pause muted']);
+    await h.elapse(1000);
+    assert.deepEqual(pauseAndResume(h), ['pause muted', 'pause muted']);
+    await h.elapse(2000);
+    assert.deepEqual(pauseAndResume(h), ['pause muted', 'pause muted', 'pause muted', 'resumeContext 1', 'resume']);
+    assert.equal(h.c.phase(), 'recording');
+    assert.equal(h.c.pauseState(), null);
+  });
+
+  test('a pause request in flight is waited for, however long, and not followed by a second resume', async () => {
+    const h = await recording();
+    const reply = deferred();
+    h.pauseReply = () => reply.promise;
+    void h.c.pauseCapture('suspended');
+    await flush();
+    h.c.restored(1);
+    await flush();
+    // No 5 s limit here: the person is not waiting on it.
+    await h.elapse(5000);
+    assert.deepEqual(pauseAndResume(h), ['pause suspended']);
+    reply.resolve({});
+    await flush();
+    assert.deepEqual(pauseAndResume(h), ['pause suspended', 'resumeContext 1', 'resume']);
+    assert.equal(h.c.phase(), 'recording');
+  });
+
+  test('a pause still draining the uplink is sent before the resume', async () => {
+    const h = await recording();
+    const drained = deferred();
+    h.uplink = { drain: () => drained.promise };
+    void h.c.pauseCapture('interrupted');
+    await flush();
+    h.c.restored(1);
+    await flush();
+    assert.deepEqual(pauseAndResume(h), []);
+    drained.resolve();
+    await flush();
+    assert.deepEqual(pauseAndResume(h), ['pause interrupted', 'resumeContext 1', 'resume']);
+  });
+
+  test('Continue recording while it waits takes over: one resume, retries stopped', async () => {
+    const h = await recording();
+    h.pauseReply = () => Promise.reject(offline());
+    void h.c.pauseCapture('muted');
+    await flush();
+    h.c.restored(1);
+    await flush();
+    await h.c.resumeCapture('tap');
+    await h.elapse(1000);
+    await h.elapse(2000);
+    assert.deepEqual(pauseAndResume(h), ['pause muted', 'resumeContext 1', 'resume']);
+    assert.equal(h.c.phase(), 'recording');
+  });
+
+  test('End meeting while it waits: no resume', async () => {
+    const h = await recording();
+    h.pauseReply = () => Promise.reject(offline());
+    void h.c.pauseCapture('muted');
+    await flush();
+    h.c.restored(1);
+    await flush();
+    await h.c.end();
+    await h.elapse(1000);
+    assert.deepEqual(pauseAndResume(h), ['pause muted']);
+  });
+
+  test('the mic lost for good while it waits: no resume', async () => {
+    const h = await recording();
+    const reply = deferred();
+    h.pauseReply = () => reply.promise;
+    void h.c.pauseCapture('muted');
+    await flush();
+    h.c.restored(1);
+    await flush();
+    h.c.interrupted(1, 'ended');
+    reply.resolve({});
+    await flush();
+    assert.deepEqual(pauseAndResume(h), ['pause muted']);
+    assert.equal(h.c.phase(), 'paused');
+  });
+
+  test('two restores while it waits: one resume', async () => {
+    const h = await recording();
+    const reply = deferred();
+    h.pauseReply = () => reply.promise;
+    void h.c.pauseCapture('muted');
+    await flush();
+    h.c.restored(1);
+    h.c.restored(1);
+    reply.resolve({});
+    await flush();
+    assert.equal(h.count('resume'), 1);
+  });
+
   test('never starts a new recorder: a held mic that cannot carry on stays paused', async () => {
     const h = await paused('suspended');
     h.held().canResume = false;
