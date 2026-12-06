@@ -250,6 +250,27 @@ export function patchMeta(id: string, patch: Partial<MeetingMeta>): Promise<Meet
   });
 }
 
+/**
+ * Read, decide and write in one turn of the meeting's queue, for a change that
+ * depends on the record as it is now: a pause that must not be added twice, or
+ * a roll call that must not end a meeting someone paused meanwhile. `change`
+ * returns the patch, or null to leave the record alone; what it throws is
+ * thrown here, with nothing written.
+ */
+export function updateMeta(
+  id: string,
+  change: (meta: MeetingMeta) => Partial<MeetingMeta> | null | Promise<Partial<MeetingMeta> | null>,
+): Promise<MeetingMeta> {
+  return withMetaLock(id, async () => {
+    const current = await readMeta(id);
+    const patch = await change(current);
+    if (patch === null) return current;
+    const meta = { ...current, ...patch };
+    await writeMeta(meta);
+    return meta;
+  });
+}
+
 export async function setStatus(
   id: string,
   status: MeetingStatus,

@@ -1,4 +1,5 @@
 import type { MeetingMeta, SpeakerIdentification, TranscriptSegment } from './types.js';
+import { gapPromptLine, gapsIn, linesWithGaps } from './pauses.js';
 
 /**
  * Shared language contract. Repeated into every stage because the failure mode
@@ -408,9 +409,15 @@ attendee.
 `
     : '';
 
-  const body = transcript
-    .map((s) => `[${s.start.toFixed(1)}s] ${s.speaker}: ${s.text}`)
-    .join('\n');
+  // A plain line where each pause was, so the minutes do not present the two
+  // sides of it as one continuous discussion. A meeting with no pauses gets
+  // exactly the transcript, as before.
+  const body = linesWithGaps(
+    transcript,
+    gapsIn(meta),
+    (s) => `[${s.start.toFixed(1)}s] ${s.speaker}: ${s.text}`,
+    gapPromptLine,
+  ).join('\n');
 
   return `
 You are an experienced company secretary drafting the FORMAL MINUTES of the

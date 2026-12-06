@@ -16,6 +16,29 @@ export type MeetingStatus =
   | 'complete'
   | 'failed';
 
+/** Why capture stopped. 'hidden' is a notice only and never a pause reason. */
+export type InterruptionReason = 'ended' | 'muted' | 'suspended' | 'interrupted' | 'stalled';
+export type PauseReason = 'manual' | InterruptionReason;
+
+/**
+ * One pause in a recording. Every field but `at` is optional, so meta.json
+ * files from before reasons existed still load.
+ */
+export interface Pause {
+  /** Recording-seconds where capture stopped. */
+  at: number;
+  /** Unused. */
+  label?: string;
+  /** Absent on old entries, which mean 'manual'. */
+  reason?: PauseReason;
+  /** ISO wall time of the pause. */
+  pausedAt?: string;
+  /** ISO wall time of the resume. Absent while paused, or if the meeting ended paused. */
+  resumedAt?: string;
+  /** The phase the resume returns to. Absent on old entries, which mean 'recording'. */
+  resumeTo?: 'recording' | 'roll_call';
+}
+
 /** Where the audio came from: the phone's microphone, or a file someone uploaded. */
 export type MeetingSource = 'microphone' | 'upload';
 
@@ -60,7 +83,7 @@ export interface MeetingMeta {
    * timeline. Keeping the marks lets the transcript show where the gap was
    * rather than silently splicing two conversations together.
    */
-  pauses: Array<{ at: number; label?: string }>;
+  pauses: Pause[];
   chair?: string;
   secretary?: string;
   /** Names known up front, e.g. from a calendar invite. Helps speaker mapping. */

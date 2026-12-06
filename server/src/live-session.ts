@@ -194,10 +194,27 @@ export function createLiveSession(opts: LiveSessionOptions): LiveSession {
       if (!verdict.finished) return;
 
       rollCallDone = true;
-      await store.patchMeta(meetingId, {
-        status: 'recording',
-        rollCallEndedAt: nowSeconds,
+      // Decided against the record as it is now, not as it was before the
+      // check went out: the chair may have ended the roll call meanwhile, or
+      // paused. A pause then still ends the roll call here, and its resume goes
+      // to the meeting proper; writing 'recording' over it would have
+      // un-paused a meeting nobody was recording.
+      let ended = false;
+      await store.updateMeta(meetingId, (now) => {
+        if (now.status === 'roll_call') {
+          ended = true;
+          return { status: 'recording', rollCallEndedAt: nowSeconds };
+        }
+        const pauses = [...(now.pauses ?? [])];
+        const last = pauses.at(-1);
+        if (now.status === 'paused' && last?.resumeTo === 'roll_call') {
+          ended = true;
+          pauses[pauses.length - 1] = { ...last, resumeTo: 'recording' };
+          return { rollCallEndedAt: nowSeconds, pauses };
+        }
+        return null;
       });
+      if (!ended) return;
       // Count, not names. Cloud Logging retains for 30 days by default and is
       // readable by anyone with project viewer -- a wider audience than the
       // meeting had. This was the only line putting attendees' names there,
