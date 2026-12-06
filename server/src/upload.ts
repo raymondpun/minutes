@@ -1008,6 +1008,10 @@ async function replayLive(id: string): Promise<'done' | 'deleted'> {
       // The last stretch, as a meeting's websocket does when it closes.
       await live.flushDigest(duration);
       replayed = duration;
+    } else {
+      // Stopped early: nothing more of the live steps is wanted, and the call
+      // out is not to be retried.
+      live.close();
     }
     // Nothing of the live steps may still be writing once transcription starts.
     await live.idle();

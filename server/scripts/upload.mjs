@@ -230,7 +230,7 @@ globalThis.setTimeout = function (fn, ms, ...args) {
 };
 
 const { config } = await import('../dist/config.js');
-const { __setGeneratorForTests, ai, MAX_ATTEMPTS } = await import('../dist/gemini.js');
+const { __setGeneratorForTests, ai, LIVE_ATTEMPTS, MAX_ATTEMPTS } = await import('../dist/gemini.js');
 const { ApiError } = await import('@google/genai');
 const { SpendLimitError } = await import('../dist/ledger.js');
 const spend = await import('../dist/spend.js');
@@ -1388,8 +1388,9 @@ try {
   section('12. The offer is a ceiling: what a run actually reserves stays under it');
   {
     // The SDK itself stubbed, so every call goes through the real reservation
-    // and the real ledger. Each call fails three times with a 503 and succeeds
-    // on its last attempt: the most attempts a call can be reserved for.
+    // and the real ledger. Each call fails with a 503 on every attempt but its
+    // last, and succeeds on that one: the most attempts a call can be
+    // reserved for (LIVE_ATTEMPTS for live text, MAX_ATTEMPTS for the rest).
     async function reservedRun(bytes, fakes = {}) {
       config.spend.meetingUsd = 1_000;
       config.spend.monthUsd = 10_000;
@@ -1413,7 +1414,8 @@ try {
         const key = createHash('sha256').update(JSON.stringify([req.contents, req.config.responseSchema ?? null])).digest('hex');
         const n = (attempts.get(key) ?? 0) + 1;
         attempts.set(key, n);
-        if (n < MAX_ATTEMPTS) throw new ApiError({ status: 503, message: 'overloaded' });
+        // Live text (the one request with no schema) has fewer attempts.
+        if (n < (req.config.responseSchema ? MAX_ATTEMPTS : LIVE_ATTEMPTS)) throw new ApiError({ status: 503, message: 'overloaded' });
         const schema = JSON.stringify(req.config.responseSchema ?? {});
         if (/heading/.test(schema)) return ok(JSON.stringify(DIGEST));
         if (/segments/.test(schema)) return ok(JSON.stringify({ segments: TRANSCRIPT }));
@@ -2407,7 +2409,7 @@ try {
         attempts.set(key, k);
         const schema = JSON.stringify(req.config.responseSchema ?? {});
         // Every summary fails on every attempt; everything else on all but its last.
-        if (/continuesPrevious/.test(schema) || k < MAX_ATTEMPTS) throw new ApiError({ status: 503, message: 'overloaded' });
+        if (/continuesPrevious/.test(schema) || k < (req.config.responseSchema ? MAX_ATTEMPTS : LIVE_ATTEMPTS)) throw new ApiError({ status: 503, message: 'overloaded' });
         if (/segments/.test(schema)) return ok(JSON.stringify({ segments: TRANSCRIPT }));
         if (/speakerId/.test(schema)) return ok(JSON.stringify(SPEAKERS_RAW));
         if (req.config.responseSchema) return ok(JSON.stringify(MINUTES));

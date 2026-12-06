@@ -1667,11 +1667,13 @@ wss.on('connection', (ws: WebSocket, req) => {
   ws.on('close', () => {
     socketClosed = true;
     // Nothing to salvage from the audio: every frame was written to disk the
-    // moment it arrived. The held audio only buffers toward the next live
-    // transcription, which is disposable -- the real transcript comes from the
-    // file. But flush the trailing summary block so the last stretch of the
-    // meeting is not missing from the scrollback.
-    live.discardPending();
+    // moment it arrived. The held audio and the live chunk waiting its turn
+    // only lead to live text, which is disposable -- the real transcript comes
+    // from the file -- and nobody is left to read it. Closing them also means a
+    // reconnect's new session never runs alongside this one's backlog. But
+    // flush the trailing summary block so the last stretch of the meeting is
+    // not missing from the scrollback.
+    live.close();
     void store
       .recordedSeconds(meetingId)
       .then((seconds) => live.flushDigest(seconds))

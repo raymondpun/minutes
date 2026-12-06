@@ -72,6 +72,17 @@ interface GenerateOptions {
    * which cannot be measured here; inline audio is measured if it is absent.
    */
   audioSeconds?: number;
+  /**
+   * Attempts in all, the first included. Every attempt is reserved and can be
+   * billed. Defaults to MAX_ATTEMPTS; live text passes LIVE_ATTEMPTS.
+   */
+  maxAttempts?: number;
+  /**
+   * Asked before each retry, and again after its backoff. False ends the call
+   * with the last error: whoever wanted the answer has gone. The attempt
+   * already out is never cut short, since it is already being paid for.
+   */
+  shouldRetry?: () => boolean;
 }
 
 /** The only models that accept MINIMAL. */
@@ -219,8 +230,17 @@ export async function generate(opts: GenerateOptions): Promise<string> {
 /** Every attempt is a separate charge, so this is also in the worst case for a retry. */
 export const MAX_ATTEMPTS = 4;
 
+/**
+ * Attempts for one live chunk. Its text is a convenience on screen, and by the
+ * time a fourth attempt came back (after 2 s, 4 s and 8 s of backoff on top of
+ * the calls themselves) the meeting has moved on by a chunk or more. Two still
+ * covers the one-off failure; an outage is reported as a gap instead.
+ */
+export const LIVE_ATTEMPTS = 2;
+
 async function callVertex(opts: GenerateOptions): Promise<string> {
-  const maxAttempts = MAX_ATTEMPTS;
+  const maxAttempts = opts.maxAttempts ?? MAX_ATTEMPTS;
+  const mayRetry = () => opts.shouldRetry?.() ?? true;
   let lastError: unknown;
 
   for (let attempt = 1; attempt <= maxAttempts; attempt++) {
@@ -311,9 +331,11 @@ async function callVertex(opts: GenerateOptions): Promise<string> {
       console.warn(
         `[gemini] ${opts.label} attempt ${attempt}/${maxAttempts} failed: ${message}`,
       );
-      if (!retryable) break;
+      if (!retryable || !mayRetry()) break;
       // 2s, 4s, 8s.
       await new Promise((r) => setTimeout(r, 2_000 * 2 ** (attempt - 1)));
+      // The caller may have gone during the backoff.
+      if (!mayRetry()) break;
     }
   }
 

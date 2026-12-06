@@ -327,6 +327,8 @@ export interface DigestBlock {
 export type ServerEvent =
   | { type: 'ready'; meetingId: string }
   | { type: 'live'; start: number; end: number; text: string }
+  /** Recording-seconds that will have no live text: the call failed, or a newer chunk replaced it. */
+  | { type: 'live_gap'; start: number; end: number }
   | { type: 'digest'; block: DigestBlock }
   | { type: 'roll_call_ended'; at: number; namesHeard: string[] }
   | { type: 'chunk_ack'; index: number; seconds: number }

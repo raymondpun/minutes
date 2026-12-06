@@ -2484,7 +2484,7 @@ try {
           }
         }
         // The end of the meeting, as the websocket closing does it.
-        live.discardPending();
+        live.close();
         const endedAt = clock.now();
         const callsBeforeEnd = requests.length;
         let idleAt = null;
