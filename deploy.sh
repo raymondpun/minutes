@@ -189,7 +189,9 @@ Vertex is serving from "$VERTEX_LOCATION"; the service and recordings are in
 run "npm run check" against it first. See DEPLOY.md 2.3.
 
 This deploy replaced every env var on the service. If you had set MODEL_*,
-SPEND_LIMIT_* or RUN_* by hand, set them again now, MODEL_IDENTIFY included.
+SPEND_LIMIT_*, RUN_*, UPLOAD_*, FFMPEG_*, LIVE_*, DIGEST_INTERVAL_SECONDS,
+ROLL_CALL_MAX_SECONDS or TRANSCRIBE_PIECE_SECONDS by hand, set them again now,
+MODEL_IDENTIFY included.
 Until then the defaults apply: spending limits of \$3.90 a meeting, \$5.00 a
 UTC day and \$13.00 a UTC month. If GCS_BUCKET was not exported, the spending
 record is on the instance's disk and resets at every cold start.

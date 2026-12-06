@@ -245,6 +245,9 @@ pipeline.
 - Let you play back the audio behind any quote or transcript line
 - Export to Word (.docx), Markdown, JSON or plain text
 - Pause and resume, releasing the mic so the room can see it has stopped
+- Pause by itself when a call or another app takes the microphone, keep
+  everything recorded before it, and mark the gap in the transcript and the
+  minutes
 
 **Will not**
 
@@ -258,7 +261,8 @@ pipeline.
 
 ## Setup
 
-You need a GCP project with billing, and `gcloud`. **There are no API keys.**
+You need a GCP project with billing, `gcloud`, and Node 22.18 or later (see
+[Tests](#tests)). **There are no API keys.**
 Vertex authenticates with Application Default Credentials — one `gcloud`
 command locally, and the attached service account on Cloud Run. Nothing to
 create, paste, rotate or leak; the only thing you must set in `.env` is the
@@ -629,13 +633,23 @@ The model is not the bottleneck. In order of impact:
    end never appears, move the phone. This is the entire reason the live pass
    exists.
 5. **Give it the agenda.** Minutes get structured around it.
+6. **Turn on Do Not Disturb** (or a Focus mode) on the phone that records. A
+   call takes the microphone, and nothing said during it is recorded. The app
+   pauses and marks the gap (see
+   [When a call takes the microphone](#when-a-call-takes-the-microphone)), but
+   no gap is better.
 
 ### iPhone
 
-If the screen locks, iOS suspends the audio context and recording stops. The app
-takes a wake lock where Safari supports it (16.4+) and warns you loudly where it
-does not — but before a long meeting, set **Settings → Display & Brightness →
-Auto-Lock → Never**, and do not switch apps.
+If the screen locks or you switch apps, capture can stop until you come back
+to the page. The app then pauses, says why, and carries on by itself or after
+one tap on **Continue recording** (see
+[When a call takes the microphone](#when-a-call-takes-the-microphone)). What
+was said in between is not recorded. The app takes a wake lock where Safari
+supports it (16.4+). The "Screen may sleep" warning shows whenever the lock is
+not actually held, and a refused lock is asked for again after 15 seconds and
+each time the page comes back. Before a long meeting, set **Settings → Display
+& Brightness → Auto-Lock → Never**, and do not switch apps.
 
 ## Privacy
 
@@ -670,13 +684,15 @@ delete, which is the right shape for recordings of real people.
 
 ```
 data/meetings/<meeting-id>/
-  meta.json          title, attendees, agenda, status, pause marks
+  meta.json          title, attendees, agenda, status, and each pause: where,
+                     why and when (see Pausing)
   upload.src         an uploaded file as it arrived, until it is converted.
                      Always this name; the file's own name is for display only
   audio.pcm          raw 16 kHz mono PCM, deleted after drafting once the
                      bucket has a copy, or with RETAIN_AUDIO_DAYS=0;
                      otherwise kept
-  live.jsonl         the rough live transcript, one line per chunk
+  live.jsonl         the rough live transcript, one line per chunk that got
+                     text (none for a chunk that failed or was dropped)
   digest.jsonl       the rolling summary blocks
   transcript-pieces/ NN.json per finished piece of a transcript made in
                      several requests, until the whole transcript is saved
@@ -852,17 +868,213 @@ bucket's copy after a cold start keeps the model's own times.
 
 **One caveat.** Timestamps are *recording* seconds, not wall-clock. If you paused
 for ten minutes, the timeline compresses and `01:00:00` in the minutes is not an
-hour after the meeting started. Consistent everywhere, but worth knowing. The
-pause positions are in `meta.json` if you need to map back.
+hour after the meeting started. Consistent everywhere, but worth knowing. Each
+pause's position, and the wall times it began and ended, are in `meta.json`
+(see [Pausing](#pausing)), and the transcript has a row at each one.
 
 ## Pausing
 
 Pause releases the microphone rather than muting the upload, so the phone's
 recording indicator goes out and the room can see it has actually stopped —
 during a break or an off-the-record aside that matters more than the tokens
-saved. Paused time does not exist in the recording, so the timeline compresses;
-the pause positions are kept in `meta.json` so a gap is visible rather than two
-conversations being silently spliced together.
+saved. Paused time does not exist in the recording, so the timeline compresses.
+Each pause is kept in `meta.json` and marked wherever the transcript is shown,
+so a gap is visible rather than two conversations being silently spliced
+together. Recording also pauses by itself when capture stops; see
+[When a call takes the microphone](#when-a-call-takes-the-microphone).
+
+Each entry in `meta.json`'s `pauses` holds:
+
+| Field | What it is |
+| --- | --- |
+| `at` | Recording-seconds where capture stopped: the audio the server had received |
+| `reason` | `manual` for the Pause button; `muted`, `suspended`, `interrupted`, `ended` or `stalled` when capture stopped by itself. Absent on pauses from before reasons were stored, and read as `manual` |
+| `pausedAt`, `resumedAt` | Wall times, in ISO, as the server stamped them; a pause reported with the resume keeps the phone's `pausedAt`, held within bounds (below). No `resumedAt` while paused, or when the meeting ended paused |
+| `resumeTo` | `recording` or `roll_call`: the phase the resume returns to. Absent on old entries, read as `recording` |
+| `id` | The phone's id for the pause, so a repeated or late report of it is recorded once. Never shown, rendered or sent to the model |
+
+Old entries with only `at` still load.
+
+### Where a gap shows
+
+- **`transcript.txt`** (Download transcript, `GET /api/meetings/<id>/transcript.txt`)
+  has a row at the pause's position:
+  `[12:40] Not recorded for about 4 min — the microphone was taken, probably by a call`.
+  The minutes come from `pausedAt` to `resumedAt`, rounded, and at least 1.
+  The cause is "paused" for the Pause button, "the microphone was taken,
+  probably by a call" for `muted`, `suspended` and `interrupted`, "the
+  microphone stopped" for `ended`, and "no sound reached the app" for
+  `stalled`. Without both wall times (an old entry, two clocks that disagree,
+  or an entry folded past the cap below) the row says `Recording paused here`.
+  There are no clock times: the row's place in the transcript says where the
+  gap is, and a time of day would depend on the time zone it is read in.
+- **The transcript view** on the minutes screen (**Show verbatim transcript**) has the
+  same rows in the same places. `web/src/lib/gaps.ts` copies the rules of
+  `server/src/pauses.ts`, and `web/scripts/gaps-parity.test.mjs` checks that
+  the two agree.
+- **The live feed** during the meeting has a line at each pause of this
+  recording, once recording continues, in the raw transcript tab and on the
+  roll call screen, worded as the rows above. Gap lines are left out of search
+  results. A second pause with no audio since the first is the same gap, and
+  one line.
+- **The minutes** are drafted with a plain line at each pause, for example "The
+  recording was paused at 12:40 into the recording for about 4 minutes (the
+  microphone was taken, probably by a call). Nothing said then was recorded."
+  This keeps the minutes from presenting the two sides of a gap as one
+  discussion. At most 50 such lines; after that, one line says
+  "…and K further pauses." A meeting with no pauses gets exactly the
+  transcript, as before.
+
+The pause a meeting ended in is the end of the recording, not a gap in it, so
+it is left out of all four. The Word and Markdown minutes carry no transcript,
+so a gap reaches them only through what the minutes say.
+
+### Pause and resume in the API
+
+Both routes are safe to repeat: the phone retries a pause until the server
+hears it, and the button and an interruption can both ask at once. Both answer
+with the meeting's meta. A status they do not allow answers `409`, and
+malformed JSON `400`.
+
+| Route | Body (optional) | What it does |
+| --- | --- | --- |
+| `POST /api/meetings/<id>/pause` | `{ "reason": "muted", "pauseId": "a1B2c3D4e5F6g7H8" }` | From `recording` or `roll_call`: sets `paused` and adds an entry with `at`, `reason`, `pausedAt`, `resumeTo` (the phase it paused from) and, when a valid one was sent, `id`. A meeting already `paused` is answered as it is, with no second entry. So is one that already holds a pause with this `pauseId`, whatever it is doing now: that is a retry, or a request that arrived after the resume that reported it |
+| `POST /api/meetings/<id>/resume` | `{ "pause": { "reason": "muted", "pausedAt": "2026-12-06T10:40:00.000Z", "pauseId": "a1B2c3D4e5F6g7H8" } }` | From `paused`: back to the last entry's `resumeTo` (`recording` when it has none), and stamps its `resumedAt`. The body is ignored. From `recording` or `roll_call` with no `pause`: answered as it is. With a `pause`: a pause the phone made but no pause request got through for. It is recorded now, already over: `at` is the audio received so far, `resumedAt` is now, `resumeTo` is the current phase. Nothing is added if a pause with that `pauseId` is already there |
+
+- **`reason`** must be one of the six above; anything else is stored as
+  `manual`. Nothing from the body is stored as sent.
+- **`pauseId`** is kept only if it matches `^[A-Za-z0-9_-]{8,40}$`; otherwise
+  it is ignored and the request is still a pause. The phone makes 16
+  characters and reuses them for every retry and report of one pause.
+- **`pausedAt`** in a reported pause is the phone's clock, so it is held
+  between the later of the meeting's creation and the last pause's resume, and
+  now. Unreadable, or with neither bound usable, it is now. It is stored as
+  the server's own ISO string.
+- **Merging.** A pause at the same `at` as the last entry (no audio since)
+  reuses that entry: it keeps its first `pausedAt` and its `id`, and takes the
+  new `reason`, `resumeTo` and `resumedAt`.
+- **At most 200 entries.** Past that a new pause is never refused, because
+  refusing it would leave a real recording running; it folds into the last
+  entry. If that entry is at a different position, it loses both wall times
+  and reads "Recording paused here", rather than counting the audio between
+  the two as lost.
+- **The roll call.** A pause during the roll call returns to it, so it can
+  still end by itself and mark where it ended (`rollCallEndedAt`). If the roll
+  call check decides the introductions have finished while the meeting is
+  paused, the meeting stays paused, `rollCallEndedAt` is set, and the resume
+  goes to the meeting proper. The roll call screen has a Pause button.
+
+**On the audio websocket**, the server sends
+`{ "type": "live_gap", "start": 1200, "end": 1260 }` for each live chunk whose
+text will never come: its last attempt failed, or a newer chunk replaced it
+while it waited (see
+[When the AI service is not answering](#when-the-ai-service-is-not-answering)).
+`start` and `end` are recording-seconds. It is not sent for a chunk a spending
+limit refused (that is `spend_limit`, once), or for a deleted meeting. The
+phone merges gaps that overlap or are within a second of each other into one
+line.
+
+## When a call takes the microphone
+
+A phone call, or another app that wants the microphone, can stop capture
+without the page doing anything. Each browser shows it differently: Android
+mutes the track for the length of a call, iPhone suspends or interrupts the
+audio context, the system can end the track outright, and sometimes the audio
+simply stops arriving. The recorder watches for all four.
+
+**Recording pauses by itself**, as if Pause had been pressed. The screen
+changes to paused at once, whatever the server says, and a phone that supports
+it vibrates once. The clock stops: it counts the audio captured, not the time
+since Start. The paused screen says why:
+
+| What the phone did | Stored reason | Headline | The microphone |
+| --- | --- | --- | --- |
+| Muted the track, or suspended or interrupted the audio context | `muted`, `suspended`, `interrupted` | "Recording paused: the phone's microphone was taken, probably by a call." | Kept, so the app sees the cause clear |
+| Ended the track, or closed the audio context | `ended` | "Recording paused: the microphone stopped. Another app may have taken it, or a headset was disconnected." | Released, as Pause does |
+| Sent no audio for 3–4 seconds | `stalled` | "Recording paused: no sound has reached the app for a few seconds." | Released |
+
+Under the headline: "Everything up to 12:40 is saved. Nothing is being
+recorded now.", and a **Continue recording** button. A pause from the Pause
+button looks as it always has.
+
+**Nothing recorded before the interruption is lost.** The recorder first
+passes on everything it had captured (the part-second it was holding, and what
+the audio worklet had buffered), then nothing until recording continues; the
+silence of a muted track is not the meeting. The phone lets the upload drain,
+for up to 5 seconds, before it tells the server, so the pause is marked after
+the last audio. If the pause request fails, it is tried again after 1, 2, 4 and
+8 seconds, then every 10, and the screen adds "The server has not been told
+about the pause yet. Trying again…". A refusal (a `4xx` other than `429`) is
+not tried again, and the screen says "… — recording has stopped, but the
+server was not told." If no attempt got through by the time recording
+continues, the resume carries the pause, so the gap is still recorded.
+
+**Continuing:**
+
+- **By itself.** When the microphone was kept and its cause clears (the call
+  ends and the track unmutes, or the audio context runs again), recording
+  continues without a tap. If the pause request is still being sent, it waits
+  for that first.
+- **One tap** on **Continue recording** otherwise. It tries the kept
+  microphone first, giving the audio context up to 2 seconds to start again.
+  If that cannot carry on, it lets it go and asks for the microphone again, as
+  Resume does after Pause. If the browser refuses it because it is still in
+  use (`NotReadableError`), the screen stays paused and says "The microphone
+  is still in use. Finish the call, then tap Continue recording." If capture
+  stops again while it is continuing, it pauses again as soon as the resume is
+  over; with no audio between, that is the same gap.
+- Either way, a banner then says "Recording continued. About 4 min were not
+  recorded." (or "Less than a minute was not recorded."), until you tap **OK**.
+  A pause in the roll call returns to the roll call.
+
+**The page in the background does not pause by itself.** On Android, capture
+keeps working while you switch apps, and pausing then would stop a good
+recording every time the chair looked at another app. If capture does stop
+while the page is hidden, as it can on iPhone, it is caught by the audio
+context's state, the track's mute, or the watchdog. The watchdog looks every
+second, and reports a stall once two checks in a row have seen no audio and
+more than 3 seconds have passed since the last: 3–4 seconds after the audio
+stops. Timers may not run while a page is hidden, so it also looks as soon as
+the page is visible again.
+
+**How long a gap reads.** The minutes in the banner and the gap rows are
+counted from about when the phone noticed (the server stamps `pausedAt` when
+the pause request arrives). If capture stopped while the page was
+hidden (a locked iPhone), the phone may only notice when you come back, and
+the length shown can be shorter than the time actually lost. Where the gap
+falls in the recording is measured in audio, so that is right either way.
+
+**Before the meeting**, the pre-flight screen on a phone says "Turn on Do Not
+Disturb or a Focus mode on this phone. A call can take the microphone." On
+iPhone it adds "On iPhone a call stops the recording until you come back to
+this page."
+
+### The event log: `?debug=1`
+
+Open the app's address with `?debug=1` on the end, for example
+`https://<your-host>/?debug=1`. The roll call, recording and paused screens
+then show **Recorder events (newest first)**: the last 30 events, each with the
+phone's time to the millisecond. It is for checking on a real phone what a
+call or a locked screen actually did. Off by default.
+
+| Event | Means |
+| --- | --- |
+| `track mute`, `track unmute`, `track ended`, `track muted at the start` | The microphone track's own events |
+| `context running`, `context suspended`, `context interrupted`, `context closed` | The audio context changed state |
+| `page hidden`, `page visible` | Switched away or back, or the screen locked or woke |
+| `watchdog: no audio for 4 s` | The watchdog found capture stopped |
+| `interrupted: <reason>`, `restored: <reason>` | The recorder reported a cause, or its clearing |
+| `pause request (<reason>)`, `pause request ok`, `pause request failed; trying again`, `pause request refused (<status>)` | Telling the server |
+| `while paused: <reason>; releasing the mic` | A kept microphone was lost for good during the pause |
+| `continue: the cause cleared`, `continue: tapped`, `continue: waiting for the pause request` | Continuing, by itself or by a tap |
+| `context resume requested`, `the held mic cannot continue`, `capture continued` | Trying the kept microphone |
+| `resume request`, `resume request, with the pause`, `resume request ok`, `resume request failed` | Telling the server it continued |
+
+Only event names and times: no audio, no transcript, no ids. The log is read
+when the page loads and kept only on screen, so a reload clears it. A
+home-screen icon opens the app without it; open the address in the browser
+instead. The steps for checking a phone are in
+[the phone check](docs/issue-27-recording-interruptions-and-live-backlog/phone-check.md).
 
 ## The live transcript
 
@@ -889,6 +1101,48 @@ same language rules, so at 20s the prompt overhead is nearly half the input
 tokens. Ramping to 60s after three minutes takes a 2 hour meeting from 360 model
 calls to 126, with no gap in coverage and arguably better rewind granularity —
 fewer, more coherent blocks.
+
+### When the AI service is not answering
+
+Live text is made one chunk at a time. **One call is out at a time, and at most
+one chunk waits behind it.** When another chunk is ready while one is already
+waiting, the newer one takes its place and the older one is dropped, with its
+audio. The newest text is the useful one. So however long an outage lasts, the
+server holds at most one waiting chunk, and does not pay for a backlog of stale
+chunks when the service comes back.
+
+**Two attempts for each chunk of a live meeting**, 2 seconds apart. By the
+time a fourth attempt came back the meeting would have moved on. Reading
+through an uploaded recording, each chunk gets up to four attempts: the
+read-through waits for each chunk before sending the next, so nothing piles
+up, and nobody is watching it live. Every other call keeps four attempts (see
+[Spending limits](#spending-limits)).
+
+For each chunk whose text will never come, because its last attempt failed or
+a newer chunk replaced it, the raw transcript tab and the roll call screen
+show a line at that point.
+Neighbouring ones merge into one:
+
+> No live text for 12:00–13:00: the AI service isn't answering. Recording
+> continues, and the full transcript is made from the recording when you stop.
+
+The read-through of an uploaded recording shows no such line. When the
+websocket closes, the waiting chunk is dropped and nothing more queues; the
+call already out may finish, but is not tried again. So a reconnect never runs
+alongside the old connection's backlog.
+
+**Lost for that stretch:**
+
+- the live text on screen, and its lines in `live.jsonl`: nothing is written
+  for a chunk with no text;
+- material for the summary blocks, which are made from the live text, so the
+  stretch is thin or missing in them;
+- exact placement of the transcript's times: they are pinned to the live text
+  (see [Transcript timing](#transcript-timing)), so across that stretch they
+  are spread evenly between the nearest pins instead.
+
+**Not lost:** the recording. Every frame is on disk as it arrives, and the
+transcript and minutes are made from the full recording after Stop.
 
 ## Cost
 
@@ -1005,7 +1259,10 @@ The defaults are about GBP 3, 4 and 10.
   live-text half. Near a limit this can refuse a call that would in fact have
   cost much less.
 - **Each call is tried at most four times**, 2, 4 and 8 seconds apart, and every
-  attempt is reserved and settled on its own. Tried again: HTTP 429, 500, 502,
+  attempt is reserved and settled on its own. A live meeting's live text is
+  the exception: two attempts for each chunk, and none more once the phone
+  has disconnected (see
+  [When the AI service is not answering](#when-the-ai-service-is-not-answering)). Tried again: HTTP 429, 500, 502,
   503 and 504, and a failure that the next attempt may not hit: a connection
   dropped or refused, a DNS lookup that failed for now (`EAI_AGAIN`), a connect
   timeout, an unreachable network. Not tried again: any other HTTP error, such
@@ -1243,6 +1500,8 @@ server/src/
   align.ts            fits transcript times to the recording
   http-errors.ts      error answers in plain English
   store.ts            one directory per meeting, no database
+  pauses.ts           pause reasons, merging and the cap, gap rows and the
+                        minutes prompt's gap lines
   gcs.ts              the bucket: archive and restore, the recording, pieces,
                         delete markers
   meeting-delete.ts   deleting a meeting, here and in the bucket
@@ -1269,24 +1528,37 @@ server/src/
     docx.ts           minutes → Word document
 web/src/
   lib/recorder.ts     AudioWorklet → 16 kHz PCM (see the comment on why not
-                      MediaRecorder)
+                      MediaRecorder); notices when capture stops
+  lib/pauseController.ts  pausing and continuing, by the button or by
+                      itself, without React
+  lib/pauses.ts       the paused screen's words, the clock, the ?debug=1 log
+  lib/gaps.ts         gap lines: pauses and live_gap, merged and placed
   lib/uplink.ts       websocket with reconnect and a bounded backlog
   lib/upload.ts       sending a file in 8 MiB pieces, with retries and resume
   lib/wakeLock.ts     keeping the phone awake
   components/LiveFeed.tsx  live text and summaries, for both kinds of meeting
   components/SpeakerCard.tsx  one voice on the Who was speaking? screen
   components/ClipButton.tsx   the play button for a clip; one plays at a time
+  components/Notices.tsx      spending-limit and "Recording continued" notices
+  components/DebugLog.tsx     the ?debug=1 event log
   screens/            setup → preflight → recording → speakers → minutes, or
                       setup → upload → confirm → processing → speakers → minutes
 ```
 
+## Tests
+
 ```bash
-npm test         # no credentials needed
+npm test         # no credentials needed: the server suites, then the web tests
 npm run typecheck
 npm run check    # the only thing that talks to Vertex
 ```
 
-Five suites, none of which touch Vertex. `npm test` runs them through
+`npm test` at the repo root runs the server suites, then the web tests. It
+needs Node 22.18 or later (`engines` in `package.json` says so): the web tests
+load the TypeScript in `web/src` with Node's built-in type stripping, which is
+on by default from 22.18.
+
+**The server:** five suites, none of which touch Vertex. They run through
 `server/scripts/test.mjs`, which loads `no-network.mjs` into every process,
 including the smoke test's server, and fails the run if anything tries to
 connect off this machine. It also sets `MINUTES_IGNORE_DOTENV=1`, so neither
@@ -1294,11 +1566,30 @@ connect off this machine. It also sets `MINUTES_IGNORE_DOTENV=1`, so neither
 
 | Suite | What it exercises |
 | --- | --- |
-| `units.mjs` | WAV framing byte by byte, sample-boundary offsets, the chunk ramp, finding speech in the audio and fitting transcript times to it, the Markdown renderer, and the Word document — inflated from the zip and asserted against parsed XML, because grepping compressed bytes proves nothing about what Word opens. |
-| `pipeline.mjs` | The model stubbed out, so everything *downstream* of a Gemini call runs: shifting segment timestamps into meeting time, de-duplicating the overlap seam, carrying speaker labels between segments, rejecting a hallucinated speaker, backfilling the minutes header, raising a review flag for every unnamed voice, unowned action and unclear vote, choosing the voice samples, merged and non-participant voices reaching the minutes prompt and the attendance lists, and a long recording transcribed in pieces, resumed and tried again. |
-| `spend.mjs` | Spending limits, settlement, the monthly record (with conflicts and storage failures forced), automatic resume and Try again, deleting a meeting (the marker in the bucket, a failed delete, and work still running when the delete lands), with the model call stubbed and any connection off this machine refused. |
+| `units.mjs` | WAV framing byte by byte, sample-boundary offsets, the chunk ramp, finding speech in the audio and fitting transcript times to it, pause reasons and the wording and placing of gap rows, the Markdown renderer, and the Word document — inflated from the zip and asserted against parsed XML, because grepping compressed bytes proves nothing about what Word opens. |
+| `pipeline.mjs` | The model stubbed out, so everything *downstream* of a Gemini call runs: shifting segment timestamps into meeting time, de-duplicating the overlap seam, carrying speaker labels between segments, rejecting a hallucinated speaker, backfilling the minutes header, raising a review flag for every unnamed voice, unowned action and unclear vote, choosing the voice samples, merged and non-participant voices reaching the minutes prompt and the attendance lists, a gap line at each pause in the minutes prompt, and a long recording transcribed in pieces, resumed and tried again. |
+| `spend.mjs` | Spending limits, settlement, the monthly record (with conflicts and storage failures forced), automatic resume and Try again, deleting a meeting (the marker in the bucket, a failed delete, and work still running when the delete lands), live text through an hour-long outage (the audio held, the waiting chunk replaced and reported as a `live_gap`, two attempts, nothing retried after the socket closes), and a roll call that ends during a pause, with the model call stubbed and any connection off this machine refused. |
 | `upload.mjs` | Use a recording and the `.env` loading: every upload route, the conversion, the read-through, resume and Try again, the stop at Who was speaking?, the rules for confirming speakers and the abandoned-upload sweep, with small fake `ffprobe` and `ffmpeg` programs, so neither needs to be installed. A last part runs the real programs over files they make themselves, when they are installed. |
-| `smoke.mjs` | A real server, real HTTP, a real websocket carrying real synthetic PCM. Audio lands on disk to the byte, roll call / pause / resume move the state machine correctly, clips extract at the right offsets, traversal is refused. |
+| `smoke.mjs` | A real server, real HTTP, a real websocket carrying real synthetic PCM. Audio lands on disk to the byte, roll call / pause / resume move the state machine correctly (reasons, repeats, a pause reported with the resume, ids, merging, the 200 cap, old `meta.json` files), `transcript.txt` has its gap rows, clips extract at the right offsets, traversal is refused. |
+
+**The web:** `web/scripts/*.test.mjs`, run by Node's own test runner on plain
+Node, with fake browser objects: no browser, no server and no request.
+
+| File | What it exercises |
+| --- | --- |
+| `recorder-interruptions.test.mjs` | The real `web/src/lib/recorder.ts`: a track that mutes, unmutes or ends, an audio context that changes state, a page that goes hidden, the watchdog, and that audio captured before an interruption is passed on and nothing after it until recording continues. |
+| `pauseController.test.mjs` | Pausing and continuing: the button and each reason, which keep the microphone, retries of the pause request, Continue during each stage of it, carrying on by itself, the roll call, and ending the meeting while paused. |
+| `gaps.test.mjs` | Merging `live_gap` events, the wording of gap lines, and where each one goes in the live feed and the transcript. |
+| `gaps-parity.test.mjs` | The web's gap rows against the server's (`server/src/pauses.ts`), for the same pauses: same words, same places. |
+| `pauses.test.mjs` | The clock from the audio captured, the paused screen's words, pause ids and the `?debug=1` log. |
+| `wakeLock.test.mjs` | The wake lock: the warning follows the lock really held, and a refused lock is asked for again. |
+
+Only the web tests:
+
+```bash
+npm -w web run test                          # all of them
+node --test web/scripts/gaps.test.mjs        # one file, from the repo root
+```
 
 **What none of them can tell you** is whether the prompts work — whether Gemini
 keeps Cantonese in 口語, holds speaker labels across two hours, or resists

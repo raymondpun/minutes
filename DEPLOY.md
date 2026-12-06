@@ -430,7 +430,12 @@ Running from the home screen stops browser chrome stealing taps mid-meeting.
 
 **iPhone, before a long meeting:** Settings → Display & Brightness → Auto-Lock →
 Never. The app takes a wake lock where Safari supports it, but if the screen
-locks, iOS suspends the audio context and recording stops.
+locks, capture can stop until you come back to the page, and nothing said
+meanwhile is recorded. The app then pauses and marks the gap.
+
+**Any phone:** turn on Do Not Disturb or a Focus mode. A call takes the
+microphone in the same way. See
+[When a call takes the microphone](README.md#when-a-call-takes-the-microphone).
 
 **First meeting — use a low-stakes one:**
 
@@ -477,6 +482,9 @@ export GCS_BUCKET=ray-minutes-app-recordings
 ./deploy.sh ray-minutes-app europe-west1
 ```
 
+`./deploy.sh` makes the service public again: run the `remove-iam-policy-binding`
+command it prints at the end ([Locking it down](#locking-it-down)).
+
 ---
 
 # Environment variables
@@ -487,9 +495,9 @@ export GCS_BUCKET=ray-minutes-app-recordings
 set them on the service yourself.
 
 > **`deploy.sh` removes anything else.** It does not pass `MODEL_*`,
-> `SPEND_LIMIT_*`, `RUN_*`, `UPLOAD_*`, `FFMPEG_*`, `LIVE_*`,
-> `DIGEST_INTERVAL_SECONDS`, `ROLL_CALL_MAX_SECONDS` or
-> `TRANSCRIBE_PIECE_SECONDS`, and its `--set-env-vars` replaces all existing env
+> `SPEND_LIMIT_*`, `RUN_*`, `UPLOAD_*`, `FFMPEG_*`, `FFPROBE_PATH`, `LIVE_*`,
+> `DIGEST_INTERVAL_SECONDS`, `ROLL_CALL_MAX_SECONDS`,
+> `TRANSCRIBE_PIECE_SECONDS` or `CORS_ORIGINS`, and its `--set-env-vars` replaces all existing env
 > vars. Any you set by hand are gone after the next `./deploy.sh` and have to be
 > set again; until then the defaults below apply. Its location comes from
 > `VERTEX_LOCATION`, `global` if unset. The GitHub Actions deploy and a plain
@@ -522,6 +530,7 @@ set them on the service yourself.
 | `UPLOAD_ABANDON_HOURS` | `24` | Hours an upload may sit untouched before the sweep clears its files, at start-up and hourly. `0` = never. Unreadable or negative = `24` |
 | `FFMPEG_MEMORY_LIMIT_MB` | `1024` | Memory `ffmpeg` and `ffprobe` may reserve, through `prlimit`. `0` = no cap |
 | `FFMPEG_PATH` / `FFPROBE_PATH` | `ffmpeg` / `ffprobe` | The programs that check and convert an uploaded recording. The image has both |
+| `CORS_ORIGINS` | *unset* | Comma-separated origins allowed to call the API from another origin. Leave it unset on Cloud Run: the server serves the web app itself, from the same origin |
 
 An empty or unreadable `SPEND_LIMIT_*` value means the default, not "no limit".
 What the limits count and what happens when one is reached:
