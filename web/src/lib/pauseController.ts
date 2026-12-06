@@ -145,6 +145,8 @@ export function createPauseController<U extends UplinkLike, R extends RecorderLi
   let pendingInterruption: PauseReason | null = null;
   /** The pause in progress (stopping the mic, draining, telling the server). */
   let pauseTask: Promise<void> | null = null;
+  /** The resume in progress, which a pause landing late waits for. */
+  let resumeTask: Promise<void> | null = null;
   /** Bumped when the person acts, which stops the pause request being retried. */
   let pauseToken = 0;
   /** Ends the wait between pause request attempts early. */
@@ -204,18 +206,26 @@ export function createPauseController<U extends UplinkLike, R extends RecorderLi
    * until the person acts (Continue, Resume, End meeting). The request is safe
    * to repeat. A refusal (4xx) is not retried: the meeting is not in a state
    * that can pause, and saying so beats trying forever.
+   *
+   * `token` is taken when the pause began, so the person acting during the
+   * drain also stops the retries. The first attempt is still sent: the pause
+   * is part of the record, and a resume after it is ordered behind it below.
    */
-  const tellServerPaused = async (id: string, reason: PauseReason) => {
-    const token = ++pauseToken;
+  const tellServerPaused = async (id: string, reason: PauseReason, token: number) => {
     let wait = 1_000;
     for (;;) {
       deps.log(`pause request (${reason})`);
       try {
         await deps.pauseMeeting(id, reason);
         if (token !== pauseToken) {
-          // Recording continued while this was in flight: the server must not
-          // stay paused behind a screen that says recording.
-          if (phase !== 'paused') void deps.resumeMeeting(id).catch(() => {});
+          // Recording continued, or is continuing, while this was in flight:
+          // the server must not stay paused behind a screen that says
+          // recording. A resume still going may have reached the server
+          // before this pause did, so wait for it, then go by the screen.
+          const after = resumeTask ?? Promise.resolve();
+          void after.then(() => {
+            if (phase !== 'paused') void deps.resumeMeeting(id).catch(() => {});
+          });
           return;
         }
         deps.log('pause request ok');
@@ -272,6 +282,9 @@ export function createPauseController<U extends UplinkLike, R extends RecorderLi
     }
 
     pausing = true;
+    // From here the person acting (Continue, End meeting) stops the retries,
+    // even while the uplink is still draining.
+    const token = ++pauseToken;
     const task = (async () => {
       const from: ResumeTo = phase === 'roll_call' ? 'roll_call' : 'recording';
       resumeTo = from;
@@ -292,7 +305,7 @@ export function createPauseController<U extends UplinkLike, R extends RecorderLi
       // Let what was captured reach the server before it records where the
       // pause is.
       await deps.uplink()?.drain(5_000);
-      await tellServerPaused(id, reason);
+      await tellServerPaused(id, reason, token);
     })().finally(() => {
       pausing = false;
       if (pauseTask === task) pauseTask = null;
@@ -307,9 +320,17 @@ export function createPauseController<U extends UplinkLike, R extends RecorderLi
    * a new recorder, which asks for the mic again. 'auto' is the cause having
    * cleared by itself: it only ever uses the held mic.
    */
-  const resumeCapture = async (how: 'tap' | 'auto') => {
+  const resumeCapture = (how: 'tap' | 'auto'): Promise<void> => {
     const id = deps.meetingId();
-    if (!id || resuming || phase !== 'paused') return;
+    if (!id || resuming || phase !== 'paused') return Promise.resolve();
+    const task = runResume(id, how).finally(() => {
+      if (resumeTask === task) resumeTask = null;
+    });
+    resumeTask = task;
+    return task;
+  };
+
+  const runResume = async (id: string, how: 'tap' | 'auto') => {
     resuming = true;
     pendingInterruption = null;
     on.onBusy(true);

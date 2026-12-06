@@ -395,6 +395,157 @@ describe('5. the pause request', () => {
   });
 });
 
+describe('5b. Continue during the drain: the server never ends paused while the phone records', () => {
+  /**
+   * The meeting's status on the server, changed when a request is applied
+   * there. `pauses` are the attempts, in order: 'fail', or a deferred that
+   * applies the pause when it is resolved (a slow request).
+   */
+  function withServer(h, pauses) {
+    const server = { status: 'recording' };
+    const drained = deferred();
+    h.uplink = { drain: () => drained.promise };
+    let attempt = 0;
+    h.pauseReply = () => {
+      const plan = pauses[attempt++] ?? 'ok';
+      if (plan === 'fail') return Promise.reject(offline());
+      if (plan === 'ok') {
+        server.status = 'paused';
+        return Promise.resolve({});
+      }
+      return plan.promise.then(() => {
+        server.status = 'paused';
+        return {};
+      });
+    };
+    h.resumeReply = () => {
+      server.status = 'recording';
+      return Promise.resolve({ status: 'recording' });
+    };
+    return { server, drained, attempts: () => attempt };
+  }
+
+  /** Every wait asked for so far, and any it leads to, run out. */
+  async function runOutWaits(h) {
+    for (let i = 0; i < 6; i++) {
+      for (const ms of [1000, 2000, 4000, 8000, 10_000, 5000]) await h.elapse(ms);
+    }
+  }
+
+  test('first attempt fails: no retries, and the server ends recording', async () => {
+    const h = await recording();
+    const { server, drained, attempts } = withServer(h, ['fail']);
+    void h.c.pauseCapture('manual');
+    await flush();
+    const resumed = h.c.resumeCapture('tap');
+    await flush();
+    drained.resolve();
+    await flush();
+    await runOutWaits(h);
+    await resumed;
+    await runOutWaits(h);
+    assert.equal(h.c.phase(), 'recording');
+    assert.equal(attempts(), 1);
+    assert.equal(server.status, 'recording');
+  });
+
+  test('first attempt succeeds: the pause is still sent, and the resume follows it', async () => {
+    const h = await recording();
+    const { server, drained } = withServer(h, ['ok']);
+    void h.c.pauseCapture('manual');
+    await flush();
+    const resumed = h.c.resumeCapture('tap');
+    await flush();
+    drained.resolve();
+    await resumed;
+    assert.deepEqual(h.calls.filter((c) => c === 'pause manual' || c === 'resume'), ['pause manual', 'resume']);
+    assert.equal(server.status, 'recording');
+  });
+
+  test('first attempt slower than the 5 s Continue waits: a resume follows it when it lands', async () => {
+    const h = await recording();
+    const slow = deferred();
+    const { server, drained } = withServer(h, [slow]);
+    void h.c.pauseCapture('manual');
+    await flush();
+    const resumed = h.c.resumeCapture('tap');
+    await flush();
+    drained.resolve();
+    await flush();
+    await h.elapse(5000);
+    await resumed;
+    assert.equal(h.c.phase(), 'recording');
+    slow.resolve();
+    await flush();
+    assert.equal(server.status, 'recording');
+  });
+
+  test('a slow pause that lands during the resume, after the resume was applied: resumed again once it is done', async () => {
+    const h = await recording();
+    const slow = deferred();
+    const { server, drained } = withServer(h, [slow]);
+    // The resume is applied at the server at once, but its answer is slow.
+    const answer = deferred();
+    h.resumeReply = () => {
+      server.status = 'recording';
+      return answer.promise;
+    };
+    void h.c.pauseCapture('manual');
+    await flush();
+    const resumed = h.c.resumeCapture('tap');
+    await flush();
+    drained.resolve();
+    await flush();
+    await h.elapse(5000);
+    // The pause overtaken in transit lands now, while the phone is still resuming.
+    slow.resolve();
+    await flush();
+    assert.equal(server.status, 'paused');
+    answer.resolve({ status: 'recording' });
+    await resumed;
+    await flush();
+    assert.equal(h.c.phase(), 'recording');
+    assert.equal(server.status, 'recording');
+  });
+
+  test('a slow pause that lands while a failed resume leaves the phone paused: no resume', async () => {
+    const h = await recording();
+    const slow = deferred();
+    const { server, drained } = withServer(h, [slow]);
+    const answer = deferred();
+    h.resumeReply = () => answer.promise;
+    void h.c.pauseCapture('manual');
+    await flush();
+    const resumed = h.c.resumeCapture('tap');
+    await flush();
+    drained.resolve();
+    await flush();
+    await h.elapse(5000);
+    slow.resolve();
+    await flush();
+    answer.reject(offline());
+    await resumed;
+    await flush();
+    assert.equal(h.c.phase(), 'paused');
+    assert.equal(server.status, 'paused');
+    assert.equal(h.count('resume'), 1);
+  });
+
+  test('End meeting during the drain: the first attempt is sent, no retries', async () => {
+    const h = await recording();
+    const { drained, attempts } = withServer(h, ['fail']);
+    void h.c.pauseCapture('manual');
+    await flush();
+    const ended = h.c.end();
+    drained.resolve();
+    await flush();
+    await ended;
+    await runOutWaits(h);
+    assert.equal(attempts(), 1);
+    assert.equal(h.count('resume'), 0);
+  });
+});
+
 describe('6. the phase a pause returns to', () => {
   test('a pause during the roll call returns to the roll call', async () => {
     const h = await paused('manual', 'roll_call');
