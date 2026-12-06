@@ -364,7 +364,12 @@ Where it differs from the sections above, this section wins.
 
 ### R7. Clamping a reported pause (code review 2 SF1, security I1)
 - The lower bound is the later of the meeting's `createdAt` and the last entry's `resumedAt`.
-- If neither can be used (missing, unparseable, or later than now), the pause's `pausedAt` is now.
+- If a last entry exists but its `resumedAt` cannot be used, that entry's `pausedAt` takes its place
+  as the bound, when it can be used.
+- A time cannot be used when it is missing, unparseable, or later than now.
+- If no bound at all can be used, the reported entry gets no `pausedAt`, so it reads "Recording
+  paused here". It is not set to now.
+- With a bound, an unparseable reported time is now, and a time after now is now.
 
 ### R8. Folding past the cap (code review 2 suggestion, security I2)
 - When a pause folds into the last entry at a **different** `at` (only possible at the cap), drop

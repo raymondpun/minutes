@@ -1024,7 +1024,8 @@ console.log('\n10. Gaps where the recording was paused (#27)');
   }
 
   // R7: the lower bound is the later of the meeting's creation and the last
-  // entry's resume; with neither usable, the pause is now.
+  // entry's resume (or, with no usable resume, the time it paused at); with
+  // no bound usable, the reported pause has no pausedAt.
   {
     const now = new Date('2026-12-06T02:00:00.000Z');
     const created = '2026-12-06T01:00:00.000Z';
@@ -1041,22 +1042,35 @@ console.log('\n10. Gaps where the recording was paused (#27)');
       at('2026-12-06T01:50:00Z', { createdAt: created, pauses: [resumedEntry] }) === '2026-12-06T01:50:00.000Z',
     );
     check(
-      'only the last entry\'s resume counts, not an earlier one (R7)',
-      at('2026-12-06T01:20:00Z', { createdAt: created, pauses: [resumedEntry, { at: 20, pausedAt: '2026-12-06T01:45:00.000Z' }] }) ===
-        '2026-12-06T01:20:00.000Z',
-      at('2026-12-06T01:20:00Z', { createdAt: created, pauses: [resumedEntry, { at: 20, pausedAt: '2026-12-06T01:45:00.000Z' }] }),
+      'only the last entry\'s times count, not an earlier one\'s (R7)',
+      at('2026-12-06T01:20:00Z', { createdAt: created, pauses: [resumedEntry, { at: 20 }] }) === '2026-12-06T01:20:00.000Z',
+      at('2026-12-06T01:20:00Z', { createdAt: created, pauses: [resumedEntry, { at: 20 }] }),
     );
     check(
       'a creation later than the last resume is the bound: the later of the two wins (R7)',
       at('2026-12-06T01:20:00Z', { createdAt: '2026-12-06T01:45:00.000Z', pauses: [resumedEntry] }) === '2026-12-06T01:45:00.000Z',
     );
     const unusable = [undefined, '', 'garbage', '2099-01-01T00:00:00.000Z', 1_765_000_000_000];
+    const lastPaused = resumedEntry.pausedAt;
     check(
-      'a last resume that is missing, unreadable or after now is not used: creation is the bound (R7)',
+      'a last resume that is missing, unreadable or after now is not used: the time that entry paused at is the bound (R7)',
       unusable.every(
-        (resumedAt) => at('2020-01-01T00:00:00Z', { createdAt: created, pauses: [{ ...resumedEntry, resumedAt }] }) === created,
+        (resumedAt) => at('2020-01-01T00:00:00Z', { createdAt: created, pauses: [{ ...resumedEntry, resumedAt }] }) === lastPaused,
       ),
       unusable.map((resumedAt) => at('2020-01-01T00:00:00Z', { createdAt: created, pauses: [{ ...resumedEntry, resumedAt }] })).join(' '),
+    );
+    check(
+      'that entry\'s pause time is still only a lower bound: a later phone time is kept, and a creation later than it wins (R7)',
+      at('2026-12-06T01:50:00Z', { createdAt: created, pauses: [{ ...resumedEntry, resumedAt: undefined }] }) === '2026-12-06T01:50:00.000Z' &&
+        at('2020-01-01T00:00:00Z', { createdAt: '2026-12-06T01:38:00.000Z', pauses: [{ ...resumedEntry, resumedAt: 'garbage' }] }) ===
+          '2026-12-06T01:38:00.000Z',
+    );
+    check(
+      'a last entry with neither time usable leaves creation as the bound (R7)',
+      unusable.every(
+        (t) => at('2020-01-01T00:00:00Z', { createdAt: created, pauses: [{ ...resumedEntry, resumedAt: t, pausedAt: t }] }) === created,
+      ),
+      unusable.map((t) => at('2020-01-01T00:00:00Z', { createdAt: created, pauses: [{ ...resumedEntry, resumedAt: t, pausedAt: t }] })).join(' '),
     );
     check(
       'a creation that is missing, unreadable or after now is not used: the last resume is the bound (R7)',
@@ -1069,17 +1083,30 @@ console.log('\n10. Gaps where the recording was paused (#27)');
       {},
       { createdAt: undefined, pauses: [] },
       { createdAt: 'garbage', pauses: [{ at: 1 }] },
-      { createdAt: '2099-01-01T00:00:00.000Z', pauses: [{ ...resumedEntry, resumedAt: '2099-01-01T00:00:00.000Z' }] },
+      { createdAt: 'garbage', pauses: [null] },
+      {
+        createdAt: '2099-01-01T00:00:00.000Z',
+        pauses: [{ ...resumedEntry, pausedAt: '2099-01-01T00:00:00.000Z', resumedAt: '2099-01-01T00:00:00.000Z' }],
+      },
+      { createdAt: 1_765_000_000_000, pauses: [{ ...resumedEntry, pausedAt: 'garbage', resumedAt: undefined }] },
       { createdAt: '', pauses: 'not a list' },
     ];
+    const sent = ['2020-01-01T00:00:00Z', '2026-12-06T01:59:00Z', 'not a date', undefined];
     check(
-      'with neither bound usable, the pause is now, whatever the phone sent (R7)',
-      neither.every(
-        (meta) =>
-          at('2020-01-01T00:00:00Z', meta) === now.toISOString() &&
-          at('2026-12-06T01:59:00Z', meta) === now.toISOString(),
+      'with no bound usable, the reported pause has no pausedAt, whatever the phone sent: not now (R7)',
+      neither.every((meta) =>
+        sent.every((pausedAt) => {
+          const r = reportedPause({ reason: 'muted', pausedAt, pauseId: 'NoBound_00000001' }, meta, now);
+          return r !== null && !('pausedAt' in r) && r.reason === 'muted' && r.id === 'NoBound_00000001';
+        }),
       ),
-      neither.map((meta) => at('2020-01-01T00:00:00Z', meta)).join(' '),
+      neither.map((meta) => JSON.stringify(reportedPause({ reason: 'muted', pausedAt: '2020-01-01T00:00:00Z' }, meta, now))).join(' '),
+    );
+    const unbounded = { at: 30, ...reportedPause({ reason: 'muted', pausedAt: '2026-12-06T01:59:00Z' }, {}, now), resumedAt: now.toISOString() };
+    check(
+      'and stored with its resume, it reads "Recording paused here" and drafts with no length (R7)',
+      gapRow(unbounded) === 'Recording paused here' && !/minute/.test(gapPromptLine(unbounded)),
+      `${gapRow(unbounded)} / ${gapPromptLine(unbounded)}`,
     );
     check(
       'a time after now is still now, with both bounds in place (R7)',

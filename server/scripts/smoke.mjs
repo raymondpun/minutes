@@ -639,6 +639,65 @@ try {
     await fetch(`${BASE}/api/meetings/${CAP}`, { method: 'DELETE' });
   }
 
+  // R7 when the last entry has no usable resume: the time it paused at is the
+  // bound; with no bound at all, the reported pause has no pausedAt. Written
+  // to disk, since the server always stamps both times itself.
+  {
+    const seed = (id, createdAt, pauses) => {
+      fs.mkdirSync(path.join(DATA, 'meetings', id), { recursive: true });
+      fs.writeFileSync(
+        path.join(DATA, 'meetings', id, 'meta.json'),
+        JSON.stringify({
+          id, title: 'Bounds', body: '', location: '', date: '2026-08-04', status: 'recording',
+          createdAt, startedAt: '08:00', expectedAttendees: [], apologies: [], agenda: [], pauses,
+        }),
+      );
+      fs.writeFileSync(path.join(DATA, 'meetings', id, 'audio.pcm'), Buffer.alloc(5 * 32_000));
+    };
+    const report = async (id, pausedAt) => {
+      const r = await fetch(`${BASE}/api/meetings/${id}/resume`, {
+        method: 'POST',
+        headers: { 'Content-Type': 'application/json' },
+        body: JSON.stringify({ pause: { reason: 'muted', pausedAt } }),
+      });
+      return { status: r.status, meta: await r.json() };
+    };
+
+    const LASTPAUSED = '2026-08-04-lastpaus';
+    seed(LASTPAUSED, '2026-08-04T08:00:00.000Z', [{ at: 1, reason: 'manual', pausedAt: '2026-08-04T09:00:00.000Z', resumeTo: 'recording' }]);
+    const clamped = await report(LASTPAUSED, '2026-08-04T08:30:00Z');
+    check(
+      'a last entry with no resume: a reported time before it paused is clamped to that, not to creation (R7)',
+      clamped.status === 200 && clamped.meta.pauses.length === 2 && clamped.meta.pauses[1].at === 5 &&
+        clamped.meta.pauses[1].pausedAt === '2026-08-04T09:00:00.000Z',
+      `${clamped.status} ${JSON.stringify(clamped.meta.pauses?.at(-1))}`,
+    );
+    await fetch(`${BASE}/api/meetings/${LASTPAUSED}`, { method: 'DELETE' });
+
+    const NOBOUND = '2026-08-04-nobound1';
+    // Created "after now" (a bad clock), and a last entry with no times, as a
+    // fold past the cap leaves it.
+    seed(NOBOUND, '2099-01-01T00:00:00.000Z', [{ at: 1, reason: 'manual', resumeTo: 'recording' }]);
+    const r0 = Date.now();
+    const unbounded = await report(NOBOUND, '2026-08-04T08:30:00Z');
+    const r1 = Date.now();
+    const added = unbounded.meta.pauses?.at(-1);
+    const noBoundTxt = (await (await fetch(`${BASE}/api/meetings/${NOBOUND}/transcript.txt`)).text()).replace(/^﻿/, '').split('\n');
+    check(
+      'with no bound usable, the reported pause is stored with no pausedAt, not now, and reads "Recording paused here" (R7)',
+      unbounded.status === 200 &&
+        unbounded.meta.status === 'recording' &&
+        unbounded.meta.pauses.length === 2 &&
+        added.at === 5 &&
+        added.reason === 'muted' &&
+        !('pausedAt' in added) &&
+        Date.parse(added.resumedAt) >= r0 - 5 && Date.parse(added.resumedAt) <= r1 + 5 &&
+        noBoundTxt.at(-1) === '[00:05] Recording paused here',
+      `${unbounded.status} ${JSON.stringify(added)} ${JSON.stringify(noBoundTxt)}`,
+    );
+    await fetch(`${BASE}/api/meetings/${NOBOUND}`, { method: 'DELETE' });
+  }
+
   const rcGone = await fetch(`${BASE}/api/meetings/${rc.id}`, { method: 'DELETE' });
   check('(the roll-call meeting is deleted)', rcGone.ok, `${rcGone.status}`);
 

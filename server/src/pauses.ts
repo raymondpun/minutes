@@ -137,17 +137,20 @@ export function withPause(pauses: Pause[] | undefined, entry: Pause): Pause[] {
  * The time comes from the phone's clock, so it is kept within what the
  * server knows: not after now, and not before the later of the meeting's
  * creation and the last pause's resume, since this pause began after both.
- * A bound that is missing, unreadable or later than now is not used; with
- * neither usable there is nothing to hold the phone's time to, and the pause
- * is put at now. An unreadable time is now too. It is stored as the server's
- * own ISO string, never as the text that came in. Null when there is no pause
- * object.
+ * When the last pause has no usable resume, the time it paused at is the
+ * bound instead: this pause still began after that. A time that is missing,
+ * unreadable or later than now is not used as a bound. With no bound at all
+ * there is nothing to hold the phone's time to, so the pause gets no
+ * `pausedAt` and reads "Recording paused here", rather than a length made up
+ * from now. With a bound, an unreadable time is now. It is stored as the
+ * server's own ISO string, never as the text that came in. Null when there is
+ * no pause object.
  */
 export function reportedPause(
   value: unknown,
   meta: Partial<Pick<MeetingMeta, 'createdAt' | 'pauses'>>,
   now: Date,
-): { reason: PauseReason; pausedAt: string; id?: string } | null {
+): { reason: PauseReason; pausedAt?: string; id?: string } | null {
   if (typeof value !== 'object' || value === null || Array.isArray(value)) return null;
   const { reason, pausedAt, pauseId: sentId } = value as { reason?: unknown; pausedAt?: unknown; pauseId?: unknown };
   const id = pauseId(sentId);
@@ -157,14 +160,22 @@ export function reportedPause(
     return Number.isFinite(ms) && ms <= latest ? ms : NaN;
   };
   const lastPause = Array.isArray(meta.pauses) ? meta.pauses.at(-1) : undefined;
-  const bounds = [usable(meta.createdAt), usable(lastPause?.resumedAt)].filter(Number.isFinite);
+  const lastResumed = usable(lastPause?.resumedAt);
+  const lastBound = Number.isFinite(lastResumed) ? lastResumed : usable(lastPause?.pausedAt);
+  const bounds = [usable(meta.createdAt), lastBound].filter(Number.isFinite);
   const parsed = typeof pausedAt === 'string' ? Date.parse(pausedAt) : NaN;
   const at =
-    bounds.length === 0 || !Number.isFinite(parsed)
-      ? latest
-      : Math.max(Math.min(parsed, latest), ...bounds);
+    bounds.length === 0
+      ? undefined
+      : !Number.isFinite(parsed)
+        ? latest
+        : Math.max(Math.min(parsed, latest), ...bounds);
   // Absent rather than undefined when there is none, as on an old client's pause.
-  return { reason: pauseReason(reason), pausedAt: new Date(at).toISOString(), ...(id ? { id } : {}) };
+  return {
+    reason: pauseReason(reason),
+    ...(at === undefined ? {} : { pausedAt: new Date(at).toISOString() }),
+    ...(id ? { id } : {}),
+  };
 }
 
 /** Why nothing was recorded, in words, for a pause stored with `reason`. */

@@ -336,7 +336,9 @@ app.post(
         const pause: Pause = {
           at: await store.recordedSeconds(id),
           reason: missed.reason,
-          pausedAt: missed.pausedAt,
+          // None when nothing bounds the phone's time (reportedPause): the row
+          // then reads "Recording paused here".
+          ...(missed.pausedAt ? { pausedAt: missed.pausedAt } : {}),
           resumedAt: now.toISOString(),
           resumeTo: meta.status,
           ...(missed.id ? { id: missed.id } : {}),
