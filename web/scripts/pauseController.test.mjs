@@ -63,6 +63,8 @@ function harness() {
     pauseReply: () => Promise.resolve({}),
     /** What the next resume request answers. No status: the controller's memory decides. */
     resumeReply: () => Promise.resolve({}),
+    /** The `pause` each resume request carried, in order (undefined: none). */
+    resumeBodies: [],
     /** Set to make the next startRecorder fail. */
     startError: null,
     /** Most recorders running at once. */
@@ -108,9 +110,10 @@ function harness() {
       calls.push(`pause ${reason}`);
       return h.pauseReply();
     },
-    resumeMeeting: () => {
+    resumeMeeting: (id, pause) => {
       calls.push('resume');
-      return h.resumeReply();
+      h.resumeBodies.push(pause);
+      return h.resumeReply(pause);
     },
     startRecorder: async (gen, uplink, deviceId) => {
       calls.push(`start ${recorders.length + 1}`);
@@ -338,17 +341,21 @@ describe('5. the pause request', () => {
     assert.equal(h.count('pause'), 2);
   });
 
-  test('Continue recording stops the retries', async () => {
+  test('Continue recording stops the retries, and the resume carries the pause', async () => {
     const h = await recording();
+    h.now = T0 + 60_000;
     h.pauseReply = () => Promise.reject(offline());
     void h.c.pauseCapture('manual');
     await flush();
     assert.equal(h.count('pause'), 1);
+    // The pause's own time is sent, not the time of the tap.
+    h.now = T0 + 300_000;
     await h.c.resumeCapture('tap');
     await h.elapse(1000);
     await h.elapse(2000);
     assert.equal(h.count('pause'), 1);
     assert.equal(h.c.phase(), 'recording');
+    assert.deepEqual(h.resumeBodies, [{ reason: 'manual', pausedAt: new Date(T0 + 60_000).toISOString() }]);
   });
 
   test('End meeting stops the retries', async () => {
@@ -402,24 +409,35 @@ describe('5b. Continue during the drain: the server never ends paused while the 
    * applies the pause when it is resolved (a slow request).
    */
   function withServer(h, pauses) {
-    const server = { status: 'recording' };
+    /** `pauses`: the entries the server records, as contract R3 has it. */
+    const server = { status: 'recording', pauses: [] };
     const drained = deferred();
     h.uplink = { drain: () => drained.promise };
     let attempt = 0;
+    const pauseThere = () => {
+      if (server.status === 'paused') return;
+      server.status = 'paused';
+      server.pauses.push({ from: 'pause' });
+    };
     h.pauseReply = () => {
       const plan = pauses[attempt++] ?? 'ok';
       if (plan === 'fail') return Promise.reject(offline());
       if (plan === 'ok') {
-        server.status = 'paused';
+        pauseThere();
         return Promise.resolve({});
       }
       return plan.promise.then(() => {
-        server.status = 'paused';
+        pauseThere();
         return {};
       });
     };
-    h.resumeReply = () => {
+    /** The resume as the server applies it: a pause it never heard is recorded from the body. */
+    server.resume = (pause) => {
+      if (server.status !== 'paused' && pause) server.pauses.push({ from: 'resume', ...pause });
       server.status = 'recording';
+    };
+    h.resumeReply = (pause) => {
+      server.resume(pause);
       return Promise.resolve({ status: 'recording' });
     };
     return { server, drained, attempts: () => attempt };
@@ -432,7 +450,7 @@ describe('5b. Continue during the drain: the server never ends paused while the 
     }
   }
 
-  test('first attempt fails: no retries, and the server ends recording', async () => {
+  test('first attempt fails: no retries, the server ends recording, and the resume carries the pause', async () => {
     const h = await recording();
     const { server, drained, attempts } = withServer(h, ['fail']);
     void h.c.pauseCapture('manual');
@@ -447,9 +465,11 @@ describe('5b. Continue during the drain: the server never ends paused while the 
     assert.equal(h.c.phase(), 'recording');
     assert.equal(attempts(), 1);
     assert.equal(server.status, 'recording');
+    // The gap is kept: the server recorded it from the resume.
+    assert.deepEqual(server.pauses, [{ from: 'resume', reason: 'manual', pausedAt: new Date(T0).toISOString() }]);
   });
 
-  test('first attempt succeeds: the pause is still sent, and the resume follows it', async () => {
+  test('first attempt succeeds: the pause is still sent, and the resume follows it without it', async () => {
     const h = await recording();
     const { server, drained } = withServer(h, ['ok']);
     void h.c.pauseCapture('manual');
@@ -460,6 +480,8 @@ describe('5b. Continue during the drain: the server never ends paused while the 
     await resumed;
     assert.deepEqual(h.calls.filter((c) => c === 'pause manual' || c === 'resume'), ['pause manual', 'resume']);
     assert.equal(server.status, 'recording');
+    assert.deepEqual(h.resumeBodies, [undefined]);
+    assert.deepEqual(server.pauses, [{ from: 'pause' }]);
   });
 
   test('first attempt slower than the 5 s Continue waits: a resume follows it when it lands', async () => {
@@ -546,6 +568,79 @@ describe('5b. Continue during the drain: the server never ends paused while the 
   });
 });
 
+describe('5c. a pause no request got through for is sent with the resume (contract R3)', () => {
+  test('a refused pause: the resume carries it', async () => {
+    const h = await recording();
+    h.now = T0 + 30_000;
+    h.pauseReply = () => Promise.reject(refused(409));
+    await h.c.pauseCapture('muted');
+    h.now = T0 + 90_000;
+    await h.c.resumeCapture('tap');
+    assert.deepEqual(h.resumeBodies, [{ reason: 'muted', pausedAt: new Date(T0 + 30_000).toISOString() }]);
+    assert.equal(h.c.phase(), 'recording');
+  });
+
+  test('a pause that got through on a retry: the resume does not carry it', async () => {
+    const h = await recording();
+    let first = true;
+    h.pauseReply = () => (first ? ((first = false), Promise.reject(offline())) : Promise.resolve({}));
+    const done = h.c.pauseCapture('manual');
+    await flush();
+    await h.elapse(1000);
+    await done;
+    assert.equal(h.count('pause'), 2);
+    await h.c.resumeCapture('tap');
+    assert.deepEqual(h.resumeBodies, [undefined]);
+  });
+
+  test('a resume that fails carries it again on the next tap', async () => {
+    const h = await recording();
+    h.pauseReply = () => Promise.reject(refused(409));
+    await h.c.pauseCapture('manual');
+    h.resumeReply = () => Promise.reject(offline());
+    await h.c.resumeCapture('tap');
+    assert.equal(h.c.phase(), 'paused');
+    h.resumeReply = () => Promise.resolve({});
+    await h.c.resumeCapture('tap');
+    const pause = { reason: 'manual', pausedAt: new Date(T0).toISOString() };
+    assert.deepEqual(h.resumeBodies, [pause, pause]);
+    assert.equal(h.c.phase(), 'recording');
+  });
+
+  test('carrying on by itself after a refused pause carries it too', async () => {
+    const h = await recording();
+    h.pauseReply = () => Promise.reject(refused(409));
+    await h.c.pauseCapture('muted');
+    h.c.restored(1);
+    await flush();
+    assert.deepEqual(h.calls.filter((c) => c === 'resume'), ['resume']);
+    assert.deepEqual(h.resumeBodies, [{ reason: 'muted', pausedAt: new Date(T0).toISOString() }]);
+  });
+
+  test('only the pause being ended: the next one, heard, is not carried', async () => {
+    const h = await recording();
+    h.pauseReply = () => Promise.reject(refused(409));
+    await h.c.pauseCapture('manual');
+    await h.c.resumeCapture('tap');
+    h.pauseReply = () => Promise.resolve({});
+    h.now = T0 + 60_000;
+    await h.c.pauseCapture('manual');
+    await h.c.resumeCapture('tap');
+    assert.deepEqual(h.resumeBodies, [{ reason: 'manual', pausedAt: new Date(T0).toISOString() }, undefined]);
+  });
+
+  test('it carries the reason the pause began with, as the pause request did', async () => {
+    const h = await recording();
+    h.pauseReply = () => Promise.reject(refused(409));
+    await h.c.pauseCapture('muted');
+    h.c.interrupted(1, 'ended');
+    await flush();
+    assert.equal(h.c.pauseState().reason, 'ended');
+    await h.c.resumeCapture('tap');
+    assert.deepEqual(h.resumeBodies, [{ reason: 'muted', pausedAt: new Date(T0).toISOString() }]);
+  });
+});
+
 describe('6. the phase a pause returns to', () => {
   test('a pause during the roll call returns to the roll call', async () => {
     const h = await paused('manual', 'roll_call');
@@ -589,6 +684,54 @@ describe('6. the phase a pause returns to', () => {
   test('an answer that is neither leaves the memory to decide', async () => {
     const h = await paused('manual', 'roll_call');
     h.resumeReply = () => Promise.resolve({ status: 'paused' });
+    await h.c.resumeCapture('tap');
+    assert.equal(h.c.phase(), 'roll_call');
+  });
+
+  // R5: the server answers the resume with 'roll_call', and its live socket
+  // says the roll call ended before that answer is read.
+  test('the roll call ending while the resume is in flight: applied once the phase is set', async () => {
+    const h = await paused('manual', 'roll_call');
+    const answer = deferred();
+    h.resumeReply = () => answer.promise;
+    const resumed = h.c.resumeCapture('tap');
+    await flush();
+    assert.equal(h.count('resume'), 1);
+    h.c.rollCallEnded();
+    assert.equal(h.c.phase(), 'paused');
+    answer.resolve({ status: 'roll_call' });
+    await resumed;
+    assert.equal(h.c.phase(), 'recording');
+    assert.equal(h.events.phase.at(-1), 'recording');
+  });
+
+  test('the roll call ending while a resume is in flight that fails: the next resume goes to recording', async () => {
+    const h = await paused('manual', 'roll_call');
+    const answer = deferred();
+    h.resumeReply = () => answer.promise;
+    const resumed = h.c.resumeCapture('tap');
+    await flush();
+    h.c.rollCallEnded();
+    answer.reject(offline());
+    await resumed;
+    assert.equal(h.c.phase(), 'paused');
+    h.resumeReply = () => Promise.resolve({});
+    await h.c.resumeCapture('tap');
+    assert.equal(h.c.phase(), 'recording');
+  });
+
+  test('a roll call that ended during an earlier resume does not end a later one', async () => {
+    const h = await paused('manual', 'roll_call');
+    const answer = deferred();
+    h.resumeReply = () => answer.promise;
+    const resumed = h.c.resumeCapture('tap');
+    await flush();
+    h.c.rollCallEnded();
+    answer.reject(offline());
+    await resumed;
+    // The meeting goes back to the roll call by the server's word (a new
+    // roll call, say): nothing left over moves it on.
+    h.resumeReply = () => Promise.resolve({ status: 'roll_call' });
     await h.c.resumeCapture('tap');
     assert.equal(h.c.phase(), 'roll_call');
   });

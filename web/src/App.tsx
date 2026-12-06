@@ -180,7 +180,7 @@ export default function App() {
       {
         meetingId: () => meetingIdRef.current,
         pauseMeeting: (id, reason) => api.pauseMeeting(id, reason),
-        resumeMeeting: (id) => api.resumeMeeting(id),
+        resumeMeeting: (id, pause) => api.resumeMeeting(id, pause),
         startRecorder: (gen, uplink, deviceId) =>
           startRecorder(recorderCallbacks(uplink, gen), deviceId),
         uplink: () => uplinkRef.current,

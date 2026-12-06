@@ -20,6 +20,16 @@ import type { Phase } from '../screens/Recording.tsx';
 /** The phase a pause returns to. */
 export type ResumeTo = 'recording' | 'roll_call';
 
+/**
+ * A pause the server may never have heard about, sent with the resume so the
+ * server can record it (contract revision 2, R3).
+ */
+export interface UnheardPause {
+  reason: PauseReason;
+  /** ISO wall time the pause began, as the phone saw it. */
+  pausedAt: string;
+}
+
 /** The pause in force: why, where in the recording, and since when. */
 export interface PauseState {
   reason: PauseReason;
@@ -49,7 +59,8 @@ export interface PauseControllerDeps<U extends UplinkLike, R extends RecorderLik
   /** The meeting being recorded; null when there is none. */
   meetingId(): string | null;
   pauseMeeting(id: string, reason: PauseReason): Promise<unknown>;
-  resumeMeeting(id: string): Promise<{ status: string }>;
+  /** `pause`: one no pause request got through for, for the server to record. */
+  resumeMeeting(id: string, pause?: UnheardPause): Promise<{ status: string }>;
   /**
    * Start a recorder whose events carry `gen` (to interrupted() and
    * restored()) and whose audio goes to `uplink`.
@@ -121,6 +132,11 @@ export interface PauseController<U extends UplinkLike, R extends RecorderLike> {
   rollCallEnded(): void;
 }
 
+/** The pause as the phone recorded it, and whether a pause request got through. */
+interface PauseRecord extends UnheardPause {
+  heard: boolean;
+}
+
 /** How long a stop or Continue waits for a pause in progress. */
 export const SETTLE_MS = 5_000;
 /** The longest wait between pause request attempts. */
@@ -151,6 +167,10 @@ export function createPauseController<U extends UplinkLike, R extends RecorderLi
   let pauseToken = 0;
   /** Ends the wait between pause request attempts early. */
   let wakePauseRetry: (() => void) | null = null;
+  /** The latest pause, as the phone recorded it. */
+  let record: PauseRecord | null = null;
+  /** The server ended the roll call while a resume was in flight. */
+  let rollCallEndedWhileResuming = false;
 
   const setPhase = (next: Phase) => {
     phase = next;
@@ -211,12 +231,14 @@ export function createPauseController<U extends UplinkLike, R extends RecorderLi
    * drain also stops the retries. The first attempt is still sent: the pause
    * is part of the record, and a resume after it is ordered behind it below.
    */
-  const tellServerPaused = async (id: string, reason: PauseReason, token: number) => {
+  const tellServerPaused = async (entry: PauseRecord, id: string, token: number) => {
+    const { reason } = entry;
     let wait = 1_000;
     for (;;) {
       deps.log(`pause request (${reason})`);
       try {
         await deps.pauseMeeting(id, reason);
+        entry.heard = true;
         if (token !== pauseToken) {
           // Recording continued, or is continuing, while this was in flight:
           // the server must not stay paused behind a screen that says
@@ -295,8 +317,11 @@ export function createPauseController<U extends UplinkLike, R extends RecorderLi
       // never be left in.
       const at = secondsFromBytes(deps.bytesCaptured());
       const since = deps.now();
+      const pausedAt = new Date(since).toISOString();
+      const entry: PauseRecord = { reason, pausedAt, heard: false };
+      record = entry;
       setPause({ reason, at, since, retrying: false });
-      setGaps([...gaps, { at, reason, pausedAt: new Date(since).toISOString(), resumeTo: from }]);
+      setGaps([...gaps, { at, reason, pausedAt, resumeTo: from }]);
       on.onContinued(null);
       setPhase('paused');
       on.onLevel(0);
@@ -305,7 +330,7 @@ export function createPauseController<U extends UplinkLike, R extends RecorderLi
       // Let what was captured reach the server before it records where the
       // pause is.
       await deps.uplink()?.drain(5_000);
-      await tellServerPaused(id, reason, token);
+      await tellServerPaused(entry, id, token);
     })().finally(() => {
       pausing = false;
       if (pauseTask === task) pauseTask = null;
@@ -333,13 +358,15 @@ export function createPauseController<U extends UplinkLike, R extends RecorderLi
   const runResume = async (id: string, how: 'tap' | 'auto') => {
     resuming = true;
     pendingInterruption = null;
+    rollCallEndedWhileResuming = false;
     on.onBusy(true);
     if (how === 'tap') on.onError(null);
     deps.log(how === 'auto' ? 'continue: the cause cleared' : 'continue: tapped');
 
     // The person acting stops the pause request being retried. An automatic
     // continue is not the person acting: captureRestored() has already waited
-    // for the request, so the server hears the pause, then the resume.
+    // for the request, so the server hears the pause, then the resume. If no
+    // attempt got through, the resume carries the pause, so the gap is kept.
     if (how === 'tap') cancelPauseRequest();
     await settlePause();
     const paused = pause;
@@ -373,10 +400,16 @@ export function createPauseController<U extends UplinkLike, R extends RecorderLi
         on.onDeviceLabel(held.deviceLabel);
       }
 
-      deps.log('resume request');
+      // No pause request got through (they failed, were refused, or the tap
+      // stopped them): the server records the pause from this, if it never
+      // paused. One still in flight may land later; the resume that follows
+      // it (tellServerPaused) closes it again.
+      const unheard: UnheardPause | undefined =
+        record && !record.heard ? { reason: record.reason, pausedAt: record.pausedAt } : undefined;
+      deps.log(unheard ? 'resume request, with the pause' : 'resume request');
       let resumedTo: ResumeTo = resumeTo;
       try {
-        const updated = await deps.resumeMeeting(id);
+        const updated = await deps.resumeMeeting(id, unheard);
         // The server's word on the phase wins: the roll call may have ended
         // while paused, and then the meeting resumes to recording.
         if (updated.status === 'roll_call' || updated.status === 'recording') {
@@ -399,6 +432,9 @@ export function createPauseController<U extends UplinkLike, R extends RecorderLi
       if (paused && paused.reason !== 'manual') on.onContinued(continuedText(deps.now() - paused.since));
       setPause(null);
       setPhase(resumedTo);
+      // The roll call ended while the resume was in flight, perhaps after the
+      // server answered that it was still running: it has ended now.
+      if (rollCallEndedWhileResuming && resumedTo === 'roll_call') setPhase('recording');
 
       // Something stopped capture again while it was being restored: acted on
       // below, once this resume is over.
@@ -507,9 +543,12 @@ export function createPauseController<U extends UplinkLike, R extends RecorderLi
     },
     rollCallEnded() {
       // During a pause, the pause now returns to the meeting rather than the
-      // roll call.
-      if (phase === 'paused') resumeTo = 'recording';
-      else setPhase('recording');
+      // roll call. During a resume, the phase it sets may still be the roll
+      // call: the resume moves on to the meeting once it has set it.
+      if (phase === 'paused') {
+        resumeTo = 'recording';
+        if (resuming) rollCallEndedWhileResuming = true;
+      } else setPhase('recording');
     },
   };
 }

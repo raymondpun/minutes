@@ -92,8 +92,16 @@ export const api = {
       body: JSON.stringify({ reason }),
     }),
 
-  resumeMeeting: (id: string) =>
-    request<MeetingMeta>(`/api/meetings/${id}/resume`, { method: 'POST' }),
+  /**
+   * Safe to repeat: an already recording meeting answers with its meta.
+   * `pause` is a pause no pause request got through for: a meeting still
+   * recording on the server records it, so the gap is kept.
+   */
+  resumeMeeting: (id: string, pause?: { reason: PauseReason; pausedAt: string }) =>
+    request<MeetingMeta>(`/api/meetings/${id}/resume`, {
+      method: 'POST',
+      ...(pause ? { body: JSON.stringify({ pause: { reason: pause.reason, pausedAt: pause.pausedAt } }) } : {}),
+    }),
 
   stopMeeting: (id: string) =>
     request<MeetingMeta>(`/api/meetings/${id}/stop`, { method: 'POST' }),
