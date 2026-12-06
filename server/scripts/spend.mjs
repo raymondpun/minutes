@@ -2271,6 +2271,54 @@ try {
     );
     rc2.ws.close();
 
+    // Paused in the roll call, then resumed back to it: the roll call still
+    // ends by itself through the socket, and marks where (#27). The frames
+    // still in flight when the phone paused cross the time limit while the
+    // meeting is paused; that must neither end the roll call then nor stop it
+    // ending after the resume.
+    const RC3 = (await api(base, 'POST', '/api/meetings', { title: 'ws' })).body.id;
+    await api(base, 'POST', `/api/meetings/${RC3}/start`);
+    config.rollCall.maxSeconds = 22;
+    config.spend.meetingUsd = 0;
+    const rc3 = await connect(RC3);
+    await sendSeconds(rc3, 21);
+    const paused3 = await api(base, 'POST', `/api/meetings/${RC3}/pause`, { reason: 'muted' });
+    await sendSeconds(rc3, 2); // 22 and 23 s: over the limit, while paused
+    await sleep(100);
+    const whilePaused = {
+      status: metaOf(RC3).status,
+      rollCallEndedAt: metaOf(RC3).rollCallEndedAt,
+      ended: rc3.events.some((e) => e.type === 'roll_call_ended'),
+    };
+    const resumed3 = await api(base, 'POST', `/api/meetings/${RC3}/resume`);
+    await sendSeconds(rc3, 1); // 24 s, back in the roll call
+    await until(() => metaOf(RC3).status === 'recording' && rc3.events.some((e) => e.type === 'roll_call_ended'));
+    await sleep(100);
+    const endings3 = rc3.events.filter((e) => e.type === 'roll_call_ended');
+    Object.assign(config.rollCall, DEFAULT_ROLL_CALL);
+    resetLimits();
+    check(
+      'paused in the roll call, frames over its time limit do not end it while paused',
+      paused3.body?.status === 'paused' &&
+        paused3.body.pauses.at(-1)?.resumeTo === 'roll_call' &&
+        whilePaused.status === 'paused' &&
+        whilePaused.rollCallEndedAt === undefined &&
+        !whilePaused.ended,
+      JSON.stringify(whilePaused),
+    );
+    check(
+      'resumed to the roll call, it ends by itself at the next frame, once, marking where',
+      resumed3.body?.status === 'roll_call' &&
+        metaOf(RC3).status === 'recording' &&
+        metaOf(RC3).rollCallEndedAt === 24 &&
+        endings3.length === 1 &&
+        endings3[0].at === 24 &&
+        metaOf(RC3).pauses.length === 1,
+      `resumed to ${resumed3.body?.status}; now ${metaOf(RC3).status}, ended at ${metaOf(RC3).rollCallEndedAt}, ` +
+        `${endings3.length} roll_call_ended`,
+    );
+    rc3.ws.close();
+
     // Frames held until after the client has gone.
     const E6 = '2026-12-02-early006';
     const release6 = fifoMeeting(E6);

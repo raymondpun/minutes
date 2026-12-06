@@ -226,6 +226,56 @@ try {
   const rcGone = await fetch(`${BASE}/api/meetings/${rc.id}`, { method: 'DELETE' });
   check('(the roll-call meeting is deleted)', rcGone.ok, `${rcGone.status}`);
 
+  // A meta.json written before pauses had reasons, wall times or resumeTo: a
+  // meeting left paused with `{ at }` alone (#27).
+  const OLD = '2026-08-02-oldpause';
+  fs.mkdirSync(path.join(DATA, 'meetings', OLD), { recursive: true });
+  fs.writeFileSync(
+    path.join(DATA, 'meetings', OLD, 'meta.json'),
+    JSON.stringify({
+      id: OLD, title: 'Old pause', body: '', location: '', date: '2026-08-02', status: 'paused',
+      createdAt: '2026-08-02T09:00:00Z', startedAt: '09:00', expectedAttendees: [], apologies: [], agenda: [],
+      pauses: [{ at: 2 }],
+    }),
+  );
+  fs.writeFileSync(
+    path.join(DATA, 'meetings', OLD, 'transcript.json'),
+    JSON.stringify([
+      { start: 0, end: 2, speaker: 'Speaker 1', text: 'before' },
+      { start: 2, end: 4, speaker: 'Speaker 2', text: 'after' },
+    ]),
+  );
+  const oldGet = await fetch(`${BASE}/api/meetings/${OLD}`);
+  const oldSnap = await oldGet.json();
+  check(
+    'an old meta.json with { at } pauses loads as it is',
+    oldGet.status === 200 && oldSnap.meta?.status === 'paused' && JSON.stringify(oldSnap.meta?.pauses) === '[{"at":2}]',
+    `${oldGet.status} ${JSON.stringify(oldSnap.meta?.pauses)}`,
+  );
+  const oldTxt = await fetch(`${BASE}/api/meetings/${OLD}/transcript.txt`);
+  const oldLines = (await oldTxt.text()).replace(/^﻿/, '').split('\n');
+  check(
+    'its transcript.txt says "Recording paused here" at the pause',
+    oldTxt.status === 200 &&
+      JSON.stringify(oldLines) ===
+        JSON.stringify(['[00:00] Speaker 1: before', '[00:02] Recording paused here', '[00:02] Speaker 2: after']),
+    JSON.stringify(oldLines),
+  );
+  const oldResume = await fetch(`${BASE}/api/meetings/${OLD}/resume`, { method: 'POST' });
+  const oldResumed = await oldResume.json();
+  check(
+    'and resume, with no resumeTo saved, returns to recording and stamps only resumedAt',
+    oldResume.status === 200 &&
+      oldResumed.status === 'recording' &&
+      oldResumed.pauses?.length === 1 &&
+      oldResumed.pauses[0].at === 2 &&
+      !Number.isNaN(Date.parse(oldResumed.pauses[0].resumedAt)) &&
+      Object.keys(oldResumed.pauses[0]).sort().join() === 'at,resumedAt',
+    `${oldResume.status} ${oldResumed.status} ${JSON.stringify(oldResumed.pauses)}`,
+  );
+  const oldGone = await fetch(`${BASE}/api/meetings/${OLD}`, { method: 'DELETE' });
+  check('(the old meeting is deleted)', oldGone.ok, `${oldGone.status}`);
+
   console.log('\n4c. Audio clips for evidence playback');
   const clip = await fetch(`${BASE}/api/meetings/${created.id}/clip?at=2&pad=2`);
   check('clip returns audio', clip.status === 200 && clip.headers.get('content-type') === 'audio/wav', `${clip.status}`);

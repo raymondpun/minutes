@@ -2145,6 +2145,98 @@ try {
       );
     }
   }
+
+  /* ------------------------------------------ pauses in the minutes (#27) --- */
+
+  console.log('\n12. A real draft is told where the recording was paused');
+  {
+    // The server booted once more, without a bucket, and a meeting redrafted
+    // through its route: the prompt is the one runDrafting builds from the
+    // meta.json, transcript and names on disk, as the stubbed model gets it.
+    const R = '2026-08-02-gapdraft';
+    const dir = path.join(DATA, 'meetings', R);
+    const statusOf = () => JSON.parse(fs.readFileSync(path.join(dir, 'meta.json'), 'utf8')).status;
+    const real = { log: console.log, warn: console.warn, error: console.error };
+    config.gcsBucket = undefined;
+    config.port = await new Promise((resolve) => {
+      const probe = net.createServer().listen(0, '127.0.0.1', () => {
+        const { port } = probe.address();
+        probe.close(() => resolve(port));
+      });
+    });
+    const base = `http://127.0.0.1:${config.port}/api/meetings`;
+    let calls = [];
+    let response;
+    let settledAs;
+    console.log = console.warn = console.error = () => {};
+    try {
+      await import('../dist/index.js?boot=gaps');
+      await fetch(base); // answered once the index is restored
+      await new Promise((r) => setTimeout(r, 200)); // the stall scan is not awaited by the list
+
+      fs.mkdirSync(dir, { recursive: true });
+      const write = (name, value) => fs.writeFileSync(path.join(dir, name), JSON.stringify(value));
+      write('meta.json', {
+        id: R, title: 'Board', body: 'Board', location: '', date: '2026-08-02', status: 'complete',
+        createdAt: '2026-08-02T01:00:00Z', expectedAttendees: [], apologies: [], agenda: [],
+        durationSeconds: 900,
+        pauses: [
+          // A call took the microphone for four minutes, 12:40 in.
+          { at: 760, reason: 'muted', pausedAt: '2026-08-02T02:05:10Z', resumedAt: '2026-08-02T02:09:05Z', resumeTo: 'recording' },
+          // An entry from before reasons and wall times were stored.
+          { at: 300 },
+          // Stopped while paused: the end of the recording, not a gap in it.
+          { at: 900, reason: 'manual', pausedAt: '2026-08-02T02:20:00Z', resumeTo: 'recording' },
+        ],
+      });
+      write('transcript.json', [
+        { start: 10, end: 14, speaker: 'Speaker 1', text: 'we open the meeting' },
+        { start: 300, end: 305, speaker: 'Speaker 2', text: 'the budget is late' },
+        { start: 700, end: 705, speaker: 'Speaker 1', text: 'we vote on it now' },
+        { start: 800, end: 805, speaker: 'Speaker 2', text: 'carried' },
+      ]);
+      write('speakers.json', [
+        { speakerId: 'Speaker 1', name: 'Chan Tai Man', role: 'Chair', confidence: 'high', evidence: null, evidenceTime: null, segmentCount: 2 },
+        { speakerId: 'Speaker 2', name: 'Cheryl Lau', role: null, confidence: 'high', evidence: null, evidenceTime: null, segmentCount: 2 },
+      ]);
+
+      calls = stub([{ items: [], flaggedForReview: [], present: [] }]);
+      response = await fetch(`${base}/${R}/minutes/regenerate`, { method: 'POST' });
+      for (let i = 0; i < 150 && !(statusOf() === 'complete' && calls.some((c) => c.meetingId === R)); i++) {
+        await new Promise((r) => setTimeout(r, 20));
+      }
+      settledAs = statusOf();
+    } finally {
+      Object.assign(console, real);
+      blockModelCalls();
+    }
+
+    const drafts = calls.filter((c) => c.meetingId === R && c.label === 'draft-minutes');
+    const prompt = drafts.map((c) => c.parts.map((p) => p.text ?? '').join('')).join('');
+    const transcriptPart = [
+      '[10.0s] Chan Tai Man: we open the meeting',
+      'The recording was paused at 05:00 into the recording. Nothing said then was recorded.',
+      '[300.0s] Cheryl Lau: the budget is late',
+      '[700.0s] Chan Tai Man: we vote on it now',
+      'The recording was paused at 12:40 into the recording for about 4 minutes (the microphone was taken, probably by a call). Nothing said then was recorded.',
+      '[800.0s] Cheryl Lau: carried',
+    ].join('\n');
+    check(
+      'the redraft ran once, through the route, to the end',
+      response?.status === 200 && drafts.length === 1 && settledAs === 'complete',
+      `${response?.status}, ${drafts.length} draft call(s), ${settledAs}`,
+    );
+    check(
+      'the draft-minutes prompt has a line at each pause, where it happened, in plain words',
+      prompt.endsWith(`\nTRANSCRIPT\n${transcriptPart}`),
+      prompt.endsWith(`\nTRANSCRIPT\n${transcriptPart}`) ? '' : prompt.slice(prompt.lastIndexOf('TRANSCRIPT')),
+    );
+    check(
+      'and none for the pause the meeting was stopped in',
+      (prompt.match(/The recording was paused/g) ?? []).length === 2,
+      `${(prompt.match(/The recording was paused/g) ?? []).length} line(s)`,
+    );
+  }
 } catch (err) {
   console.error('\nFATAL', err);
   failures++;

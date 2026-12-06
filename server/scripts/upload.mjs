@@ -1337,6 +1337,51 @@ try {
     check('with a meeting limit out of reach, it is not capped', big.total > share && big.total < 500e9, `${big.total}`);
     resetLimits();
 
+    // Exactly: every live chunk at LIVE_ATTEMPTS (2), every summary at
+    // MAX_ATTEMPTS (4) (#22). One more 20 s chunk adds one live call, and to
+    // every summary one chunk's text at its cap. Measured with one summary and
+    // with two, the two multipliers come apart, with no copy of how the
+    // summary prompt is sized.
+    {
+      const { costNano } = await import('../dist/pricing.js');
+      const { LIVE_TEXT_MAX_BYTES } = await import('../dist/live-session.js');
+      config.spend.meetingUsd = 1_000_000; // never capped here
+      const at = Date.UTC(2026, 5, 1); // more than an hour from any price change
+      const windowWas = config.digestIntervalSeconds;
+      const ceilingFor = (seconds, window) => {
+        config.digestIntervalSeconds = window;
+        try {
+          return liveReplayCeiling(seconds, at);
+        } finally {
+          config.digestIntervalSeconds = windowWas;
+        }
+      };
+      /** One attempt of one 20 s live call, as the ceiling prices it. */
+      const liveCall = ceilingFor(20, 1_000).firstCall;
+      /** One chunk's capped live text, in a summary's price. */
+      const chunkText = costNano(config.models.digest, { text: LIVE_TEXT_MAX_BYTES + 1, audio: 0, output: 0 }, at).nano;
+      // 40 s and 60 s are two and three 20 s chunks (before the ramp to 60 s),
+      // both under a summary's text cap. With a 1,000 s window both have one
+      // summary; with a 35 s window both have two.
+      const step = (window) => ceilingFor(60, window).total - ceilingFor(40, window).total;
+      const summaryAttempts = (step(35) - step(1_000)) / chunkText;
+      const liveAttempts = (step(1_000) - summaryAttempts * chunkText) / liveCall;
+      check(
+        'liveReplayCeiling is exactly live chunks x 2 + summaries x 4',
+        liveAttempts === 2 && summaryAttempts === 4 && liveAttempts === LIVE_ATTEMPTS && summaryAttempts === MAX_ATTEMPTS,
+        `live chunks x ${liveAttempts}, summaries x ${summaryAttempts} (LIVE_ATTEMPTS ${LIVE_ATTEMPTS}, MAX_ATTEMPTS ${MAX_ATTEMPTS})`,
+      );
+      // The same, whole: the 20 s recording's total, less its one live call at
+      // two attempts, is its one summary at four, a whole number of nano-dollars.
+      const oneSummary = (ceilingFor(20, 1_000).total - 2 * liveCall) / 4;
+      check(
+        'and a 20 s recording is one live call x 2 + one summary x 4',
+        Number.isInteger(oneSummary) && oneSummary > 0 && ceilingFor(40, 1_000).total === 2 * 2 * liveCall + 4 * (oneSummary + chunkText),
+        `${ceilingFor(20, 1_000).total} = 2 x ${liveCall} + 4 x ${oneSummary}`,
+      );
+      resetLimits();
+    }
+
     const meta = { id: '2026-12-02-price001', status: 'uploaded', expectedAttendees: [], apologies: [], agenda: [], pauses: [], title: 'T', body: '', location: '', date: '2026-12-02' };
     const saved = { transcript: null, speakers: [] };
     config.spend.meetingUsd = 1_000;
