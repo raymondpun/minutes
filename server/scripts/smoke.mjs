@@ -148,6 +148,84 @@ try {
   check('resume returns to recording', resumed.status === 'recording');
   check('pause marks are kept', resumed.pauses?.length === 1);
 
+  // Reasons, and pause and resume safe to repeat (#27).
+  const post = async (route, body) => {
+    const r = await fetch(`${BASE}/api/meetings/${created.id}/${route}`, {
+      method: 'POST',
+      ...(body === undefined ? {} : { headers: { 'Content-Type': 'application/json' }, body: JSON.stringify(body) }),
+    });
+    return { status: r.status, meta: await r.json() };
+  };
+  const first = paused.pauses?.[0] ?? {};
+  check(
+    'a pause with no body is stored as manual, with its wall time and the phase to return to',
+    first.reason === 'manual' && !Number.isNaN(Date.parse(first.pausedAt)) && first.resumeTo === 'recording',
+    JSON.stringify(first),
+  );
+  check('resume sets resumedAt on that pause', !Number.isNaN(Date.parse(resumed.pauses?.[0]?.resumedAt)), JSON.stringify(resumed.pauses?.[0]));
+  const again = await post('resume');
+  check('resume when already recording: 200, nothing changed', again.status === 200 && again.meta.status === 'recording' && JSON.stringify(again.meta.pauses) === JSON.stringify(resumed.pauses), `${again.status} ${JSON.stringify(again.meta.pauses)}`);
+  const muted = await post('pause', { reason: 'muted' });
+  check('a pause with a reason stores it', muted.status === 200 && muted.meta.pauses.at(-1)?.reason === 'muted', JSON.stringify(muted.meta.pauses.at(-1)));
+  const twice = await post('pause', { reason: 'stalled' });
+  check('pause when already paused: 200, no new entry, the first reason kept', twice.status === 200 && twice.meta.status === 'paused' && twice.meta.pauses.length === 2 && twice.meta.pauses.at(-1).reason === 'muted', `${twice.status} ${JSON.stringify(twice.meta.pauses)}`);
+  await post('resume');
+  for (const bad of ['<script>', 123, null, 'hidden']) {
+    const r = await post('pause', { reason: bad });
+    check(`an invalid reason (${JSON.stringify(bad)}) is stored as manual`, r.status === 200 && r.meta.pauses.at(-1)?.reason === 'manual', `${r.status} ${JSON.stringify(r.meta.pauses.at(-1))}`);
+    await post('resume');
+  }
+  const notJson = await fetch(`${BASE}/api/meetings/${created.id}/pause`, { method: 'POST', headers: { 'Content-Type': 'text/plain' }, body: 'muted' });
+  const notJsonMeta = await notJson.json();
+  check('a body that is not JSON is manual', notJson.status === 200 && notJsonMeta.pauses.at(-1)?.reason === 'manual', `${notJson.status} ${JSON.stringify(notJsonMeta.pauses?.at(-1))}`);
+  await post('resume');
+
+  // A pause in the roll call returns to it, and the roll call still ends.
+  const rc = await (await fetch(`${BASE}/api/meetings`, {
+    method: 'POST',
+    headers: { 'Content-Type': 'application/json' },
+    body: JSON.stringify({ title: 'Roll call pause' }),
+  })).json();
+  const rcPost = async (route, body) => {
+    const r = await fetch(`${BASE}/api/meetings/${rc.id}/${route}`, {
+      method: 'POST',
+      ...(body === undefined ? {} : { headers: { 'Content-Type': 'application/json' }, body: JSON.stringify(body) }),
+    });
+    return { status: r.status, meta: await r.json() };
+  };
+  const early = await rcPost('pause');
+  check('pause before recording starts is refused', early.status === 409, `${early.status}`);
+  await rcPost('start');
+  const rcPaused = await rcPost('pause', { reason: 'interrupted' });
+  check('a pause in the roll call remembers it', rcPaused.meta.status === 'paused' && rcPaused.meta.pauses.at(-1)?.resumeTo === 'roll_call', JSON.stringify(rcPaused.meta.pauses));
+  const rcResumed = await rcPost('resume');
+  check('and resume returns to the roll call', rcResumed.status === 200 && rcResumed.meta.status === 'roll_call', `${rcResumed.status} ${rcResumed.meta.status}`);
+  const rcAgain = await rcPost('resume');
+  check('resume when already in the roll call: 200, nothing changed', rcAgain.status === 200 && rcAgain.meta.status === 'roll_call' && rcAgain.meta.pauses.length === 1, `${rcAgain.status} ${rcAgain.meta.status}`);
+  const rcDone = await rcPost('roll-call-done');
+  check('the roll call then ends as usual, marking where', rcDone.meta.status === 'recording' && typeof rcDone.meta.rollCallEndedAt === 'number', JSON.stringify(rcDone.meta));
+  // The transcript download shows the gap where it was (#27).
+  fs.writeFileSync(
+    path.join(DATA, 'meetings', rc.id, 'transcript.json'),
+    JSON.stringify([
+      { start: 0, end: 2, speaker: 'Speaker 1', text: 'hello' },
+      { start: 2, end: 4, speaker: 'Speaker 2', text: 'world' },
+    ]),
+  );
+  const txt = await fetch(`${BASE}/api/meetings/${rc.id}/transcript.txt`);
+  const txtLines = (await txt.text()).replace(/^\ufeff/, '').split('\n');
+  check(
+    'transcript.txt has a gap row at the pause, then the transcript',
+    txt.status === 200 &&
+      /^\[00:00\] Not recorded: \d\d:\d\d–\d\d:\d\d \(1 min\) — the microphone was taken, probably by a call$/.test(txtLines[0]) &&
+      txtLines[1] === '[00:00] Speaker 1: hello' &&
+      txtLines[2] === '[00:02] Speaker 2: world' &&
+      txtLines.length === 3,
+    JSON.stringify(txtLines),
+  );
+  const rcGone = await fetch(`${BASE}/api/meetings/${rc.id}`, { method: 'DELETE' });
+  check('(the roll-call meeting is deleted)', rcGone.ok, `${rcGone.status}`);
+
   console.log('\n4c. Audio clips for evidence playback');
   const clip = await fetch(`${BASE}/api/meetings/${created.id}/clip?at=2&pad=2`);
   check('clip returns audio', clip.status === 200 && clip.headers.get('content-type') === 'audio/wav', `${clip.status}`);

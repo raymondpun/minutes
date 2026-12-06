@@ -2573,6 +2573,103 @@ try {
       `${afterClose} live call(s) after the close: ${made} chunks made, ${startedWhileOpen} call started ` +
         `while open, the rest queued behind it; up to ${MAX_ATTEMPTS} attempts each`,
     );
+
+    section('9c. Live gaps, live attempts, and a roll call that ends during a pause (#22, #27)');
+    const { LIVE_ATTEMPTS } = await import('../dist/gemini.js');
+    const gaps = (sent) => JSON.stringify(sent.filter((e) => e.type === 'live_gap').map((e) => [e.start, e.end]));
+    /** `seconds` more audio, cut into one live chunk ending at `to`. */
+    const feed = (session, to, seconds) => {
+      for (let s = to - seconds + 1; s <= to; s++) {
+        session.hold(Buffer.alloc(bytesPerSecond));
+        session.reached(s, { final: s === to });
+      }
+    };
+    useLedger(memStorage());
+    try {
+      // A chunk that fails on every attempt.
+      const sent = [];
+      const failing = createLiveSession({ meetingId: '2026-12-06-gaps0001', send: (e) => sent.push(e), rollCall: false });
+      sdk = () => {
+        throw new ApiError({ status: 503, message: 'overloaded' });
+      };
+      const n0 = requests.length;
+      feed(failing, 20, 20);
+      await failing.idle();
+      check(
+        `a live chunk is tried ${LIVE_ATTEMPTS} times, not ${MAX_ATTEMPTS}, then reported as a live_gap over its span`,
+        LIVE_ATTEMPTS === 2 && requests.length - n0 === LIVE_ATTEMPTS && gaps(sent) === '[[0,20]]',
+        `${requests.length - n0} attempt(s); gaps ${gaps(sent)}`,
+      );
+
+      // One call out, one waiting: a newer chunk replaces the waiting one.
+      const sent2 = [];
+      const hung2 = [];
+      sdk = () => {
+        const call = deferred();
+        hung2.push(call);
+        return call.promise;
+      };
+      const queued = createLiveSession({ meetingId: '2026-12-06-gaps0002', send: (e) => sent2.push(e), rollCall: false });
+      const n1 = requests.length;
+      feed(queued, 20, 20); // out
+      feed(queued, 25, 5); // waits
+      feed(queued, 30, 5); // replaces it
+      await sleep(20);
+      check(
+        'a chunk replaced while it waited is reported as a live_gap, and only one call is out',
+        gaps(sent2) === '[[20,25]]' && requests.length - n1 === 1,
+        `gaps ${gaps(sent2)}; ${requests.length - n1} call(s) out`,
+      );
+      queued.close();
+      // The call out fails in a way that is normally retried.
+      hung2[0].reject(new ApiError({ status: 503, message: 'overloaded' }));
+      await queued.idle();
+      check(
+        'after close(), the call out is not retried and the waiting chunk is never sent',
+        requests.length - n1 === 1,
+        `${requests.length - n1} call(s) in all`,
+      );
+    } finally {
+      sdk = null;
+      spend.__setLedgerForTests(L);
+    }
+
+    // The roll-call check says "finished" while the chair has paused.
+    {
+      const R = (await api(base, 'POST', '/api/meetings', { title: 'roll call' })).body.id;
+      await api(base, 'POST', `/api/meetings/${R}/start`);
+      const verdict = deferred();
+      sdk = (req) =>
+        req.config.responseSchema
+          ? verdict.promise.then(() => ok200(JSON.stringify({ finished: true, namesHeard: [], reason: 'done' }), usage(100, 10)))
+          : ok200('I am the chair', usage(100, 10));
+      const sent = [];
+      const rollCall = createLiveSession({ meetingId: R, send: (e) => sent.push(e) });
+      try {
+        const n2 = requests.length;
+        feed(rollCall, 20, 20);
+        await until(() => requests.slice(n2).some((r) => r.config.responseSchema));
+        const paused = await api(base, 'POST', `/api/meetings/${R}/pause`, { reason: 'muted' });
+        verdict.resolve();
+        await rollCall.idle();
+        const after = (await api(base, 'GET', `/api/meetings/${R}`)).body.meta;
+        check(
+          'a roll call that ends while paused leaves the meeting paused, marks where it ended, and resumes to the meeting proper',
+          paused.body.pauses.at(-1).resumeTo === 'roll_call' &&
+            after.status === 'paused' &&
+            after.rollCallEndedAt === 20 &&
+            after.pauses.at(-1).resumeTo === 'recording' &&
+            sent.some((e) => e.type === 'roll_call_ended'),
+          JSON.stringify({ status: after.status, rollCallEndedAt: after.rollCallEndedAt, pauses: after.pauses }),
+        );
+        const resumed = await api(base, 'POST', `/api/meetings/${R}/resume`);
+        check('and resume then goes to recording', resumed.body.status === 'recording', resumed.body.status);
+      } finally {
+        sdk = null;
+        rollCall.close();
+        await api(base, 'DELETE', `/api/meetings/${R}`);
+      }
+    }
   }
 
   /* ----------------------------------------------- bucket and cold starts --- */

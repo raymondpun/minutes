@@ -708,6 +708,85 @@ console.log('\n9. Transcript timing fitted to the audio');
   }
 }
 
+console.log('\n10. Gaps where the recording was paused (#27)');
+{
+  const { gapPromptLine, gapRow, gapsIn, linesWithGaps, pauseReason } = await import('../dist/pauses.js');
+  const { minutesPrompt } = await import('../dist/prompts.js');
+  // The rows use the server's own clock, as the meeting's start and end times do.
+  const hhmm = (iso) => new Date(iso).toLocaleTimeString('en-GB', { hour: '2-digit', minute: '2-digit' });
+
+  check(
+    'pause reasons: each listed one kept, anything else manual',
+    ['manual', 'ended', 'muted', 'suspended', 'interrupted', 'stalled'].every((r) => pauseReason(r) === r) &&
+      [undefined, null, '', 'hidden', 'MUTED', 3, {}, ['muted']].every((v) => pauseReason(v) === 'manual'),
+  );
+
+  const muted = { at: 760, reason: 'muted', pausedAt: '2026-12-06T02:05:10Z', resumedAt: '2026-12-06T02:09:05Z', resumeTo: 'recording' };
+  check(
+    'a pause with both wall times: times, minutes and cause',
+    gapRow(muted) === `Not recorded: ${hhmm(muted.pausedAt)}–${hhmm(muted.resumedAt)} (4 min) — the microphone was taken, probably by a call`,
+    gapRow(muted),
+  );
+  const causes = { manual: 'paused', ended: 'the microphone stopped', stalled: 'no sound reached the app', suspended: 'the microphone was taken, probably by a call', interrupted: 'the microphone was taken, probably by a call' };
+  check(
+    'each cause in words',
+    Object.entries(causes).every(([reason, words]) => gapRow({ ...muted, reason }).endsWith(`— ${words}`)),
+  );
+  check('an old entry (no reason) reads as paused', gapRow({ ...muted, reason: undefined }).endsWith('— paused'));
+  check('a pause of seconds is 1 min, not 0', /\(1 min\)/.test(gapRow({ ...muted, resumedAt: '2026-12-06T02:05:30Z' })), gapRow({ ...muted, resumedAt: '2026-12-06T02:05:30Z' }));
+  check(
+    'without both wall times: "Recording paused here"',
+    gapRow({ at: 5 }) === 'Recording paused here' &&
+      gapRow({ ...muted, resumedAt: undefined }) === 'Recording paused here' &&
+      gapRow({ ...muted, resumedAt: 'not a date' }) === 'Recording paused here',
+  );
+
+  check(
+    'the minutes line',
+    gapPromptLine(muted) ===
+      'The recording was paused at 12:40 into the recording for about 4 minutes (the microphone was taken, probably by a call). Nothing said then was recorded.',
+    gapPromptLine(muted),
+  );
+  check(
+    'the minutes line for an old manual pause',
+    gapPromptLine({ at: 65 }) === 'The recording was paused at 01:05 into the recording. Nothing said then was recorded.',
+    gapPromptLine({ at: 65 }),
+  );
+
+  const old = { at: 300 };
+  const ended = { at: 900, reason: 'manual', pausedAt: '2026-12-06T02:20:00Z', resumeTo: 'recording' };
+  check(
+    'gaps in recording order; a meeting stopped while paused has no gap at its end',
+    JSON.stringify(gapsIn({ pauses: [muted, old, ended], durationSeconds: 900 }).map((p) => p.at)) === '[300,760]',
+    JSON.stringify(gapsIn({ pauses: [muted, old, ended], durationSeconds: 900 }).map((p) => p.at)),
+  );
+  check('a meta.json with no pauses at all has none', gapsIn({}).length === 0);
+
+  const seg = (start, text) => ({ start, end: start + 5, speaker: 'Speaker 1', text });
+  const transcript = [seg(10, 'a'), seg(300, 'b'), seg(700, 'c'), seg(800, 'd')];
+  const lines = linesWithGaps(transcript, gapsIn({ pauses: [muted, old] }), (s) => s.text, (p) => `GAP ${p.at}`);
+  check(
+    'a gap goes after what was said before it, before what was said at or after it',
+    lines.join(',') === 'a,GAP 300,b,c,GAP 760,d',
+    lines.join(','),
+  );
+
+  const meta = { id: 'x', title: 'T', body: 'B', location: '', date: '2026-12-06', expectedAttendees: [], apologies: [], agenda: [], status: 'drafting', createdAt: '' };
+  const plain = minutesPrompt({ meta: { ...meta, pauses: [] }, transcript, speakers: [] });
+  check(
+    'with no pauses the minutes prompt has the transcript as before',
+    plain.includes(transcript.map((s) => `[${s.start.toFixed(1)}s] ${s.speaker}: ${s.text}`).join('\n')) &&
+      !plain.includes('The recording was paused') &&
+      minutesPrompt({ meta, transcript, speakers: [] }) === plain,
+  );
+  const withGap = minutesPrompt({ meta: { ...meta, pauses: [muted] }, transcript, speakers: [] });
+  check(
+    'with a pause, its line is in the transcript where it happened, and nothing else changed',
+    withGap === plain.replace('[700.0s] Speaker 1: c\n', `[700.0s] Speaker 1: c\n${gapPromptLine(muted)}\n`),
+    grepLine(withGap, 'The recording was paused'),
+  );
+}
+
 /**
  * Minimal zip reader -- enough to pull the stored/deflated parts out of a .docx
  * without adding a dependency just for the tests.
