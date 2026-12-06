@@ -631,9 +631,28 @@ describe('8. carrying on by itself (the cause cleared)', () => {
     await flush();
     h.c.restored(1);
     await flush();
+    h.events.busy.length = 0;
     await h.c.end();
     await h.elapse(1000);
     assert.deepEqual(pauseAndResume(h), ['pause muted']);
+    // Nothing even starts to continue.
+    assert.deepEqual(h.events.busy, []);
+  });
+
+  test('the cause back while it waits: the held mic is not tried', async () => {
+    const h = await recording();
+    const reply = deferred();
+    h.pauseReply = () => reply.promise;
+    void h.c.pauseCapture('muted');
+    await flush();
+    h.c.restored(1);
+    await flush();
+    // The call came back; the recorder already reported it once, so no new event.
+    h.held().cause = 'muted';
+    reply.resolve({});
+    await flush();
+    assert.deepEqual(pauseAndResume(h), ['pause muted']);
+    assert.equal(h.c.phase(), 'paused');
   });
 
   test('the mic lost for good while it waits: no resume', async () => {
@@ -812,6 +831,17 @@ describe('12. a recorder that has been let go', () => {
     await flush();
     assert.equal(h.c.phase(), 'paused');
     assert.equal(h.c.gaps().length, 2);
+  });
+
+  test('let go by Pause, with no new one yet: its level and events are ignored', async () => {
+    const h = await paused('manual');
+    assert.equal(h.held(), null);
+    // App shows the level only while isCurrent(gen): a stopping recorder's
+    // last frames must not light the meter on the paused screen.
+    assert.equal(h.c.isCurrent(1), false);
+    h.c.interrupted(1, 'ended');
+    await flush();
+    assert.equal(h.c.pauseState().reason, 'manual');
   });
 
   test('and once the meeting has ended, the current one is ignored too', async () => {
