@@ -4,15 +4,8 @@ import { startRecorder, type RecorderCallbacks, type RecorderHandle } from './li
 import { Uplink } from './lib/uplink';
 import { ScreenLockGuard } from './lib/wakeLock';
 import { addGap, type Gap, type PauseEntry } from './lib/gaps';
-import {
-  continuedText,
-  debugEnabled,
-  keepsMic,
-  MIC_STILL_IN_USE,
-  pushEvent,
-  secondsFromBytes,
-  type DebugEntry,
-} from './lib/pauses';
+import { debugEnabled, pushEvent, secondsFromBytes, type DebugEntry } from './lib/pauses';
+import { createPauseController, type PauseController, type PauseState } from './lib/pauseController';
 import Setup from './screens/Setup';
 import Preflight from './screens/Preflight';
 import Recording, {
@@ -34,27 +27,12 @@ import type {
   MeetingMeta,
   MeetingSnapshot,
   MonthUsage,
-  PauseReason,
   SpeakerConfirmation,
   SpendScope,
   UploadOffer,
 } from './types';
 
 type View = 'home' | 'setup' | 'preflight' | 'recording' | 'upload' | 'review';
-
-/** The phase a pause returns to. */
-type ResumeTo = 'recording' | 'roll_call';
-
-/** The pause in force: why, where in the recording, and since when. */
-interface PauseState {
-  reason: PauseReason;
-  /** Recording-seconds captured when it began. */
-  at: number;
-  /** Wall time it began, ms. */
-  since: number;
-  /** The pause request has failed at least once and is being tried again. */
-  retrying: boolean;
-}
 
 export default function App() {
   const [view, setView] = useState<View>('home');
@@ -99,47 +77,13 @@ export default function App() {
   /** Why the upload screen is asking for the file again, when the meeting itself does not say. */
   const [uploadNotice, setUploadNotice] = useState<string | null>(null);
 
-  const recorderRef = useRef<RecorderHandle | null>(null);
   const uplinkRef = useRef<Uplink | null>(null);
   const wakeLockRef = useRef<ScreenLockGuard | null>(null);
-  const deviceIdRef = useRef<string | undefined>(undefined);
-
-  // Recorder events arrive outside React's render cycle, and the pause and
-  // resume code reads state after awaiting, so what they need lives in refs.
-  const phaseRef = useRef<Phase>('roll_call');
-  const pauseRef = useRef<PauseState | null>(null);
   /** Bytes of audio passed to the uplink this recording: the clock. */
   const capturedBytesRef = useRef(0);
-  /** True from the start of recording until it ends; events outside it are ignored. */
-  const liveRef = useRef(false);
-  /** Bumped whenever a recorder is let go, so its late events are ignored. */
-  const recorderGenRef = useRef(0);
-  const resumeToRef = useRef<ResumeTo>('recording');
-  const pausingRef = useRef(false);
-  const resumingRef = useRef(false);
-  /** An interruption that arrived while resuming, to act on once that is done. */
-  const pendingInterruptionRef = useRef<PauseReason | null>(null);
-  /** The pause in progress (stopping the mic, draining, telling the server). */
-  const pauseTaskRef = useRef<Promise<void> | null>(null);
-  /** Bumped when the person acts, which stops the pause request being retried. */
-  const pauseTokenRef = useRef(0);
-  /** Ends the wait between pause request attempts early. */
-  const wakePauseRetryRef = useRef<(() => void) | null>(null);
-  /** The latest pause and restore handlers, for recorder callbacks made earlier. */
-  const handlersRef = useRef<{
-    interrupted: (reason: PauseReason) => void;
-    restored: () => void;
-  }>({ interrupted: () => {}, restored: () => {} });
-
-  const setPhase = (next: Phase) => {
-    phaseRef.current = next;
-    setPhaseState(next);
-  };
-
-  const setPause = (next: PauseState | null) => {
-    pauseRef.current = next;
-    setPauseState(next);
-  };
+  /** The meeting being recorded, read by the pause controller after it awaits. */
+  const meetingIdRef = useRef<string | null>(null);
+  meetingIdRef.current = meta?.id ?? null;
 
   const logEvent = useCallback(
     (text: string) => {
@@ -205,7 +149,7 @@ export default function App() {
    * passed on while it stops is still the meeting.
    */
   const recorderCallbacks = (uplink: Uplink, gen: number): RecorderCallbacks => {
-    const current = () => recorderGenRef.current === gen && liveRef.current;
+    const current = () => pauserRef.current?.isCurrent(gen) ?? false;
     return {
       onAudio: (pcm) => {
         uplink.send(pcm);
@@ -219,17 +163,48 @@ export default function App() {
         if (current()) setLevel(value);
       },
       onError: (err) => setError(err.message),
-      onInterrupted: (reason) => {
-        if (current()) handlersRef.current.interrupted(reason);
-      },
-      onRestored: () => {
-        if (current()) handlersRef.current.restored();
-      },
+      onInterrupted: (reason) => pauserRef.current?.interrupted(gen, reason),
+      onRestored: () => pauserRef.current?.restored(gen),
       // The recorder's own events (onEvent) already say hidden and visible.
       onVisibility: () => {},
       onEvent: logEvent,
     };
   };
+
+  // Pausing and continuing (#27) live in a controller made once: recorder
+  // events arrive outside React's render cycle, and it reads its own state
+  // after awaiting. Everything it reaches is stable or read through a ref.
+  const pauserRef = useRef<PauseController<Uplink, RecorderHandle> | null>(null);
+  if (!pauserRef.current) {
+    pauserRef.current = createPauseController<Uplink, RecorderHandle>(
+      {
+        meetingId: () => meetingIdRef.current,
+        pauseMeeting: (id, reason) => api.pauseMeeting(id, reason),
+        resumeMeeting: (id) => api.resumeMeeting(id),
+        startRecorder: (gen, uplink, deviceId) =>
+          startRecorder(recorderCallbacks(uplink, gen), deviceId),
+        uplink: () => uplinkRef.current,
+        bytesCaptured: () => capturedBytesRef.current,
+        delay,
+        now: () => Date.now(),
+        vibrate: (ms) => void navigator.vibrate?.(ms),
+        log: logEvent,
+        statusOf: (err) => (err instanceof ApiError ? err.status : undefined),
+        micErrorMessage,
+      },
+      {
+        onPhase: setPhaseState,
+        onPause: setPauseState,
+        onGaps: setPauseGaps,
+        onContinued: setContinued,
+        onError: setError,
+        onBusy: setBusy,
+        onLevel: setLevel,
+        onDeviceLabel: setDeviceLabel,
+      },
+    );
+  }
+  const pauser = pauserRef.current;
 
   const beginRecording = async (deviceId?: string) => {
     if (!meta) return;
@@ -245,12 +220,10 @@ export default function App() {
         onLive: (line) => setLiveLines((prev) => [...prev, line]),
         onDigest: (block) => setDigest((prev) => [...prev, block]),
         // The server decides when the introductions have finished, so the chair
-        // never has to press anything mid-roll-call. During a pause, the pause
-        // now returns to the meeting rather than the roll call.
+        // never has to press anything mid-roll-call.
         onRollCallEnded: (namesHeard) => {
           setNamesHeard(namesHeard);
-          if (phaseRef.current === 'paused') resumeToRef.current = 'recording';
-          else setPhase('recording');
+          pauser.rollCallEnded();
         },
         // The clock counts the audio captured here; the server's count lags
         // behind it, and following both made the timer flicker.
@@ -268,20 +241,14 @@ export default function App() {
 
       capturedBytesRef.current = 0;
       setElapsed(0);
-      setPause(null);
-      setContinued(null);
-      setPauseGaps([]);
+      pauser.reset();
       setLiveGaps([]);
       setDebugLog([]);
-      pendingInterruptionRef.current = null;
 
-      const gen = ++recorderGenRef.current;
-      const recorder = await startRecorder(recorderCallbacks(uplink, gen), deviceId);
+      await pauser.begin(uplink, deviceId);
 
       uplink.connect();
       uplinkRef.current = uplink;
-      recorderRef.current = recorder;
-      setDeviceLabel(recorder.deviceLabel);
 
       const guard = new ScreenLockGuard((held) => {
         if (wakeLockRef.current === guard) setWakeLockHeld(held);
@@ -289,23 +256,19 @@ export default function App() {
       wakeLockRef.current = guard;
       setWakeLockHeld(await guard.acquire());
 
-      deviceIdRef.current = deviceId;
       await api.startMeeting(meta.id);
       setLiveLines([]);
       setDigest([]);
       setNamesHeard([]);
       setSpendLimit(null);
       setRecordingEnded(null);
-      setPhase('roll_call');
+      pauser.setPhase('roll_call');
       setView('recording');
 
-      // From here interruptions pause. The mic may have been taken while the
-      // meeting was being started.
-      liveRef.current = true;
-      const already = recorder.interruption();
-      if (already) void pauseCapture(already);
+      // From here interruptions pause.
+      pauser.goLive();
     } catch (err) {
-      liveRef.current = false;
+      pauser.halt();
       setError(micErrorMessage(err));
       await teardown();
     } finally {
@@ -333,27 +296,6 @@ export default function App() {
     return () => window.removeEventListener('beforeunload', warn);
   }, [view, recordingEnded]);
 
-  /** Stop the recorder and let go of the mic. Its later events are ignored. */
-  const releaseMic = async () => {
-    const recorder = recorderRef.current;
-    recorderRef.current = null;
-    recorderGenRef.current++;
-    setLevel(0);
-    await recorder?.stop().catch(() => {});
-  };
-
-  /** Stop retrying the pause request: the person has acted. */
-  const cancelPauseRequest = () => {
-    pauseTokenRef.current++;
-    wakePauseRetryRef.current?.();
-  };
-
-  /** Wait for the pause in progress, but never long: the person is waiting. */
-  const settlePause = async () => {
-    const task = pauseTaskRef.current;
-    if (task) await Promise.race([task, delay(5_000)]);
-  };
-
   /**
    * The server closed the audio connection for good: the meeting was stopped
    * elsewhere (another tab or phone), or cannot take audio at all. Recording
@@ -361,10 +303,9 @@ export default function App() {
    * says so with what the meeting is doing now.
    */
   const recordingRefused = async (id: string) => {
-    liveRef.current = false;
-    cancelPauseRequest();
+    pauser.halt();
     setRecordingEnded({ now: null });
-    await releaseMic();
+    await pauser.releaseMic();
     // Already closed itself; dropping it stops anything sending to it.
     uplinkRef.current = null;
     await wakeLockRef.current?.release().catch(() => {});
@@ -380,9 +321,8 @@ export default function App() {
   };
 
   const teardown = async () => {
-    liveRef.current = false;
-    cancelPauseRequest();
-    await releaseMic();
+    pauser.halt();
+    await pauser.releaseMic();
     // Closing the uplink matters as much as stopping the mic. Left open it
     // reconnects forever, and a retry would leave the orphan still owning React
     // state -- dragging the timer backwards and fighting over the status pill.
@@ -397,7 +337,7 @@ export default function App() {
     setBusy(true);
     try {
       await api.rollCallDone(meta.id);
-      if (phaseRef.current === 'roll_call') setPhase('recording');
+      if (pauser.phase() === 'roll_call') pauser.setPhase('recording');
     } catch (err) {
       setError(message(err));
     } finally {
@@ -405,235 +345,14 @@ export default function App() {
     }
   };
 
-  /**
-   * Tell the server the meeting is paused, and keep trying until it hears, or
-   * until the person acts (Continue, Resume, End meeting). The request is safe
-   * to repeat. A refusal (4xx) is not retried: the meeting is not in a state
-   * that can pause, and saying so beats trying forever.
-   */
-  const tellServerPaused = async (id: string, reason: PauseReason) => {
-    const token = ++pauseTokenRef.current;
-    let wait = 1_000;
-    for (;;) {
-      logEvent(`pause request (${reason})`);
-      try {
-        await api.pauseMeeting(id, reason);
-        if (token !== pauseTokenRef.current) {
-          // Recording continued while this was in flight: the server must not
-          // stay paused behind a screen that says recording.
-          if (phaseRef.current !== 'paused') void api.resumeMeeting(id).catch(() => {});
-          return;
-        }
-        logEvent('pause request ok');
-        if (pauseRef.current?.retrying) setPause({ ...pauseRef.current, retrying: false });
-        return;
-      } catch (err) {
-        if (token !== pauseTokenRef.current) return;
-        if (err instanceof ApiError && err.status >= 400 && err.status < 500 && err.status !== 429) {
-          logEvent(`pause request refused (${err.status})`);
-          setError(`${message(err)} — recording has stopped, but the server was not told.`);
-          return;
-        }
-        logEvent('pause request failed; trying again');
-        if (pauseRef.current && !pauseRef.current.retrying) {
-          setPause({ ...pauseRef.current, retrying: true });
-        }
-        await new Promise<void>((resolve) => {
-          const timer = window.setTimeout(done, wait);
-          function done() {
-            window.clearTimeout(timer);
-            wakePauseRetryRef.current = null;
-            resolve();
-          }
-          wakePauseRetryRef.current = done;
-        });
-        if (token !== pauseTokenRef.current) return;
-        wait = Math.min(10_000, wait * 2);
-      }
-    }
-  };
-
-  /**
-   * The one way recording pauses: the Pause button ('manual') and every
-   * interruption the recorder reports (its reason) come through here.
-   *
-   * Pause releases the microphone rather than just muting the upload. The
-   * phone's recording indicator goes out, so the room can see it has actually
-   * stopped listening -- during a break or an off-the-record aside that matters
-   * more than the tokens saved. A cause that can clear by itself (a call
-   * muting the track, or suspending the context) keeps the mic instead, so the
-   * recorder sees it clear and recording can carry on alone (decision D1).
-   */
-  const pauseCapture = (reason: PauseReason): Promise<void> => {
-    const id = meta?.id;
-    if (!id || !liveRef.current) return Promise.resolve();
-
-    if (resumingRef.current) {
-      // Act on it once the resume in progress has finished.
-      pendingInterruptionRef.current = reason;
-      return Promise.resolve();
-    }
-
-    if (phaseRef.current === 'paused' || pausingRef.current) {
-      // Already paused. If the mic held for the cause to clear has now gone
-      // for good, let it go, and say why the screen's advice changed.
-      const current = pauseRef.current;
-      if (!keepsMic(reason) && reason !== 'manual' && recorderRef.current) {
-        logEvent(`while paused: ${reason}; releasing the mic`);
-        void releaseMic();
-        if (current && keepsMic(current.reason)) setPause({ ...current, reason });
-      }
-      return Promise.resolve();
-    }
-
-    pausingRef.current = true;
-    const task = (async () => {
-      const from: ResumeTo = phaseRef.current === 'roll_call' ? 'roll_call' : 'recording';
-      resumeToRef.current = from;
-      if (reason !== 'manual') navigator.vibrate?.(200);
-
-      // The screen says paused at once, whatever the server says: showing
-      // "recording" over a dead microphone is the one state the chair must
-      // never be left in.
-      const at = secondsFromBytes(capturedBytesRef.current);
-      setPause({ reason, at, since: Date.now(), retrying: false });
-      setPauseGaps((prev) => [...prev, { at, reason, pausedAt: new Date().toISOString(), resumeTo: from }]);
-      setContinued(null);
-      setPhase('paused');
-      setLevel(0);
-
-      if (!keepsMic(reason)) await releaseMic();
-      // Let what was captured reach the server before it records where the
-      // pause is.
-      await uplinkRef.current?.drain(5_000);
-      await tellServerPaused(id, reason);
-    })().finally(() => {
-      pausingRef.current = false;
-      if (pauseTaskRef.current === task) pauseTaskRef.current = null;
-    });
-    pauseTaskRef.current = task;
-    return task;
-  };
-
-  /**
-   * Back from a pause to the phase it paused from. Continue recording first
-   * tries the mic held through the interruption (one tap), then falls back to
-   * a new recorder, which asks for the mic again. 'auto' is the cause having
-   * cleared by itself: it only ever uses the held mic.
-   */
-  const resumeCapture = async (how: 'tap' | 'auto') => {
-    const id = meta?.id;
-    if (!id || resumingRef.current || phaseRef.current !== 'paused') return;
-    resumingRef.current = true;
-    pendingInterruptionRef.current = null;
-    setBusy(true);
-    if (how === 'tap') setError(null);
-    logEvent(how === 'auto' ? 'continue: the cause cleared' : 'continue: tapped');
-
-    cancelPauseRequest();
-    await settlePause();
-    const paused = pauseRef.current;
-    if (!liveRef.current || phaseRef.current !== 'paused') {
-      resumingRef.current = false;
-      setBusy(false);
-      return;
-    }
-
-    try {
-      const uplink = uplinkRef.current;
-      if (!uplink) throw new Error('Connection was lost. End the meeting and try again.');
-
-      let recorder = recorderRef.current;
-      if (recorder && !(await recorder.resumeContext())) {
-        logEvent('the held mic cannot continue');
-        if (how === 'auto') return;
-        await releaseMic();
-        recorder = null;
-        // What the released recorder reported is no longer about this one.
-        pendingInterruptionRef.current = null;
-      }
-      if (!recorder) {
-        if (how === 'auto') return;
-        // Never two capture graphs at once: they would interleave two PCM
-        // streams into one socket and corrupt the recording. releaseMic() has
-        // cleared any earlier one.
-        const gen = ++recorderGenRef.current;
-        recorder = await startRecorder(recorderCallbacks(uplink, gen), deviceIdRef.current);
-        recorderRef.current = recorder;
-        setDeviceLabel(recorder.deviceLabel);
-      }
-
-      logEvent('resume request');
-      let resumedTo: ResumeTo = resumeToRef.current;
-      try {
-        const updated = await api.resumeMeeting(id);
-        // The server's word on the phase wins: the roll call may have ended
-        // while paused, and then the meeting resumes to recording.
-        if (updated.status === 'roll_call' || updated.status === 'recording') {
-          resumedTo = updated.status;
-        }
-      } catch (err) {
-        // The microphone is live but the server does not know the meeting
-        // resumed. Rather than leave it capturing behind a screen that says
-        // nothing is being recorded, release it and stay honestly paused.
-        logEvent('resume request failed');
-        await releaseMic();
-        throw err;
-      }
-      logEvent('resume request ok');
-
-      const resumedAt = new Date().toISOString();
-      setPauseGaps((prev) =>
-        prev.map((gap, i) => (i === prev.length - 1 && !gap.resumedAt ? { ...gap, resumedAt } : gap)),
-      );
-      if (paused && paused.reason !== 'manual') setContinued(continuedText(Date.now() - paused.since));
-      setPause(null);
-      setPhase(resumedTo);
-
-      // Something stopped capture again while it was being restored: acted on
-      // below, once this resume is over.
-      pendingInterruptionRef.current ??= recorder.interruption();
-    } catch (err) {
-      const name = (err as { name?: string })?.name;
-      setError(
-        name === 'NotReadableError' && paused && paused.reason !== 'manual'
-          ? MIC_STILL_IN_USE
-          : micErrorMessage(err),
-      );
-    } finally {
-      resumingRef.current = false;
-      setBusy(false);
-      // An interruption during the resume: pause again, or, if still paused,
-      // let go of a mic that has now gone for good.
-      const again = pendingInterruptionRef.current;
-      pendingInterruptionRef.current = null;
-      if (again) void pauseCapture(again);
-    }
-  };
-
-  /** D1: the cause cleared by itself and the context is running, so carry on. */
-  const captureRestored = () => {
-    const recorder = recorderRef.current;
-    const paused = pauseRef.current;
-    if (phaseRef.current !== 'paused' || !paused || !keepsMic(paused.reason) || !recorder) return;
-    if (recorder.interruption() !== null || recorder.contextState() !== 'running') return;
-    void resumeCapture('auto');
-  };
-
-  handlersRef.current = {
-    interrupted: (reason) => void pauseCapture(reason),
-    restored: captureRestored,
-  };
-
   const stopRecording = async () => {
     if (!meta) return;
     setStopping(true);
     setError(null);
     try {
-      // Nothing pauses or continues from here on.
-      liveRef.current = false;
-      cancelPauseRequest();
-      await settlePause();
+      // Nothing pauses or continues from here on; a pause in progress gets a
+      // moment to finish.
+      await pauser.end();
       // Stop the mic first so no new audio arrives, then let the backlog drain
       // before telling the server the meeting is over -- otherwise it starts
       // transcribing while the last minute is still in flight. The drain has
@@ -642,7 +361,7 @@ export default function App() {
       // minutes of the meeting. The server refuses audio once /stop has closed
       // the recording file, so the socket is closed, and its close answered,
       // before /stop is sent.
-      await releaseMic();
+      await pauser.releaseMic();
       const uplink = uplinkRef.current;
       if (uplink) {
         await uplink.drain();
@@ -651,7 +370,7 @@ export default function App() {
       await teardown();
 
       await api.stopMeeting(meta.id);
-      setPause(null);
+      pauser.clearPause();
       setView('review');
     } catch (err) {
       setError(message(err));
@@ -880,10 +599,8 @@ export default function App() {
     setLiveLines([]);
     setDigest([]);
     setElapsed(0);
-    setPhase('roll_call');
-    setPause(null);
-    setContinued(null);
-    setPauseGaps([]);
+    pauser.setPhase('roll_call');
+    pauser.reset();
     setLiveGaps([]);
     setDebugLog([]);
     setRecordingEnded(null);
@@ -967,8 +684,8 @@ export default function App() {
             liveGaps={liveGaps}
             debugLog={debug ? debugLog : null}
             onRollCallDone={finishRollCall}
-            onPause={() => void pauseCapture('manual')}
-            onResume={() => void resumeCapture('tap')}
+            onPause={() => void pauser.pauseCapture('manual')}
+            onResume={() => void pauser.resumeCapture('tap')}
             onStop={stopRecording}
           />
         </>
