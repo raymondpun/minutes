@@ -67,18 +67,19 @@ describe('one gap row: the web says what the server says', () => {
     for (const reason of REASONS) assert.equal(web.causeText(reason), server.pauseCause(reason), String(reason));
   });
 
-  // Found by this file: server/src/pauses.ts wallSpan() returns null when the
-  // resume is before the pause ("Recording paused here"); web/src/lib/gaps.ts
-  // gapRowText() has no such check and shows "Not recorded: 10:00–10:00
-  // (1 min) — paused". Reported, not fixed here: remove `todo` once fixed.
-  test(
-    'a resume stamped before its pause (clocks of two instances apart)',
-    { todo: 'web gapRowText has no "clock went backwards" check (server pauses.ts wallSpan has)' },
-    () => {
-      const pause = { at: 60, pausedAt: iso('2026-12-06T10:00:30Z'), resumedAt: iso('2026-12-06T10:00:00Z') };
-      inEachZone((zone) => assert.equal(web.gapRowText(pause), server.gapRow(pause), zone));
-    },
-  );
+  // The server's wallSpan() gives up when the resume is before the pause
+  // (clocks of two instances apart): "Recording paused here", not
+  // "Not recorded: 10:00–10:00 (1 min)".
+  test('a resume stamped before its pause (clocks of two instances apart)', () => {
+    const pause = { at: 60, pausedAt: iso('2026-12-06T10:00:30Z'), resumedAt: iso('2026-12-06T10:00:00Z') };
+    inEachZone((zone) => assert.equal(web.gapRowText(pause), server.gapRow(pause), zone));
+    assert.equal(web.gapRowText(pause), 'Recording paused here');
+  });
+
+  test('a resume stamped the same instant as its pause', () => {
+    const pause = { at: 60, pausedAt: iso('2026-12-06T10:00:30Z'), resumedAt: iso('2026-12-06T10:00:30Z') };
+    inEachZone((zone) => assert.equal(web.gapRowText(pause), server.gapRow(pause), zone));
+  });
 });
 
 /* ------------------------------------------------------ where rows go --- */

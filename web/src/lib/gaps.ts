@@ -78,15 +78,18 @@ function wallClock(date: Date): string {
 /**
  * The row shown in the transcript where a pause was, worded as the server's:
  * "Not recorded: 14:05–14:09 (4 min) — the microphone was taken, probably by
- * a call", or "Recording paused here" when the wall times are not known.
+ * a call", or "Recording paused here" when the wall times are not known, or
+ * the resume is stamped before the pause (two clocks that disagree), as the
+ * server's wallSpan() decides.
  */
 export function gapRowText(pause: PauseEntry): string {
-  const from = pause.pausedAt ? new Date(pause.pausedAt) : null;
-  const to = pause.resumedAt ? new Date(pause.resumedAt) : null;
-  if (!from || !to || Number.isNaN(from.getTime()) || Number.isNaN(to.getTime())) {
-    return 'Recording paused here';
-  }
-  const minutes = Math.max(1, Math.round((to.getTime() - from.getTime()) / 60_000));
+  if (!pause.pausedAt || !pause.resumedAt) return 'Recording paused here';
+  const from = new Date(pause.pausedAt);
+  const to = new Date(pause.resumedAt);
+  const ms = to.getTime() - from.getTime();
+  if (!Number.isFinite(ms) || ms < 0) return 'Recording paused here';
+  // At least one: "0 min" reads as though nothing was lost.
+  const minutes = Math.max(1, Math.round(ms / 60_000));
   return `Not recorded: ${wallClock(from)}–${wallClock(to)} (${minutes} min) — ${causeText(pause.reason)}`;
 }
 
