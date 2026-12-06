@@ -5,6 +5,7 @@ import * as convert from './convert.js';
 import { liveReplayCeiling, priceRun } from './estimate.js';
 import { HttpError, requireStatus, TooManyRuns, wrap } from './http-errors.js';
 import * as gcs from './gcs.js';
+import { REPLAY_LIVE_ATTEMPTS } from './gemini.js';
 import { createLiveSession } from './live-session.js';
 import { freeBytes } from './space.js';
 import { ledger } from './spend.js';
@@ -938,6 +939,9 @@ async function replayLive(id: string): Promise<'done' | 'deleted'> {
     meetingId: id,
     send: () => {},
     rollCall: false,
+    // The replay waits for each chunk, so it can afford every retry; the
+    // ceiling it was priced at counts them (liveReplayCeiling).
+    liveAttempts: REPLAY_LIVE_ATTEMPTS,
     onLimit: (err) => {
       if (limit !== undefined) return;
       limit = err.scope;
@@ -1008,6 +1012,10 @@ async function replayLive(id: string): Promise<'done' | 'deleted'> {
       // The last stretch, as a meeting's websocket does when it closes.
       await live.flushDigest(duration);
       replayed = duration;
+    } else {
+      // Stopped early: nothing more of the live steps is wanted, and the call
+      // out is not to be retried.
+      live.close();
     }
     // Nothing of the live steps may still be writing once transcription starts.
     await live.idle();

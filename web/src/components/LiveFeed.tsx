@@ -1,11 +1,26 @@
 import { memo, useEffect, useMemo, useRef, useState } from 'react';
+import { gapsInTail, interleave, type GapRow } from '../lib/gaps';
 import { formatElapsed } from '../lib/time';
 import type { DigestBlock, LiveLine } from '../types';
+
+/** No live text, or no recording, for a stretch: one line in the feed. */
+export function GapLine({ row }: { row: GapRow }) {
+  return (
+    <p className="feed-gap">
+      <span className="live-time">{formatElapsed(row.at)}</span>
+      {row.text}
+    </p>
+  );
+}
+
+const NO_GAPS: GapRow[] = [];
 
 export type FeedTab = 'summary' | 'transcript';
 
 interface Props {
   liveLines: LiveLine[];
+  /** Pauses and stretches with no live text, shown between the lines. */
+  gaps?: GapRow[];
   digest: DigestBlock[];
   /** Held by the parent so it survives the feed being unmounted (a pause). */
   tab: FeedTab;
@@ -24,6 +39,7 @@ interface Props {
  */
 function LiveFeed({
   liveLines,
+  gaps = NO_GAPS,
   digest,
   tab,
   onTabChange,
@@ -50,17 +66,34 @@ function LiveFeed({
   // transcript is safe on the server either way.
   const TAIL = 250;
   const truncated = !searching && visibleLines.length > TAIL;
-  const rendered = truncated ? visibleLines.slice(-TAIL) : visibleLines;
+  const rendered = useMemo(
+    () => (truncated ? visibleLines.slice(-TAIL) : visibleLines),
+    [truncated, visibleLines],
+  );
+
+  // Gap lines sit between the lines, but not in search results: they say
+  // nothing that matches. In the tail, only the gaps that go within it,
+  // including one just above its first line.
+  const shownGaps = useMemo(() => {
+    if (searching) return NO_GAPS;
+    return truncated
+      ? gapsInTail(visibleLines, visibleLines.length - TAIL, (line) => line.start, gaps)
+      : gaps;
+  }, [searching, truncated, visibleLines, gaps]);
 
   const lineElements = useMemo(
     () =>
-      rendered.map((line, i) => (
-        <p className="live-line" key={`${line.start}-${i}`}>
-          <span className="live-time">{formatElapsed(line.start)}</span>
-          {searching ? highlight(line.text, query.trim()) : line.text}
-        </p>
-      )),
-    [rendered, searching, query],
+      interleave(rendered, (line) => line.start, shownGaps).map((row) =>
+        row.kind === 'gap' ? (
+          <GapLine row={row.gap} key={row.gap.key} />
+        ) : (
+          <p className="live-line" key={`${row.item.start}-${row.index}`}>
+            <span className="live-time">{formatElapsed(row.item.start)}</span>
+            {searching ? highlight(row.item.text, query.trim()) : row.item.text}
+          </p>
+        ),
+      ),
+    [rendered, shownGaps, searching, query],
   );
 
   // Follow along, but never while the chair is reading back through it. Being
@@ -68,7 +101,7 @@ function LiveFeed({
   useEffect(() => {
     const el = feedRef.current;
     if (el && pinnedToBottom.current && !searching) el.scrollTop = el.scrollHeight;
-  }, [visibleLines, digest, searching, tab]);
+  }, [visibleLines, shownGaps, digest, searching, tab]);
 
   const onScroll = () => {
     const el = feedRef.current;
@@ -136,7 +169,7 @@ function LiveFeed({
             ) : (
               digest.map((block, i) => <Block block={block} key={`${block.start}-${i}`} />)
             )
-          ) : visibleLines.length === 0 ? (
+          ) : visibleLines.length === 0 && shownGaps.length === 0 ? (
             <p className="feed-empty">
               {searching ? `Nothing matching “${query.trim()}” yet.` : transcriptEmpty}
             </p>
@@ -152,7 +185,8 @@ function LiveFeed({
           )}
         </div>
 
-        {rewound && (tab === 'summary' ? digest.length > 0 : liveLines.length > 0) && (
+        {rewound &&
+          (tab === 'summary' ? digest.length > 0 : liveLines.length + gaps.length > 0) && (
           <button className="back-to-live" onClick={backToLive}>
             ↓ Back to live
           </button>

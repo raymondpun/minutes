@@ -1,14 +1,21 @@
-import { useEffect, useRef, useState } from 'react';
-import LiveFeed, { type FeedTab } from '../components/LiveFeed';
+import { useEffect, useMemo, useRef, useState } from 'react';
+import DebugLog from '../components/DebugLog';
+import LiveFeed, { GapLine, type FeedTab } from '../components/LiveFeed';
+import Notices, { type SpendLimitNotice } from '../components/Notices';
+import { feedGapRows, interleave, type Gap, type PauseEntry } from '../lib/gaps';
+import { pauseHeadline, savedUpToText, type DebugEntry } from '../lib/pauses';
 import { formatElapsed } from '../lib/time';
-import type { DigestBlock, LiveLine, MeetingMeta, SpendScope } from '../types';
+import type { DigestBlock, LiveLine, MeetingMeta, PauseReason } from '../types';
+
+export type { SpendLimitNotice };
 
 export type Phase = 'roll_call' | 'recording' | 'paused';
 
-/** The strictest spending limit live text has hit during this recording. */
-export interface SpendLimitNotice {
-  scope: SpendScope;
-  message: string;
+/** The pause in force. */
+export interface PauseNotice {
+  reason: PauseReason;
+  /** The server has not been told yet, and is being asked again. */
+  retrying: boolean;
 }
 
 /** The server stopped taking audio for this meeting. */
@@ -33,6 +40,17 @@ interface Props {
   spendLimit: SpendLimitNotice | null;
   ended: RecordingEnded | null;
   busy: boolean;
+  /** Set while paused. */
+  pause: PauseNotice | null;
+  /** "Recording continued…" after an automatic pause; null when there is none. */
+  continued: string | null;
+  onDismissContinued: () => void;
+  /** This recording's pauses, shown as gap lines in the live feed. */
+  pauseGaps: PauseEntry[];
+  /** Merged stretches with no live text. */
+  liveGaps: Gap[];
+  /** The ?debug=1 event log; null when it is off. */
+  debugLog: DebugEntry[] | null;
   onRollCallDone: () => void;
   onPause: () => void;
   onResume: () => void;
@@ -60,6 +78,12 @@ export default function Recording({
   spendLimit,
   ended,
   busy,
+  pause,
+  continued,
+  onDismissContinued,
+  pauseGaps,
+  liveGaps,
+  debugLog,
   onRollCallDone,
   onPause,
   onResume,
@@ -74,6 +98,12 @@ export default function Recording({
   const [tab, setTab] = useState<FeedTab>('summary');
   const [query, setQuery] = useState('');
 
+  const gaps = useMemo(() => feedGapRows(pauseGaps, liveGaps), [pauseGaps, liveGaps]);
+  const rollCallRows = useMemo(
+    () => interleave(liveLines, (line) => line.start, gaps),
+    [liveLines, gaps],
+  );
+
   useEffect(() => {
     setHistory((prev) => [...prev.slice(1), phase === 'paused' ? 0 : level]);
   }, [level, phase]);
@@ -82,7 +112,7 @@ export default function Recording({
   useEffect(() => {
     const el = feedRef.current;
     if (el && pinnedToBottom.current) el.scrollTop = el.scrollHeight;
-  }, [liveLines]);
+  }, [rollCallRows]);
 
   const onScroll = () => {
     const el = feedRef.current;
@@ -142,22 +172,26 @@ export default function Recording({
 
         <Meter history={history} level={level} quiet={quiet} note={deviceLabel} />
 
-        <Notices spendLimit={spendLimit} />
+        <Notices spendLimit={spendLimit} continued={continued} onDismiss={onDismissContinued} />
 
         <div className="live-feed" ref={feedRef} onScroll={onScroll}>
-          {liveLines.length === 0 ? (
+          {rollCallRows.length === 0 ? (
             <p className="feed-empty">
               Listening. Introductions will appear here within about twenty
               seconds — use that to check the far end of the table is being
               picked up before the meeting starts.
             </p>
           ) : (
-            liveLines.map((line, i) => (
-              <p className="live-line" key={`${line.start}-${i}`}>
-                <span className="live-time">{formatElapsed(line.start)}</span>
-                {line.text}
-              </p>
-            ))
+            rollCallRows.map((row) =>
+              row.kind === 'gap' ? (
+                <GapLine row={row.gap} key={row.gap.key} />
+              ) : (
+                <p className="live-line" key={`${row.item.start}-${row.index}`}>
+                  <span className="live-time">{formatElapsed(row.item.start)}</span>
+                  {row.item.text}
+                </p>
+              ),
+            )
           )}
         </div>
 
@@ -172,6 +206,11 @@ export default function Recording({
           </div>
         )}
 
+        <div className="controls">
+          <button className="btn-secondary" onClick={onPause} disabled={busy}>
+            Pause
+          </button>
+        </div>
         <button className="btn-ghost" onClick={onRollCallDone} disabled={busy}>
           Skip ahead — we’re done introducing
         </button>
@@ -180,6 +219,7 @@ export default function Recording({
           the phone alone. Recording is already running and nothing said now is
           lost — anyone arriving late can still say their name aloud.
         </p>
+        <DebugLog log={debugLog} />
       </div>
     );
   }
@@ -187,6 +227,8 @@ export default function Recording({
   /* -------------------------------------------------------------- paused -- */
 
   if (phase === 'paused') {
+    // The Pause button's own wording, or why recording paused by itself.
+    const headline = pause ? pauseHeadline(pause.reason) : null;
     return (
       <div className="recording">
         <div className="timer-block">
@@ -194,28 +236,45 @@ export default function Recording({
           <div className="timer-label">{meta.title}</div>
         </div>
 
-        <Notices spendLimit={spendLimit} />
+        <Notices spendLimit={spendLimit} continued={null} onDismiss={onDismissContinued} />
 
-        <div className="paused-state">
+        <div className="paused-state" role="alert">
           <span className="paused-mark">Paused</span>
-          <p className="sub" style={{ textAlign: 'center' }}>
-            The microphone is off and nothing is being recorded or transcribed.
-            The room can see the phone is no longer listening.
-          </p>
-          <p className="hint" style={{ textAlign: 'center' }}>
-            {formatElapsed(elapsed)} captured so far. Time spent paused does not
-            appear in the recording.
-          </p>
+          {headline ? (
+            <>
+              <p className="paused-headline">{headline}</p>
+              <p className="sub" style={{ textAlign: 'center' }}>
+                {savedUpToText(elapsed)}
+              </p>
+            </>
+          ) : (
+            <>
+              <p className="sub" style={{ textAlign: 'center' }}>
+                The microphone is off and nothing is being recorded or transcribed.
+                The room can see the phone is no longer listening.
+              </p>
+              <p className="hint" style={{ textAlign: 'center' }}>
+                {formatElapsed(elapsed)} captured so far. Time spent paused does not
+                appear in the recording.
+              </p>
+            </>
+          )}
+          {pause?.retrying && (
+            <p className="hint" style={{ textAlign: 'center' }}>
+              The server has not been told about the pause yet. Trying again…
+            </p>
+          )}
         </div>
 
         <div className="controls">
           <button className="btn-primary" onClick={onResume} disabled={busy}>
-            {busy ? 'Resuming…' : 'Resume'}
+            {busy ? 'Resuming…' : headline ? 'Continue recording' : 'Resume'}
           </button>
         </div>
         <button className="btn-ghost" onClick={onStop} disabled={busy}>
           End meeting & draft minutes
         </button>
+        <DebugLog log={debugLog} />
       </div>
     );
   }
@@ -260,10 +319,11 @@ export default function Recording({
         </div>
       )}
 
-      <Notices spendLimit={spendLimit} />
+      <Notices spendLimit={spendLimit} continued={continued} onDismiss={onDismissContinued} />
 
       <LiveFeed
         liveLines={liveLines}
+        gaps={gaps}
         digest={digest}
         tab={tab}
         onTabChange={setTab}
@@ -281,34 +341,7 @@ export default function Recording({
           {busy ? 'Finishing…' : 'End meeting'}
         </button>
       </div>
-    </div>
-  );
-}
-
-const LIMIT_TEXT: Record<SpendScope, string> = {
-  month: 'The monthly AI spending limit has been reached.',
-  day:
-    'Today’s AI spending limit has been reached. It resets at midnight UTC, and the ' +
-    'transcript and minutes may have to wait until then.',
-  meeting: 'This meeting’s AI spending limit has been reached.',
-  live:
-    'Live text has used its share of this meeting’s AI spending limit. The rest is kept ' +
-    'for the transcript and minutes.',
-};
-
-/**
- * A spending limit only stops the live text. The chair's first worry is the
- * recording, so the notice says up front that it is still running.
- */
-function Notices({ spendLimit }: { spendLimit: SpendLimitNotice | null }) {
-  return (
-    <div className="notices" role="status" aria-live="polite">
-      {spendLimit && (
-        <div className="banner warn">
-          <strong>Live text has paused. Recording continues.</strong>{' '}
-          {LIMIT_TEXT[spendLimit.scope]}
-        </div>
-      )}
+      <DebugLog log={debugLog} />
     </div>
   );
 }

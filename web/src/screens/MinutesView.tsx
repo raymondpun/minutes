@@ -1,5 +1,6 @@
-import { useState } from 'react';
+import { useMemo, useState } from 'react';
 import { api } from '../lib/api';
+import { interleave, pauseRows, type PauseEntry } from '../lib/gaps';
 import AiCost from '../components/AiCost';
 import ClipButton from '../components/ClipButton';
 import { runBlocked, runCostText } from '../lib/spend';
@@ -21,6 +22,10 @@ interface Props {
   minutes: Minutes;
   markdown: string;
   transcript: TranscriptSegment[];
+  /** Where recording stopped and started again; a gap row goes at each. */
+  pauses: PauseEntry[] | undefined;
+  /** Length of the audio, to leave out a pause the meeting ended in. */
+  durationSeconds: number | undefined;
   usage: MeetingUsage;
   /** Set when a later run failed and these minutes were kept. */
   redraftError?: string;
@@ -40,6 +45,8 @@ export default function MinutesView({
   minutes,
   markdown,
   transcript,
+  pauses,
+  durationSeconds,
   usage,
   redraftError,
   failedStage,
@@ -52,6 +59,10 @@ export default function MinutesView({
 }: Props) {
   const [copied, setCopied] = useState(false);
   const [showTranscript, setShowTranscript] = useState(false);
+  const transcriptRows = useMemo(
+    () => interleave(transcript, (segment) => segment.start, pauseRows(pauses, durationSeconds)),
+    [transcript, pauses, durationSeconds],
+  );
 
   const copy = async () => {
     try {
@@ -231,18 +242,24 @@ export default function MinutesView({
             of what was actually said.
           </p>
           <div className="stack" style={{ gap: 9, marginTop: 6 }}>
-            {transcript.map((segment, i) => (
-              <p className="transcript-line" key={i}>
-                <Quote
-                  evidence={{ time: segment.start, quote: '' }}
-                  meetingId={meetingId}
-                  playable={audioAvailable}
-                  timeOnly
-                />
-                <span className="who">{segment.speaker}</span>
-                {segment.text}
-              </p>
-            ))}
+            {transcriptRows.map((row) =>
+              row.kind === 'gap' ? (
+                <p className="transcript-gap" key={row.gap.key}>
+                  {row.gap.text}
+                </p>
+              ) : (
+                <p className="transcript-line" key={row.index}>
+                  <Quote
+                    evidence={{ time: row.item.start, quote: '' }}
+                    meetingId={meetingId}
+                    playable={audioAvailable}
+                    timeOnly
+                  />
+                  <span className="who">{row.item.speaker}</span>
+                  {row.item.text}
+                </p>
+              ),
+            )}
           </div>
           <a href={api.transcriptUrl(meetingId)} download style={{ marginTop: 12 }}>
             <button className="btn-secondary">Download transcript</button>

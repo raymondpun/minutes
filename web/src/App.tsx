@@ -1,11 +1,15 @@
-import { useCallback, useEffect, useRef, useState } from 'react';
+import { useCallback, useEffect, useMemo, useRef, useState } from 'react';
 import { api, ApiError, type CreateMeetingInput } from './lib/api';
-import { startRecorder, type RecorderHandle } from './lib/recorder';
+import { startRecorder, type RecorderCallbacks, type RecorderHandle } from './lib/recorder';
 import { Uplink } from './lib/uplink';
 import { ScreenLockGuard } from './lib/wakeLock';
+import { addGap, type Gap, type PauseEntry } from './lib/gaps';
+import { debugEnabled, newPauseId, pushEvent, secondsFromBytes, type DebugEntry } from './lib/pauses';
+import { createPauseController, type PauseController, type PauseState } from './lib/pauseController';
 import Setup from './screens/Setup';
 import Preflight from './screens/Preflight';
 import Recording, {
+  type PauseNotice,
   type Phase,
   type RecordingEnded,
   type SpendLimitNotice,
@@ -44,7 +48,7 @@ export default function App() {
   const [connected, setConnected] = useState(false);
   const [liveLines, setLiveLines] = useState<LiveLine[]>([]);
   const [digest, setDigest] = useState<DigestBlock[]>([]);
-  const [phase, setPhase] = useState<Phase>('roll_call');
+  const [phase, setPhaseState] = useState<Phase>('roll_call');
   const [namesHeard, setNamesHeard] = useState<string[]>([]);
   const [pendingBytes, setPendingBytes] = useState(0);
   const [deviceLabel, setDeviceLabel] = useState('');
@@ -54,6 +58,16 @@ export default function App() {
   /** Set when the server stopped taking audio for the meeting being recorded. */
   const [recordingEnded, setRecordingEnded] = useState<RecordingEnded | null>(null);
   const [monthUsage, setMonthUsage] = useState<MonthUsage | null>(null);
+  const [pause, setPauseState] = useState<PauseState | null>(null);
+  /** "Recording continued…", once an automatic pause has ended. */
+  const [continued, setContinued] = useState<string | null>(null);
+  /** This recording's pauses, for gap lines in the live feed. */
+  const [pauseGaps, setPauseGaps] = useState<PauseEntry[]>([]);
+  /** Merged stretches with no live text (the server's live_gap). */
+  const [liveGaps, setLiveGaps] = useState<Gap[]>([]);
+  /** ?debug=1: the last recorder events, for checking on a phone. */
+  const debug = useMemo(() => debugEnabled(window.location.search), []);
+  const [debugLog, setDebugLog] = useState<DebugEntry[]>([]);
 
   // Uploaded recordings.
   /** The file chosen on the setup screen; gone after a reload. */
@@ -63,13 +77,21 @@ export default function App() {
   /** Why the upload screen is asking for the file again, when the meeting itself does not say. */
   const [uploadNotice, setUploadNotice] = useState<string | null>(null);
 
-  const recorderRef = useRef<RecorderHandle | null>(null);
   const uplinkRef = useRef<Uplink | null>(null);
   const wakeLockRef = useRef<ScreenLockGuard | null>(null);
-  const startedAtRef = useRef<number>(0);
-  const deviceIdRef = useRef<string | undefined>(undefined);
-  /** Recorded seconds at the moment of the last pause, so the timer freezes. */
-  const recordedBeforePauseRef = useRef(0);
+  /** Bytes of audio passed to the uplink this recording: the clock. */
+  const capturedBytesRef = useRef(0);
+  /** The meeting being recorded, read by the pause controller after it awaits. */
+  const meetingIdRef = useRef<string | null>(null);
+  meetingIdRef.current = meta?.id ?? null;
+
+  const logEvent = useCallback(
+    (text: string) => {
+      if (!debug) return;
+      setDebugLog((prev) => pushEvent(prev, { at: Date.now(), text }));
+    },
+    [debug],
+  );
 
   /* ------------------------------------------------------------- home --- */
 
@@ -120,6 +142,71 @@ export default function App() {
     }
   };
 
+  /**
+   * What every recorder in a meeting reports to, whether it was started at the
+   * beginning or by Continue. `gen` ties its pause and level events to that
+   * recorder: once it is let go, they are ignored. Its audio is not: a tail
+   * passed on while it stops is still the meeting.
+   */
+  const recorderCallbacks = (uplink: Uplink, gen: number): RecorderCallbacks => {
+    const current = () => pauserRef.current?.isCurrent(gen) ?? false;
+    return {
+      onAudio: (pcm) => {
+        uplink.send(pcm);
+        capturedBytesRef.current += pcm.byteLength;
+        // The clock is the audio captured, not wall time: a pause, or a call
+        // holding the mic, is not in the recording.
+        setElapsed(secondsFromBytes(capturedBytesRef.current));
+        setPendingBytes(uplink.pendingBytes);
+      },
+      onLevel: (value) => {
+        if (current()) setLevel(value);
+      },
+      onError: (err) => setError(err.message),
+      onInterrupted: (reason) => pauserRef.current?.interrupted(gen, reason),
+      onRestored: () => pauserRef.current?.restored(gen),
+      // The recorder's own events (onEvent) already say hidden and visible.
+      onVisibility: () => {},
+      onEvent: logEvent,
+    };
+  };
+
+  // Pausing and continuing (#27) live in a controller made once: recorder
+  // events arrive outside React's render cycle, and it reads its own state
+  // after awaiting. Everything it reaches is stable or read through a ref.
+  const pauserRef = useRef<PauseController<Uplink, RecorderHandle> | null>(null);
+  if (!pauserRef.current) {
+    pauserRef.current = createPauseController<Uplink, RecorderHandle>(
+      {
+        meetingId: () => meetingIdRef.current,
+        pauseMeeting: (id, reason, pauseId) => api.pauseMeeting(id, reason, pauseId),
+        newPauseId,
+        resumeMeeting: (id, pause) => api.resumeMeeting(id, pause),
+        startRecorder: (gen, uplink, deviceId) =>
+          startRecorder(recorderCallbacks(uplink, gen), deviceId),
+        uplink: () => uplinkRef.current,
+        bytesCaptured: () => capturedBytesRef.current,
+        delay,
+        now: () => Date.now(),
+        vibrate: (ms) => void navigator.vibrate?.(ms),
+        log: logEvent,
+        statusOf: (err) => (err instanceof ApiError ? err.status : undefined),
+        micErrorMessage,
+      },
+      {
+        onPhase: setPhaseState,
+        onPause: setPauseState,
+        onGaps: setPauseGaps,
+        onContinued: setContinued,
+        onError: setError,
+        onBusy: setBusy,
+        onLevel: setLevel,
+        onDeviceLabel: setDeviceLabel,
+      },
+    );
+  }
+  const pauser = pauserRef.current;
+
   const beginRecording = async (deviceId?: string) => {
     if (!meta) return;
     setBusy(true);
@@ -137,9 +224,11 @@ export default function App() {
         // never has to press anything mid-roll-call.
         onRollCallEnded: (namesHeard) => {
           setNamesHeard(namesHeard);
-          setPhase('recording');
+          pauser.rollCallEnded();
         },
-        onSecondsRecorded: (seconds) => setElapsed(seconds),
+        // The clock counts the audio captured here; the server's count lags
+        // behind it, and following both made the timer flicker.
+        onSecondsRecorded: () => {},
         onConnectionChange: setConnected,
         // Sent once per connection per limit, so a reconnect can repeat one.
         // Keep the strictest seen: the monthly limit says the most.
@@ -148,42 +237,39 @@ export default function App() {
             prev && SCOPE_RANK[prev.scope] >= SCOPE_RANK[scope] ? prev : { scope, message },
           ),
         onRefused: () => void recordingRefused(meta.id),
+        onLiveGap: (start, end) => setLiveGaps((prev) => addGap(prev, { start, end })),
       });
 
-      const recorder = await startRecorder(
-        {
-          onAudio: (pcm) => {
-            uplink.send(pcm);
-            setPendingBytes(uplink.pendingBytes);
-          },
-          onLevel: setLevel,
-          onError: (err) => setError(err.message),
-        },
-        deviceId,
-      );
+      capturedBytesRef.current = 0;
+      setElapsed(0);
+      pauser.reset();
+      setLiveGaps([]);
+      setDebugLog([]);
+
+      await pauser.begin(uplink, deviceId);
 
       uplink.connect();
       uplinkRef.current = uplink;
-      recorderRef.current = recorder;
-      setDeviceLabel(recorder.deviceLabel);
 
-      const guard = new ScreenLockGuard();
+      const guard = new ScreenLockGuard((held) => {
+        if (wakeLockRef.current === guard) setWakeLockHeld(held);
+      });
       wakeLockRef.current = guard;
       setWakeLockHeld(await guard.acquire());
 
-      deviceIdRef.current = deviceId;
       await api.startMeeting(meta.id);
-      startedAtRef.current = Date.now();
-      recordedBeforePauseRef.current = 0;
-      setElapsed(0);
       setLiveLines([]);
       setDigest([]);
       setNamesHeard([]);
       setSpendLimit(null);
       setRecordingEnded(null);
-      setPhase('roll_call');
+      pauser.setPhase('roll_call');
       setView('recording');
+
+      // From here interruptions pause.
+      pauser.goLive();
     } catch (err) {
+      pauser.halt();
       setError(micErrorMessage(err));
       await teardown();
     } finally {
@@ -191,21 +277,14 @@ export default function App() {
     }
   };
 
-  // The server's byte count is the source of truth for elapsed time, but it
-  // only updates when a chunk lands. Tick locally in between so the timer does
-  // not look frozen if the connection drops.
+  // The backlog figure moves while nothing else does (a dropped connection).
   useEffect(() => {
-    if (view !== 'recording' || phase === 'paused' || recordingEnded) return;
+    if (view !== 'recording' || recordingEnded) return;
     const id = window.setInterval(() => {
-      setElapsed((prev) => {
-        const wall =
-          recordedBeforePauseRef.current + (Date.now() - startedAtRef.current) / 1000;
-        return Math.max(prev, wall);
-      });
       setPendingBytes(uplinkRef.current?.pendingBytes ?? 0);
     }, 1000);
     return () => window.clearInterval(id);
-  }, [view, phase, recordingEnded]);
+  }, [view, recordingEnded]);
 
   // A meeting in progress must survive a stray back-swipe or tab close.
   useEffect(() => {
@@ -225,9 +304,9 @@ export default function App() {
    * says so with what the meeting is doing now.
    */
   const recordingRefused = async (id: string) => {
+    pauser.halt();
     setRecordingEnded({ now: null });
-    await recorderRef.current?.stop().catch(() => {});
-    recorderRef.current = null;
+    await pauser.releaseMic();
     // Already closed itself; dropping it stops anything sending to it.
     uplinkRef.current = null;
     await wakeLockRef.current?.release().catch(() => {});
@@ -243,8 +322,8 @@ export default function App() {
   };
 
   const teardown = async () => {
-    await recorderRef.current?.stop().catch(() => {});
-    recorderRef.current = null;
+    pauser.halt();
+    await pauser.releaseMic();
     // Closing the uplink matters as much as stopping the mic. Left open it
     // reconnects forever, and a retry would leave the orphan still owning React
     // state -- dragging the timer backwards and fighting over the status pill.
@@ -259,93 +338,9 @@ export default function App() {
     setBusy(true);
     try {
       await api.rollCallDone(meta.id);
-      setPhase('recording');
+      if (pauser.phase() === 'roll_call') pauser.setPhase('recording');
     } catch (err) {
       setError(message(err));
-    } finally {
-      setBusy(false);
-    }
-  };
-
-  /**
-   * Pause releases the microphone rather than just muting the upload. The
-   * phone's recording indicator goes out, so the room can see it has actually
-   * stopped listening -- during a break or an off-the-record aside that matters
-   * more than the tokens saved.
-   */
-  const pauseRecording = async () => {
-    if (!meta) return;
-    setBusy(true);
-    try {
-      await recorderRef.current?.stop().catch(() => {});
-      recorderRef.current = null;
-      await uplinkRef.current?.drain(5_000);
-      setLevel(0);
-
-      // The microphone is already released, so the screen must say paused
-      // whether or not the server agrees. Showing "recording" over a dead
-      // microphone is the one state the chair must never be left in.
-      setPhase('paused');
-      recordedBeforePauseRef.current = elapsed;
-
-      const updated = await api.pauseMeeting(meta.id);
-      recordedBeforePauseRef.current = updated.durationSeconds ?? elapsed;
-      setElapsed(recordedBeforePauseRef.current);
-    } catch (err) {
-      setError(
-        `${message(err)} — the microphone is off and recording has stopped, but the server was not told.`,
-      );
-    } finally {
-      setBusy(false);
-    }
-  };
-
-  const resumeRecording = async () => {
-    if (!meta) return;
-    setBusy(true);
-    setError(null);
-    try {
-      const uplink = uplinkRef.current;
-      if (!uplink) throw new Error('Connection was lost. End the meeting and try again.');
-
-      // A previous resume may have half-succeeded. Starting a second capture
-      // graph over the first interleaves two PCM streams into one socket and
-      // corrupts the recording, so clear any existing one first.
-      await recorderRef.current?.stop().catch(() => {});
-      recorderRef.current = null;
-
-      const recorder = await startRecorder(
-        {
-          onAudio: (pcm) => {
-            uplink.send(pcm);
-            setPendingBytes(uplink.pendingBytes);
-          },
-          onLevel: setLevel,
-          onError: (err) => setError(err.message),
-        },
-        deviceIdRef.current,
-      );
-      recorderRef.current = recorder;
-
-      try {
-        await api.resumeMeeting(meta.id);
-      } catch (err) {
-        // The microphone is live but the server does not know the meeting
-        // resumed. Rather than leave it capturing behind a screen that says
-        // "the microphone is off", release it and stay honestly paused.
-        await recorder.stop().catch(() => {});
-        recorderRef.current = null;
-        setLevel(0);
-        throw err;
-      }
-
-      setDeviceLabel(recorder.deviceLabel);
-      // The clock continues from where the recording left off, not from zero:
-      // paused time does not exist in the audio.
-      startedAtRef.current = Date.now();
-      setPhase('recording');
-    } catch (err) {
-      setError(micErrorMessage(err));
     } finally {
       setBusy(false);
     }
@@ -356,6 +351,9 @@ export default function App() {
     setStopping(true);
     setError(null);
     try {
+      // Nothing pauses or continues from here on; a pause in progress gets a
+      // moment to finish.
+      await pauser.end();
       // Stop the mic first so no new audio arrives, then let the backlog drain
       // before telling the server the meeting is over -- otherwise it starts
       // transcribing while the last minute is still in flight. The drain has
@@ -364,8 +362,7 @@ export default function App() {
       // minutes of the meeting. The server refuses audio once /stop has closed
       // the recording file, so the socket is closed, and its close answered,
       // before /stop is sent.
-      await recorderRef.current?.stop().catch(() => {});
-      recorderRef.current = null;
+      await pauser.releaseMic();
       const uplink = uplinkRef.current;
       if (uplink) {
         await uplink.drain();
@@ -374,6 +371,7 @@ export default function App() {
       await teardown();
 
       await api.stopMeeting(meta.id);
+      pauser.clearPause();
       setView('review');
     } catch (err) {
       setError(message(err));
@@ -602,7 +600,10 @@ export default function App() {
     setLiveLines([]);
     setDigest([]);
     setElapsed(0);
-    setPhase('roll_call');
+    pauser.setPhase('roll_call');
+    pauser.reset();
+    setLiveGaps([]);
+    setDebugLog([]);
     setRecordingEnded(null);
     setError(null);
     setView('home');
@@ -677,9 +678,15 @@ export default function App() {
             onOpenMeeting={() => void openMeeting(meta.id)}
             onLeave={reset}
             busy={busy || stopping}
+            pause={pauseNotice(pause)}
+            continued={continued}
+            onDismissContinued={() => setContinued(null)}
+            pauseGaps={pauseGaps}
+            liveGaps={liveGaps}
+            debugLog={debug ? debugLog : null}
             onRollCallDone={finishRollCall}
-            onPause={pauseRecording}
-            onResume={resumeRecording}
+            onPause={() => void pauser.pauseCapture('manual')}
+            onResume={() => void pauser.resumeCapture('tap')}
             onStop={stopRecording}
           />
         </>
@@ -940,6 +947,8 @@ function ReviewBody({
         minutes={minutes}
         markdown={markdown}
         transcript={transcript}
+        pauses={meta.pauses}
+        durationSeconds={meta.durationSeconds}
         usage={snapshot.usage}
         redraftError={meta.error}
         failedStage={meta.failedStage}
@@ -1063,6 +1072,15 @@ function formatShortDate(iso: string): string {
     month: 'short',
     year: 'numeric',
   });
+}
+
+function delay(ms: number): Promise<void> {
+  return new Promise((resolve) => window.setTimeout(resolve, ms));
+}
+
+/** What the recording screen needs to know about the pause in force. */
+function pauseNotice(pause: PauseState | null): PauseNotice | null {
+  return pause ? { reason: pause.reason, retrying: pause.retrying } : null;
 }
 
 function message(err: unknown): string {

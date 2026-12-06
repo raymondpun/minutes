@@ -18,6 +18,37 @@ export type MeetingStatus =
 
 export type MeetingSource = 'microphone' | 'upload';
 
+/** Why capture stopped. 'hidden' is a notice only (D2) and never a pause reason. */
+export type InterruptionReason = 'ended' | 'muted' | 'suspended' | 'interrupted' | 'stalled';
+export type PauseReason = 'manual' | InterruptionReason;
+
+/**
+ * One pause in `MeetingMeta.pauses`. Every field but `at` is optional, so
+ * meta.json files from before they existed still load: `{ at }` alone is a
+ * manual pause that returns to recording.
+ */
+export interface Pause {
+  /** Recording-seconds where capture stopped. */
+  at: number;
+  /** Unused. */
+  label?: string;
+  /** Absent on old entries: treat as 'manual'. */
+  reason?: PauseReason;
+  /** ISO wall time of the pause. */
+  pausedAt?: string;
+  /** ISO wall time of the resume; absent while paused, or if the meeting ended paused. */
+  resumedAt?: string;
+  /** The phase to return to. */
+  resumeTo?: 'recording' | 'roll_call';
+  /**
+   * The id the phone gave this pause, so a retry or a late report of it is
+   * recognised. Never shown.
+   */
+  id?: string;
+  /** The ids of other pauses the server merged into this entry. Never shown. */
+  ids?: string[];
+}
+
 export interface UploadInfo {
   /** As the browser reported it. Display only. */
   fileName: string;
@@ -40,8 +71,8 @@ export interface MeetingMeta {
   endedAt?: string;
   /** Position in the recording, in seconds, where the roll call ended. */
   rollCallEndedAt?: number;
-  /** Where recording was paused, in recording-seconds. */
-  pauses: Array<{ at: number; label?: string }>;
+  /** Where recording was paused. */
+  pauses: Pause[];
   chair?: string;
   secretary?: string;
   expectedAttendees: string[];
@@ -302,4 +333,6 @@ export type ServerEvent =
   | { type: 'chunk_ack'; index: number; seconds: number }
   | { type: 'error'; message: string }
   /** Sent once per connection per scope. Recording carries on regardless. */
-  | { type: 'spend_limit'; scope: SpendScope; message: string };
+  | { type: 'spend_limit'; scope: SpendScope; message: string }
+  /** Recording-seconds with no live text: its chunk failed or was dropped. */
+  | { type: 'live_gap'; start: number; end: number };

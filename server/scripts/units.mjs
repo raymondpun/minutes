@@ -708,6 +708,575 @@ console.log('\n9. Transcript timing fitted to the audio');
   }
 }
 
+console.log('\n10. Gaps where the recording was paused (#27)');
+{
+  const {
+    gapPromptLine,
+    gapRow,
+    gapsIn,
+    hasPause,
+    linesWithGaps,
+    MAX_MERGED_IDS,
+    MAX_PAUSES,
+    pauseId,
+    pauseReason,
+    PROMPT_GAP_LINES,
+    reportedPause,
+    withPause,
+  } = await import('../dist/pauses.js');
+  const { minutesPrompt } = await import('../dist/prompts.js');
+
+  check(
+    'pause reasons: each listed one kept, anything else manual',
+    ['manual', 'ended', 'muted', 'suspended', 'interrupted', 'stalled'].every((r) => pauseReason(r) === r) &&
+      [undefined, null, '', 'hidden', 'MUTED', 3, {}, ['muted']].every((v) => pauseReason(v) === 'manual'),
+  );
+
+  const muted = { at: 760, reason: 'muted', pausedAt: '2026-12-06T02:05:10Z', resumedAt: '2026-12-06T02:09:05Z', resumeTo: 'recording' };
+  check(
+    'a pause with both wall times: how long, and the cause, with no clock times (R2)',
+    gapRow(muted) === 'Not recorded for about 4 min — the microphone was taken, probably by a call',
+    gapRow(muted),
+  );
+  // The same row in every time zone: no wall clock is read.
+  {
+    const zones = ['UTC', 'Asia/Hong_Kong', 'America/Los_Angeles', 'Pacific/Chatham'];
+    const script = `import('${new URL('../dist/pauses.js', import.meta.url).href}').then((m) => process.stdout.write(m.gapRow(${JSON.stringify(muted)})))`;
+    const rows = zones.map((TZ) => spawnSync(process.execPath, ['-e', script], { env: { ...process.env, TZ }, encoding: 'utf8' }).stdout);
+    check('the row is the same in every time zone', rows.every((r) => r === gapRow(muted)), JSON.stringify(rows));
+  }
+  check(
+    'minutes are rounded: 1 min 29 s is 1, 1 min 30 s is 2, 90 min is 90',
+    gapRow({ ...muted, resumedAt: '2026-12-06T02:06:39Z' }) === 'Not recorded for about 1 min — the microphone was taken, probably by a call' &&
+      gapRow({ ...muted, resumedAt: '2026-12-06T02:06:40Z' }) === 'Not recorded for about 2 min — the microphone was taken, probably by a call' &&
+      gapRow({ ...muted, reason: 'manual', resumedAt: '2026-12-06T03:35:10Z' }) === 'Not recorded for about 90 min — paused',
+    [gapRow({ ...muted, resumedAt: '2026-12-06T02:06:39Z' }), gapRow({ ...muted, resumedAt: '2026-12-06T02:06:40Z' }), gapRow({ ...muted, reason: 'manual', resumedAt: '2026-12-06T03:35:10Z' })].join(' | '),
+  );
+  const causes = { manual: 'paused', ended: 'the microphone stopped', stalled: 'no sound reached the app', suspended: 'the microphone was taken, probably by a call', interrupted: 'the microphone was taken, probably by a call' };
+  check(
+    'each cause in words',
+    Object.entries(causes).every(([reason, words]) => gapRow({ ...muted, reason }).endsWith(`— ${words}`)),
+  );
+  check('an old entry (no reason) reads as paused', gapRow({ ...muted, reason: undefined }).endsWith('— paused'));
+  check(
+    'a pause of seconds, or of none, is about 1 min, not 0',
+    gapRow({ ...muted, resumedAt: '2026-12-06T02:05:30Z' }) === 'Not recorded for about 1 min — the microphone was taken, probably by a call' &&
+      gapRow({ ...muted, resumedAt: muted.pausedAt }) === 'Not recorded for about 1 min — the microphone was taken, probably by a call',
+    gapRow({ ...muted, resumedAt: '2026-12-06T02:05:30Z' }),
+  );
+  check(
+    'without a valid span: "Recording paused here"',
+    gapRow({ at: 5 }) === 'Recording paused here' &&
+      gapRow({ ...muted, resumedAt: undefined }) === 'Recording paused here' &&
+      gapRow({ ...muted, pausedAt: undefined }) === 'Recording paused here' &&
+      gapRow({ ...muted, resumedAt: 'not a date' }) === 'Recording paused here' &&
+      gapRow({ ...muted, pausedAt: 'not a date' }) === 'Recording paused here' &&
+      // A resume stamped before its pause (two instances' clocks apart).
+      gapRow({ ...muted, resumedAt: '2026-12-06T02:05:09Z' }) === 'Recording paused here',
+  );
+
+  check(
+    'the minutes line',
+    gapPromptLine(muted) ===
+      'The recording was paused at 12:40 into the recording for about 4 minutes (the microphone was taken, probably by a call). Nothing said then was recorded.',
+    gapPromptLine(muted),
+  );
+  check(
+    'the minutes line for an old manual pause',
+    gapPromptLine({ at: 65 }) === 'The recording was paused at 01:05 into the recording. Nothing said then was recorded.',
+    gapPromptLine({ at: 65 }),
+  );
+
+  const old = { at: 300 };
+  const ended = { at: 900, reason: 'manual', pausedAt: '2026-12-06T02:20:00Z', resumeTo: 'recording' };
+  check(
+    'gaps in recording order; a meeting stopped while paused has no gap at its end',
+    JSON.stringify(gapsIn({ pauses: [muted, old, ended], durationSeconds: 900 }).map((p) => p.at)) === '[300,760]',
+    JSON.stringify(gapsIn({ pauses: [muted, old, ended], durationSeconds: 900 }).map((p) => p.at)),
+  );
+  check('a meta.json with no pauses at all has none', gapsIn({}).length === 0);
+  // R1: the pause the meeting ended in, with a few hundred ms of audio after
+  // its position (the recorder's last frames, flushed after it).
+  check(
+    'the pause the meeting ended in is no gap, even with audio recorded after its position (R1)',
+    JSON.stringify(gapsIn({ pauses: [muted, old, ended], durationSeconds: 900.4 }).map((p) => p.at)) === '[300,760]',
+    JSON.stringify(gapsIn({ pauses: [muted, old, ended], durationSeconds: 900.4 }).map((p) => p.at)),
+  );
+  check(
+    'and so without a durationSeconds at all',
+    JSON.stringify(gapsIn({ pauses: [muted, ended] }).map((p) => p.at)) === '[760]',
+    JSON.stringify(gapsIn({ pauses: [muted, ended] }).map((p) => p.at)),
+  );
+  check(
+    'an old { at } pause last: a gap when the recording went on after it, none when it ends there',
+    JSON.stringify(gapsIn({ pauses: [old], durationSeconds: 300.4 }).map((p) => p.at)) === '[300]' &&
+      JSON.stringify(gapsIn({ pauses: [{ at: 900 }], durationSeconds: 900 }).map((p) => p.at)) === '[]' &&
+      JSON.stringify(gapsIn({ pauses: [{ at: 900 }] }).map((p) => p.at)) === '[900]',
+    JSON.stringify(gapsIn({ pauses: [old], durationSeconds: 300.4 }).map((p) => p.at)),
+  );
+  check(
+    'a resumed last pause is always a gap',
+    JSON.stringify(gapsIn({ pauses: [muted], durationSeconds: 760 }).map((p) => p.at)) === '[760]',
+  );
+
+  const seg = (start, text) => ({ start, end: start + 5, speaker: 'Speaker 1', text });
+  const transcript = [seg(10, 'a'), seg(300, 'b'), seg(700, 'c'), seg(800, 'd')];
+  const lines = linesWithGaps(transcript, gapsIn({ pauses: [muted, old] }), (s) => s.text, (p) => `GAP ${p.at}`);
+  check(
+    'a gap goes after what was said before it, before what was said at or after it',
+    lines.join(',') === 'a,GAP 300,b,c,GAP 760,d',
+    lines.join(','),
+  );
+
+  const meta = { id: 'x', title: 'T', body: 'B', location: '', date: '2026-12-06', expectedAttendees: [], apologies: [], agenda: [], status: 'drafting', createdAt: '' };
+  const plain = minutesPrompt({ meta: { ...meta, pauses: [] }, transcript, speakers: [] });
+  check(
+    'with no pauses the minutes prompt has the transcript as before',
+    plain.includes(transcript.map((s) => `[${s.start.toFixed(1)}s] ${s.speaker}: ${s.text}`).join('\n')) &&
+      !plain.includes('The recording was paused') &&
+      minutesPrompt({ meta, transcript, speakers: [] }) === plain,
+  );
+  const withGap = minutesPrompt({ meta: { ...meta, pauses: [muted] }, transcript, speakers: [] });
+  check(
+    'with a pause, its line is in the transcript where it happened, and nothing else changed',
+    withGap === plain.replace('[700.0s] Speaker 1: c\n', `[700.0s] Speaker 1: c\n${gapPromptLine(muted)}\n`),
+    grepLine(withGap, 'The recording was paused'),
+  );
+
+  // R4: at most PROMPT_GAP_LINES gap lines, then one line counting the rest,
+  // where the first of the rest was.
+  {
+    const many = (n) =>
+      Array.from({ length: n }, (_, i) => ({ at: 10 * (i + 1), reason: 'manual', pausedAt: '2026-12-06T02:00:00Z', resumedAt: '2026-12-06T02:01:00Z', resumeTo: 'recording' }));
+    const long = Array.from({ length: 80 }, (_, i) => seg(10 * i + 5, `s${i}`));
+    const promptFor = (n) => minutesPrompt({ meta: { ...meta, pauses: many(n) }, transcript: long, speakers: [] });
+    const count = (text) => (text.match(/The recording was paused/g) ?? []).length;
+    const at50 = promptFor(50);
+    const at51 = promptFor(51);
+    const at70 = promptFor(70);
+    check(
+      `the minutes prompt has at most ${PROMPT_GAP_LINES} gap lines, then "…and <K> further pauses." (R4)`,
+      PROMPT_GAP_LINES === 50 &&
+        count(at50) === 50 && !at50.includes('further pause') &&
+        count(at70) === 50 && at70.includes('\n…and 20 further pauses.\n') &&
+        count(at51) === 50 && at51.includes('\n…and 1 further pause.\n'),
+      `50: ${count(at50)}; 51: ${count(at51)} + ${grepLine(at51, 'further')}; 70: ${count(at70)} + ${grepLine(at70, 'further')}`,
+    );
+    const lines70 = at70.split('\n');
+    const further = lines70.indexOf('…and 20 further pauses.');
+    check(
+      'the count goes where the first uncounted pause was, after the last gap line',
+      further > 0 &&
+        lines70[further - 1] === '[505.0s] Speaker 1: s50' &&
+        lines70[further + 1] === '[515.0s] Speaker 1: s51' &&
+        /paused at 08:20 into/.test(lines70.slice(0, further).filter((l) => l.startsWith('The recording')).at(-1)),
+      lines70.slice(further - 2, further + 2).join(' / '),
+    );
+  }
+
+  // R4: pauses merge when no audio was recorded between them, and are capped.
+  {
+    const p1 = { at: 10, reason: 'muted', pausedAt: '2026-12-06T02:00:00.000Z', resumeTo: 'recording' };
+    const resumed1 = { ...p1, resumedAt: '2026-12-06T02:01:00.000Z' };
+    const p2 = { at: 10, reason: 'stalled', pausedAt: '2026-12-06T02:02:00.000Z', resumeTo: 'roll_call' };
+    const merged = withPause([{ at: 2 }, resumed1], p2);
+    check(
+      'a pause at the same position as the last reuses it: new reason and phase, first pausedAt kept, resumedAt cleared (R4)',
+      JSON.stringify(merged) ===
+        JSON.stringify([{ at: 2 }, { at: 10, reason: 'stalled', pausedAt: '2026-12-06T02:00:00.000Z', resumeTo: 'roll_call' }]) &&
+        !('resumedAt' in merged[1]),
+      JSON.stringify(merged),
+    );
+    const appended = withPause([resumed1], { ...p2, at: 11 });
+    check('a pause after more audio is a new entry', appended.length === 2 && appended[1].at === 11 && appended[0] === resumed1, JSON.stringify(appended));
+    check(
+      'the first pause of a meeting is appended',
+      JSON.stringify(withPause(undefined, p1)) === JSON.stringify([p1]) && JSON.stringify(withPause([], p1)) === JSON.stringify([p1]),
+    );
+    const reported = { at: 10, reason: 'ended', pausedAt: '2026-12-06T02:03:00.000Z', resumedAt: '2026-12-06T02:04:00.000Z', resumeTo: 'recording' };
+    const mergedReported = withPause([resumed1], reported);
+    check(
+      'a pause reported with the resume, at the same position, gives the last entry its resumedAt',
+      JSON.stringify(mergedReported) ===
+        JSON.stringify([{ at: 10, reason: 'ended', pausedAt: '2026-12-06T02:00:00.000Z', resumeTo: 'recording', resumedAt: '2026-12-06T02:04:00.000Z' }]),
+      JSON.stringify(mergedReported),
+    );
+    check(
+      'an old { at } entry merged takes the new pausedAt, having none',
+      JSON.stringify(withPause([{ at: 10 }], p2)) === JSON.stringify([{ at: 10, reason: 'stalled', pausedAt: p2.pausedAt, resumeTo: 'roll_call' }]),
+      JSON.stringify(withPause([{ at: 10 }], p2)),
+    );
+
+    let list = [];
+    for (let i = 0; i < MAX_PAUSES + 50; i++) {
+      list = withPause(list, { at: i, reason: 'manual', pausedAt: `2026-12-06T02:00:${String(i % 60).padStart(2, '0')}.000Z`, resumeTo: 'recording' });
+      list[list.length - 1] = { ...list.at(-1), resumedAt: '2026-12-06T03:00:00.000Z' };
+    }
+    const folded = withPause(list, { at: 9_999, reason: 'muted', pausedAt: '2026-12-06T04:00:00.000Z', resumeTo: 'roll_call' });
+    check(
+      `at most ${MAX_PAUSES} entries: past it a pause folds into the last, never refused (R4)`,
+      MAX_PAUSES === 200 &&
+        list.length === MAX_PAUSES &&
+        folded.length === MAX_PAUSES &&
+        folded.at(-1).at === MAX_PAUSES - 1 &&
+        folded.at(-1).reason === 'muted' &&
+        folded.at(-1).resumeTo === 'roll_call' &&
+        !('resumedAt' in folded.at(-1)) &&
+        JSON.stringify(folded.slice(0, -1)) === JSON.stringify(list.slice(0, -1)),
+      `${list.length} then ${folded.length}; last ${JSON.stringify(folded.at(-1))}`,
+    );
+    const oversized = Array.from({ length: MAX_PAUSES + 5 }, (_, i) => ({ at: i }));
+    check(
+      'a record already over the cap (from before it) does not grow, and loses no entry',
+      withPause(oversized, { at: 9_999, reason: 'manual', resumeTo: 'recording' }).length === MAX_PAUSES + 5,
+    );
+
+    // R8: a fold at a different position spans recorded audio, so its wall
+    // times are dropped; a fold at the same position is R4's merge, unchanged.
+    const full = Array.from({ length: MAX_PAUSES }, (_, i) => ({
+      at: i,
+      reason: 'manual',
+      pausedAt: '2026-12-06T02:00:00.000Z',
+      resumedAt: '2026-12-06T02:01:00.000Z',
+      resumeTo: 'recording',
+      ...(i === MAX_PAUSES - 1 ? { id: 'lastentry1' } : {}),
+    }));
+    const lastAt = MAX_PAUSES - 1;
+    const foldPause = withPause(full, { at: 500, reason: 'muted', pausedAt: '2026-12-06T05:00:00.000Z', resumeTo: 'roll_call', id: 'newpause01' });
+    const fp = foldPause.at(-1);
+    check(
+      'past the cap, a pause at a different position folds in with no wall times: "Recording paused here" (R8)',
+      foldPause.length === MAX_PAUSES &&
+        JSON.stringify(fp) === JSON.stringify({ at: lastAt, reason: 'muted', resumeTo: 'roll_call', id: 'lastentry1', ids: ['newpause01'] }) &&
+        gapRow(fp) === 'Recording paused here',
+      JSON.stringify(fp),
+    );
+    const foldReported = withPause(full, {
+      at: 500, reason: 'stalled', pausedAt: '2026-12-06T05:00:00.000Z', resumedAt: '2026-12-06T05:30:00.000Z', resumeTo: 'recording',
+    }).at(-1);
+    check(
+      'past the cap, a reported pause (already resumed) folds in with no wall times either (R8)',
+      !('pausedAt' in foldReported) && !('resumedAt' in foldReported) && foldReported.at === lastAt && foldReported.reason === 'stalled' &&
+        gapRow(foldReported) === 'Recording paused here' &&
+        !/minute/.test(gapPromptLine(foldReported)),
+      `${JSON.stringify(foldReported)} / ${gapPromptLine(foldReported)}`,
+    );
+    const stamped = { ...fp, resumedAt: '2026-12-06T05:45:00.000Z' };
+    check(
+      'and once resumed it still reads "Recording paused here", and stays a gap in the transcript (R8)',
+      gapRow(stamped) === 'Recording paused here' &&
+        gapsIn({ pauses: [...foldPause.slice(0, -1), stamped], durationSeconds: 600 }).at(-1).at === lastAt &&
+        gapsIn({ pauses: foldPause, durationSeconds: 600 }).at(-1).at === lastAt,
+    );
+    const sameAtAtCap = withPause(full, { at: lastAt, reason: 'ended', pausedAt: '2026-12-06T05:00:00.000Z', resumedAt: '2026-12-06T05:10:00.000Z', resumeTo: 'recording' }).at(-1);
+    check(
+      'at the cap, a pause at the same position is still R4\'s merge: first pausedAt kept, new resumedAt (R8)',
+      sameAtAtCap.pausedAt === '2026-12-06T02:00:00.000Z' && sameAtAtCap.resumedAt === '2026-12-06T05:10:00.000Z' && sameAtAtCap.reason === 'ended',
+      JSON.stringify(sameAtAtCap),
+    );
+    const belowCap = withPause(full.slice(0, 3), { at: 2, reason: 'ended', pausedAt: '2026-12-06T05:00:00.000Z', resumedAt: '2026-12-06T05:10:00.000Z', resumeTo: 'recording' }).at(-1);
+    check(
+      'below the cap, a same-position merge keeps its wall times as before (R8)',
+      belowCap.pausedAt === '2026-12-06T02:00:00.000Z' && belowCap.resumedAt === '2026-12-06T05:10:00.000Z',
+      JSON.stringify(belowCap),
+    );
+  }
+
+  // R3: the pause sent with a resume, checked and clamped.
+  {
+    const created = '2026-12-06T01:00:00.000Z';
+    const now = new Date('2026-12-06T02:00:00.000Z');
+    const read = (value) => reportedPause(value, { createdAt: created, pauses: [] }, now);
+    check(
+      'a valid reported pause is kept, its time rewritten as the server\'s ISO string (R3)',
+      JSON.stringify(read({ reason: 'muted', pausedAt: '2026-12-06T09:30:00+08:00' })) ===
+        JSON.stringify({ reason: 'muted', pausedAt: '2026-12-06T01:30:00.000Z' }),
+      JSON.stringify(read({ reason: 'muted', pausedAt: '2026-12-06T09:30:00+08:00' })),
+    );
+    check(
+      'an invalid or missing reason is manual',
+      ['hidden', 'MUTED', 3, null, undefined, {}, ['muted']].every((reason) => read({ reason, pausedAt: '2026-12-06T01:30:00Z' }).reason === 'manual') &&
+        read({ pausedAt: '2026-12-06T01:30:00Z' }).reason === 'manual',
+    );
+    check(
+      'a time after now is now',
+      read({ reason: 'muted', pausedAt: '2099-01-01T00:00:00Z' }).pausedAt === now.toISOString(),
+      read({ reason: 'muted', pausedAt: '2099-01-01T00:00:00Z' }).pausedAt,
+    );
+    check(
+      'a time before the meeting was created is its creation',
+      read({ reason: 'muted', pausedAt: '2020-01-01T00:00:00Z' }).pausedAt === created,
+      read({ reason: 'muted', pausedAt: '2020-01-01T00:00:00Z' }).pausedAt,
+    );
+    check(
+      'an unreadable or missing time, or one that is not a string, is now',
+      ['not a date', '', 1_765_000_000_000, null, undefined, {}].every((pausedAt) => read({ reason: 'muted', pausedAt }).pausedAt === now.toISOString()) &&
+        read({ reason: 'muted' }).pausedAt === now.toISOString(),
+    );
+    check(
+      'nothing else from the request is kept',
+      Object.keys(read({ reason: 'muted', pausedAt: '2026-12-06T01:30:00Z', at: 5, resumedAt: 'x', label: '<b>' })).sort().join() === 'pausedAt,reason',
+    );
+    check(
+      'no pause object: nothing to record',
+      [undefined, null, 'muted', 3, true, ['muted']].every((value) => read(value) === null),
+    );
+  }
+
+  // R7: the lower bound is the later of the meeting's creation and the last
+  // entry's resume (or, with no usable resume, the time it paused at); with
+  // no bound usable, the reported pause has no pausedAt.
+  {
+    const now = new Date('2026-12-06T02:00:00.000Z');
+    const created = '2026-12-06T01:00:00.000Z';
+    const lastResumed = '2026-12-06T01:40:00.000Z';
+    const resumedEntry = { at: 10, reason: 'muted', pausedAt: '2026-12-06T01:35:00.000Z', resumedAt: lastResumed, resumeTo: 'recording' };
+    const at = (pausedAt, meta) => reportedPause({ reason: 'muted', pausedAt }, meta, now)?.pausedAt;
+    check(
+      'a time before the last pause\'s resume is that resume, though the meeting was created earlier (R7)',
+      at('2026-12-06T01:20:00Z', { createdAt: created, pauses: [{ at: 2 }, resumedEntry] }) === lastResumed,
+      at('2026-12-06T01:20:00Z', { createdAt: created, pauses: [{ at: 2 }, resumedEntry] }),
+    );
+    check(
+      'a time between the last resume and now is kept (R7)',
+      at('2026-12-06T01:50:00Z', { createdAt: created, pauses: [resumedEntry] }) === '2026-12-06T01:50:00.000Z',
+    );
+    check(
+      'only the last entry\'s times count, not an earlier one\'s (R7)',
+      at('2026-12-06T01:20:00Z', { createdAt: created, pauses: [resumedEntry, { at: 20 }] }) === '2026-12-06T01:20:00.000Z',
+      at('2026-12-06T01:20:00Z', { createdAt: created, pauses: [resumedEntry, { at: 20 }] }),
+    );
+    check(
+      'a creation later than the last resume is the bound: the later of the two wins (R7)',
+      at('2026-12-06T01:20:00Z', { createdAt: '2026-12-06T01:45:00.000Z', pauses: [resumedEntry] }) === '2026-12-06T01:45:00.000Z',
+    );
+    const unusable = [undefined, '', 'garbage', '2099-01-01T00:00:00.000Z', 1_765_000_000_000];
+    const lastPaused = resumedEntry.pausedAt;
+    check(
+      'a last resume that is missing, unreadable or after now is not used: the time that entry paused at is the bound (R7)',
+      unusable.every(
+        (resumedAt) => at('2020-01-01T00:00:00Z', { createdAt: created, pauses: [{ ...resumedEntry, resumedAt }] }) === lastPaused,
+      ),
+      unusable.map((resumedAt) => at('2020-01-01T00:00:00Z', { createdAt: created, pauses: [{ ...resumedEntry, resumedAt }] })).join(' '),
+    );
+    check(
+      'that entry\'s pause time is still only a lower bound: a later phone time is kept, and a creation later than it wins (R7)',
+      at('2026-12-06T01:50:00Z', { createdAt: created, pauses: [{ ...resumedEntry, resumedAt: undefined }] }) === '2026-12-06T01:50:00.000Z' &&
+        at('2020-01-01T00:00:00Z', { createdAt: '2026-12-06T01:38:00.000Z', pauses: [{ ...resumedEntry, resumedAt: 'garbage' }] }) ===
+          '2026-12-06T01:38:00.000Z',
+    );
+    check(
+      'a last entry with neither time usable leaves creation as the bound (R7)',
+      unusable.every(
+        (t) => at('2020-01-01T00:00:00Z', { createdAt: created, pauses: [{ ...resumedEntry, resumedAt: t, pausedAt: t }] }) === created,
+      ),
+      unusable.map((t) => at('2020-01-01T00:00:00Z', { createdAt: created, pauses: [{ ...resumedEntry, resumedAt: t, pausedAt: t }] })).join(' '),
+    );
+    check(
+      'a creation that is missing, unreadable or after now is not used: the last resume is the bound (R7)',
+      unusable.every(
+        (createdAt) => at('2020-01-01T00:00:00Z', { createdAt, pauses: [resumedEntry] }) === lastResumed,
+      ),
+      unusable.map((createdAt) => at('2020-01-01T00:00:00Z', { createdAt, pauses: [resumedEntry] })).join(' '),
+    );
+    const neither = [
+      {},
+      { createdAt: undefined, pauses: [] },
+      { createdAt: 'garbage', pauses: [{ at: 1 }] },
+      { createdAt: 'garbage', pauses: [null] },
+      {
+        createdAt: '2099-01-01T00:00:00.000Z',
+        pauses: [{ ...resumedEntry, pausedAt: '2099-01-01T00:00:00.000Z', resumedAt: '2099-01-01T00:00:00.000Z' }],
+      },
+      { createdAt: 1_765_000_000_000, pauses: [{ ...resumedEntry, pausedAt: 'garbage', resumedAt: undefined }] },
+      { createdAt: '', pauses: 'not a list' },
+    ];
+    const sent = ['2020-01-01T00:00:00Z', '2026-12-06T01:59:00Z', 'not a date', undefined];
+    check(
+      'with no bound usable, the reported pause has no pausedAt, whatever the phone sent: not now (R7)',
+      neither.every((meta) =>
+        sent.every((pausedAt) => {
+          const r = reportedPause({ reason: 'muted', pausedAt, pauseId: 'NoBound_00000001' }, meta, now);
+          return r !== null && !('pausedAt' in r) && r.reason === 'muted' && r.id === 'NoBound_00000001';
+        }),
+      ),
+      neither.map((meta) => JSON.stringify(reportedPause({ reason: 'muted', pausedAt: '2020-01-01T00:00:00Z' }, meta, now))).join(' '),
+    );
+    const unbounded = { at: 30, ...reportedPause({ reason: 'muted', pausedAt: '2026-12-06T01:59:00Z' }, {}, now), resumedAt: now.toISOString() };
+    check(
+      'and stored with its resume, it reads "Recording paused here" and drafts with no length (R7)',
+      gapRow(unbounded) === 'Recording paused here' && !/minute/.test(gapPromptLine(unbounded)),
+      `${gapRow(unbounded)} / ${gapPromptLine(unbounded)}`,
+    );
+    check(
+      'a time after now is still now, with both bounds in place (R7)',
+      at('2099-01-01T00:00:00Z', { createdAt: created, pauses: [resumedEntry] }) === now.toISOString(),
+    );
+  }
+
+  // R6: each pause carries the phone's id, so a late or repeated report of it
+  // is recognised. A bad id is ignored as though absent.
+  {
+    const good = 'Ab3_-xYz09QwErTy'; // 16, as the phone makes them
+    check(
+      'a pause id of 8 to 40 characters from [A-Za-z0-9_-] is accepted as sent (R6)',
+      pauseId(good) === good && pauseId('a'.repeat(8)) === 'a'.repeat(8) && pauseId('Z'.repeat(40)) === 'Z'.repeat(40),
+    );
+    const bad = [
+      'a'.repeat(41), // one too long
+      'a'.repeat(7), // one too short
+      '',
+      'abcdéfgh12', // unicode letter
+      'abcd\u{1F600}efgh', // emoji
+      'abcdefgh\n', // a trailing newline, which a `$` without the `m` flag must not let through
+      'abc defgh',
+      'abcd.efgh',
+      '../../etc/passwd',
+      '<script>x</script>',
+      12345678,
+      null,
+      undefined,
+      {},
+      ['abcdefgh'],
+    ];
+    check(
+      'anything else is no id at all: too long (41), too short, unicode, spaces, punctuation, not a string (R6)',
+      bad.every((value) => pauseId(value) === undefined),
+      bad.filter((value) => pauseId(value) !== undefined).map((v) => JSON.stringify(v)).join(' '),
+    );
+
+    const list = [{ at: 1 }, { at: 2, id: good }, { at: 3, id: 'otherid12' }];
+    check(
+      'a pause is found by its id; no id, an unknown id, or no list finds nothing (R6)',
+      hasPause(list, good) &&
+        hasPause(list, 'otherid12') &&
+        !hasPause(list, undefined) &&
+        !hasPause(list, 'unknown123') &&
+        !hasPause(undefined, good) &&
+        !hasPause([{ at: 1 }, null], good),
+    );
+
+    const created = '2026-12-06T01:00:00.000Z';
+    const now = new Date('2026-12-06T02:00:00.000Z');
+    const withId = reportedPause({ reason: 'muted', pausedAt: '2026-12-06T01:30:00Z', pauseId: good }, { createdAt: created }, now);
+    check(
+      'a reported pause keeps a valid id as `id` (R6)',
+      JSON.stringify(withId) === JSON.stringify({ reason: 'muted', pausedAt: '2026-12-06T01:30:00.000Z', id: good }),
+      JSON.stringify(withId),
+    );
+    const badIds = ['a'.repeat(41), 'abcdéfgh12', '<script>', 12345678, null];
+    check(
+      'a reported pause with a bad id is still recorded, with no id key (R6)',
+      badIds.every((pauseId) => {
+        const r = reportedPause({ reason: 'muted', pausedAt: '2026-12-06T01:30:00Z', pauseId }, { createdAt: created }, now);
+        return r && r.reason === 'muted' && !('id' in r);
+      }),
+    );
+    check(
+      'an old client\'s reported pause, with no id, is read as before (R6)',
+      JSON.stringify(reportedPause({ reason: 'muted', pausedAt: '2026-12-06T01:30:00Z' }, { createdAt: created }, now)) ===
+        JSON.stringify({ reason: 'muted', pausedAt: '2026-12-06T01:30:00.000Z' }),
+    );
+    check(
+      'only `pauseId` gives the id: an `id` field in the request is not read (R6)',
+      !('id' in reportedPause({ reason: 'muted', pausedAt: '2026-12-06T01:30:00Z', id: good }, { createdAt: created }, now)),
+    );
+
+    const first = { at: 10, reason: 'muted', pausedAt: '2026-12-06T02:00:00.000Z', resumedAt: '2026-12-06T02:01:00.000Z', resumeTo: 'recording', id: 'firstid123' };
+    const second = { at: 10, reason: 'stalled', pausedAt: '2026-12-06T02:02:00.000Z', resumeTo: 'recording', id: 'secondid12' };
+    check(
+      'a merge keeps the existing entry\'s id (R6)',
+      withPause([first], second)[0].id === 'firstid123',
+      JSON.stringify(withPause([first], second)),
+    );
+    const { id: _dropped, ...noId } = first;
+    check(
+      'a merge into an entry with no id takes the new one (R6)',
+      withPause([noId], second)[0].id === 'secondid12',
+      JSON.stringify(withPause([noId], second)),
+    );
+    const { id: _none, ...secondNoId } = second;
+    check(
+      'a merge where neither has an id leaves no id key (R6)',
+      !('id' in withPause([noId], secondNoId)[0]),
+      JSON.stringify(withPause([noId], secondNoId)),
+    );
+    check('a new entry is appended with its id as given', withPause([first], { ...second, at: 11 })[1].id === 'secondid12');
+    check(
+      'a new entry, and a merge where no id was merged away, has no `ids` key',
+      !('ids' in withPause([first], { ...second, at: 11 })[1]) &&
+        !('ids' in withPause([noId], second)[0]) &&
+        !('ids' in withPause([noId], secondNoId)[0]) &&
+        !('ids' in withPause([first], secondNoId)[0]),
+    );
+
+    // A merge keeps every id, not just the first, so a late /pause or a
+    // repeated resume carrying a merged-away id is still recognised.
+    const mergedOnce = withPause([first], second)[0];
+    check(
+      'a merge keeps the new entry\'s id in `ids` (R6)',
+      mergedOnce.id === 'firstid123' && JSON.stringify(mergedOnce.ids) === JSON.stringify(['secondid12']),
+      JSON.stringify(mergedOnce),
+    );
+    check(
+      'hasPause finds a merged-away id as well as the entry\'s own (R6)',
+      hasPause([mergedOnce], 'secondid12') && hasPause([mergedOnce], 'firstid123') && !hasPause([mergedOnce], 'thirdid123'),
+    );
+    const third = { ...second, reason: 'ended', id: 'thirdid123' };
+    const mergedTwice = withPause([mergedOnce], third)[0];
+    check(
+      'a second merge adds to `ids`, oldest first, and keeps the first id (R6)',
+      mergedTwice.id === 'firstid123' && JSON.stringify(mergedTwice.ids) === JSON.stringify(['secondid12', 'thirdid123']),
+      JSON.stringify(mergedTwice),
+    );
+    const dupes = [
+      withPause([mergedOnce], { ...second, id: 'secondid12' })[0],
+      withPause([mergedOnce], { ...second, id: 'firstid123' })[0],
+      withPause([{ ...first, ids: ['secondid12', 'secondid12', 'firstid123'] }], third)[0],
+    ];
+    check(
+      'no id is held twice, and the entry\'s own id is never in `ids` (R6)',
+      JSON.stringify(dupes[0].ids) === JSON.stringify(['secondid12']) &&
+        JSON.stringify(dupes[1].ids) === JSON.stringify(['secondid12']) &&
+        JSON.stringify(dupes[2].ids) === JSON.stringify(['secondid12', 'thirdid123']),
+      JSON.stringify(dupes.map((d) => d.ids)),
+    );
+    let run = [first];
+    const runIds = Array.from({ length: MAX_MERGED_IDS + 3 }, (_, i) => `runpause${String(i).padStart(2, '0')}`);
+    for (const id of runIds) run = withPause(run, { ...second, id });
+    const capped = run[0];
+    check(
+      `\`ids\` holds at most ${MAX_MERGED_IDS}, the oldest dropped first, and hasPause follows it (R6)`,
+      MAX_MERGED_IDS === 8 &&
+        run.length === 1 &&
+        capped.id === 'firstid123' &&
+        JSON.stringify(capped.ids) === JSON.stringify(runIds.slice(-MAX_MERGED_IDS)) &&
+        hasPause(run, runIds.at(-1)) &&
+        hasPause(run, runIds.at(-MAX_MERGED_IDS)) &&
+        !hasPause(run, runIds[0]) &&
+        hasPause(run, 'firstid123'),
+      JSON.stringify(capped.ids),
+    );
+    check(
+      'a stored `ids` that is not a list, or holds non-strings, is not trusted (R6)',
+      JSON.stringify(withPause([{ ...first, ids: 'secondid12' }], third)[0].ids) === JSON.stringify(['thirdid123']) &&
+        JSON.stringify(withPause([{ ...first, ids: [3, null, 'secondid12'] }], third)[0].ids) === JSON.stringify(['secondid12', 'thirdid123']) &&
+        !hasPause([{ at: 1, ids: 'secondid12' }], 'secondid12') &&
+        !hasPause([{ at: 1, ids: null }, null], 'secondid12'),
+    );
+
+    // Never rendered or sent to the model.
+    const resumed = { ...first, id: good, ids: ['MergedAway_00001', 'MergedAway_00002'] };
+    const prompt = minutesPrompt({ meta: { ...meta, pauses: [resumed] }, transcript, speakers: [] });
+    const secret = [good, ...resumed.ids, 'MergedAway'];
+    check(
+      'the id and the merged ids are in no gap row, no prompt line, and not in the minutes prompt (R6)',
+      secret.every((s) => !gapRow(resumed).includes(s) && !gapPromptLine(resumed).includes(s) && !prompt.includes(s)) &&
+        prompt.includes('The recording was paused at'),
+    );
+  }
+}
+
 /**
  * Minimal zip reader -- enough to pull the stored/deflated parts out of a .docx
  * without adding a dependency just for the tests.

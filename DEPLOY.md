@@ -107,13 +107,14 @@ Takes a minute. If this errors about billing, go back to 1.2.
 
 Optional, but do it. Without a bucket:
 
-- Meetings over ~5 minutes are transcribed in segments, and speaker labels drift
+- Meetings over ~5½ minutes are transcribed in segments, and speaker labels drift
   across every seam.
 - **Nothing survives a restart**, and with scale-to-zero that is between every
   meeting. Your history disappears.
 - The record of AI spending is lost at every restart too, so the
   [spending limits](README.md#spending-limits) start again from zero each time.
-- Audio cannot be retained, so the play buttons under each quote never work.
+- Audio is kept only on the instance, so the play buttons under each quote stop
+  working when it is replaced.
 - An uploaded recording has to be uploaded again after any restart between
   the upload and the end of the read-through.
 
@@ -407,7 +408,7 @@ terminal's **⋮ menu → Upload → File** and run:
 
 ```bash
 npm run check -- ~/test.m4a
-cat preflight-minutes.md
+cat server/preflight-minutes.md
 ```
 
 That prints the transcript, the name mapping with its evidence, and counts
@@ -429,7 +430,12 @@ Running from the home screen stops browser chrome stealing taps mid-meeting.
 
 **iPhone, before a long meeting:** Settings → Display & Brightness → Auto-Lock →
 Never. The app takes a wake lock where Safari supports it, but if the screen
-locks, iOS suspends the audio context and recording stops.
+locks, capture can stop until you come back to the page, and nothing said
+meanwhile is recorded. The app then pauses and marks the gap.
+
+**Any phone:** turn on Do Not Disturb or a Focus mode. A call takes the
+microphone in the same way. See
+[When a call takes the microphone](README.md#when-a-call-takes-the-microphone).
 
 **First meeting — use a low-stakes one:**
 
@@ -443,29 +449,41 @@ locks, iOS suspends the audio context and recording stops.
 
 # Part 5 — Deploy automatically on every push
 
-Optional. After this, pushing to `develop` redeploys with no terminal at all.
+Optional. `.github/workflows/deploy.yml` deploys on every push to `main`. It
+runs `npm run typecheck` and `npm test`, then `gcloud run deploy --source .`.
+It signs in to Google Cloud through Workload Identity Federation, so no key is
+stored in GitHub.
+
+Set that up once, in Cloud Shell, in the `minutes` folder, after the first
+`./deploy.sh` (it needs the `minutes-run` service account that `deploy.sh`
+creates):
 
 ```bash
-gcloud builds triggers create github \
-  --name=minutes-deploy \
-  --repo-name=minutes \
-  --repo-owner=raymondpun \
-  --branch-pattern='^develop$' \
-  --build-config=cloudbuild.yaml \
-  --region=europe-west1
+./setup-cicd.sh ray-minutes-app raymondpun/minutes
 ```
 
-You will be sent to the console once to **connect the GitHub repository** and
-install the Cloud Build GitHub App. The repo needs a `cloudbuild.yaml` — not
-present yet; ask and I'll add one.
+The workflow names the project (`ray-minutes-app`), the region
+(`europe-west1`), the identity provider and the deploy account itself. For
+another project, put the two values the script prints into `deploy.yml`, and
+change the project and region there too.
 
-Until then, updating is Part 2 again — still no `npm install`:
+It passes no env vars and leaves the permissions as they are, so the service
+keeps its configuration and stays private. Its last step reads `/api/health`
+without a token: while the service is private that answers `403`, and the run
+shows as failed even though the deploy went through.
+
+**Nothing runs it yet.** `main` is an empty commit (see [2.1](#21-get-the-code)),
+so until the code is on `main`, updating is Part 2 again — still no
+`npm install`:
 
 ```bash
 cd ~/minutes && git pull
 export GCS_BUCKET=ray-minutes-app-recordings
 ./deploy.sh ray-minutes-app europe-west1
 ```
+
+`./deploy.sh` makes the service public again: run the `remove-iam-policy-binding`
+command it prints at the end ([Locking it down](#locking-it-down)).
 
 ---
 
@@ -477,8 +495,9 @@ export GCS_BUCKET=ray-minutes-app-recordings
 set them on the service yourself.
 
 > **`deploy.sh` removes anything else.** It does not pass `MODEL_*`,
-> `SPEND_LIMIT_*`, `RUN_*`, `UPLOAD_*`, `FFMPEG_*` or
-> `TRANSCRIBE_PIECE_SECONDS`, and its `--set-env-vars` replaces all existing env
+> `SPEND_LIMIT_*`, `RUN_*`, `UPLOAD_*`, `FFMPEG_*`, `FFPROBE_PATH`, `LIVE_*`,
+> `DIGEST_INTERVAL_SECONDS`, `ROLL_CALL_MAX_SECONDS`,
+> `TRANSCRIBE_PIECE_SECONDS` or `CORS_ORIGINS`, and its `--set-env-vars` replaces all existing env
 > vars. Any you set by hand are gone after the next `./deploy.sh` and have to be
 > set again; until then the defaults below apply. Its location comes from
 > `VERTEX_LOCATION`, `global` if unset. The GitHub Actions deploy and a plain
@@ -511,6 +530,7 @@ set them on the service yourself.
 | `UPLOAD_ABANDON_HOURS` | `24` | Hours an upload may sit untouched before the sweep clears its files, at start-up and hourly. `0` = never. Unreadable or negative = `24` |
 | `FFMPEG_MEMORY_LIMIT_MB` | `1024` | Memory `ffmpeg` and `ffprobe` may reserve, through `prlimit`. `0` = no cap |
 | `FFMPEG_PATH` / `FFPROBE_PATH` | `ffmpeg` / `ffprobe` | The programs that check and convert an uploaded recording. The image has both |
+| `CORS_ORIGINS` | *unset* | Comma-separated origins allowed to call the API from another origin. Leave it unset on Cloud Run: the server serves the web app itself, from the same origin |
 
 An empty or unreadable `SPEND_LIMIT_*` value means the default, not "no limit".
 What the limits count and what happens when one is reached:
@@ -612,8 +632,8 @@ so identity comes from the environment rather than a string you paste:
   Google injects a token automatically. Nothing is stored anywhere.
 
 There is no key to rotate, none to leak in a screenshot, and nothing in this
-repo would be dangerous if it were public. `.env` holds a project ID, a region,
-a bucket name and a number.
+repo would be dangerous if it were public. `.env` holds a project ID, locations,
+a bucket name, model ids and numbers.
 
 ### If you ever do add a real secret
 
@@ -858,8 +878,8 @@ If you deploy with `./deploy.sh`, it removes all of them, so pass
 anything. To stop pinning a single region, use the
 [EU multi-region](#23-two-locations-not-one).
 
-**4. Check it.** `curl -s $URL/api/health` ([3.1](#31-confirm-the-config-landed))
-lists the model for each stage. An old `.env` overrides the defaults for
+**4. Check it.** The `/api/health` call in
+[3.1](#31-confirm-the-config-landed) lists the model for each stage. An old `.env` overrides the defaults for
 `npm run check` and `npm run dev` in the same way, so update that as well.
 
 ---

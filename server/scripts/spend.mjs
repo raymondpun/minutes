@@ -19,6 +19,8 @@ import net from 'node:net';
 import os from 'node:os';
 import path from 'node:path';
 import { Readable, Writable } from 'node:stream';
+import v8 from 'node:v8';
+import vm from 'node:vm';
 
 // Assigned, not defaulted: nothing here may run against a real project.
 process.env.GOOGLE_CLOUD_PROJECT = 'spend-test';
@@ -2269,6 +2271,54 @@ try {
     );
     rc2.ws.close();
 
+    // Paused in the roll call, then resumed back to it: the roll call still
+    // ends by itself through the socket, and marks where (#27). The frames
+    // still in flight when the phone paused cross the time limit while the
+    // meeting is paused; that must neither end the roll call then nor stop it
+    // ending after the resume.
+    const RC3 = (await api(base, 'POST', '/api/meetings', { title: 'ws' })).body.id;
+    await api(base, 'POST', `/api/meetings/${RC3}/start`);
+    config.rollCall.maxSeconds = 22;
+    config.spend.meetingUsd = 0;
+    const rc3 = await connect(RC3);
+    await sendSeconds(rc3, 21);
+    const paused3 = await api(base, 'POST', `/api/meetings/${RC3}/pause`, { reason: 'muted' });
+    await sendSeconds(rc3, 2); // 22 and 23 s: over the limit, while paused
+    await sleep(100);
+    const whilePaused = {
+      status: metaOf(RC3).status,
+      rollCallEndedAt: metaOf(RC3).rollCallEndedAt,
+      ended: rc3.events.some((e) => e.type === 'roll_call_ended'),
+    };
+    const resumed3 = await api(base, 'POST', `/api/meetings/${RC3}/resume`);
+    await sendSeconds(rc3, 1); // 24 s, back in the roll call
+    await until(() => metaOf(RC3).status === 'recording' && rc3.events.some((e) => e.type === 'roll_call_ended'));
+    await sleep(100);
+    const endings3 = rc3.events.filter((e) => e.type === 'roll_call_ended');
+    Object.assign(config.rollCall, DEFAULT_ROLL_CALL);
+    resetLimits();
+    check(
+      'paused in the roll call, frames over its time limit do not end it while paused',
+      paused3.body?.status === 'paused' &&
+        paused3.body.pauses.at(-1)?.resumeTo === 'roll_call' &&
+        whilePaused.status === 'paused' &&
+        whilePaused.rollCallEndedAt === undefined &&
+        !whilePaused.ended,
+      JSON.stringify(whilePaused),
+    );
+    check(
+      'resumed to the roll call, it ends by itself at the next frame, once, marking where',
+      resumed3.body?.status === 'roll_call' &&
+        metaOf(RC3).status === 'recording' &&
+        metaOf(RC3).rollCallEndedAt === 24 &&
+        endings3.length === 1 &&
+        endings3[0].at === 24 &&
+        metaOf(RC3).pauses.length === 1,
+      `resumed to ${resumed3.body?.status}; now ${metaOf(RC3).status}, ended at ${metaOf(RC3).rollCallEndedAt}, ` +
+        `${endings3.length} roll_call_ended`,
+    );
+    rc3.ws.close();
+
     // Frames held until after the client has gone.
     const E6 = '2026-12-02-early006';
     const release6 = fifoMeeting(E6);
@@ -2379,6 +2429,364 @@ try {
     check('a new connection is told again', fresh === 'month', fresh || 'none');
     three.ws.close();
     resetLimits();
+  }
+
+  /* ------------------------------------------------- live text in an outage --- */
+
+  section('9b. Live text during a model or network outage (#22)');
+  {
+    const { createLiveSession } = await import('../dist/live-session.js');
+    const { bytesPerSecond } = await import('../dist/config.js');
+    const MB = (bytes) => `${(bytes / 1e6).toFixed(1)} MB`;
+    const mins = (ms) => `${(ms / 60_000).toFixed(1)} min`;
+    /** What fetch throws: the reason is a code on its cause. */
+    const fetchFailed = (code, message) =>
+      new TypeError('fetch failed', { cause: Object.assign(new Error(message), { code }) });
+    const headersTimeout = () => fetchFailed('UND_ERR_HEADERS_TIMEOUT', 'Headers Timeout Error');
+    const connectTimeout = () => fetchFailed('UND_ERR_CONNECT_TIMEOUT', 'Connect Timeout Error');
+
+    /**
+     * Meeting time in virtual milliseconds. A model call that fails after a
+     * while, and callVertex's 2s/4s/8s backoffs, wait on this clock; each
+     * second of audio handed to the live session moves it on. An hour of
+     * meeting runs in a few seconds, with chunks arriving at their real rate.
+     */
+    function virtualClock() {
+      let now = 0;
+      const timers = [];
+      return {
+        now: () => now,
+        after: (ms) => new Promise((fire) => timers.push({ at: now + ms, fire })),
+        waiting: () => timers.length,
+        /** Fire every timer due by `t`, in order, letting what each one starts run first. */
+        async runTo(t, settle) {
+          for (;;) {
+            await settle();
+            timers.sort((a, b) => a.at - b.at);
+            if (timers.length === 0 || timers[0].at > t) break;
+            const next = timers.shift();
+            now = next.at;
+            next.fire();
+          }
+          now = Math.max(now, t);
+        },
+      };
+    }
+
+    /** A full collection, so what is still referenced can be measured. */
+    v8.setFlagsFromString('--expose-gc');
+    const gc = vm.runInNewContext('gc');
+    const buffersHeld = () => {
+      gc();
+      return process.memoryUsage().arrayBuffers;
+    };
+
+    /**
+     * A meeting of `seconds` with every live call failing `failAfterMs` after
+     * it is sent, then ended as the websocket closing ends it. Returns the most
+     * memory held in buffers in each half of the meeting, measured each minute
+     * after a collection, and how long after the end idle() resolved.
+     */
+    async function outage({ failAfterMs, error, seconds }) {
+      const clock = virtualClock();
+      useLedger(memStorage());
+      const n0 = requests.length;
+      sdk = (req) => {
+        // The test's own list of requests must not hold the audio.
+        req.contents = [];
+        return clock.after(failAfterMs).then(() => {
+          throw error();
+        });
+      };
+      onBackoff = (ms) => clock.after(ms);
+      const live = createLiveSession({ meetingId: '2026-12-06-outage01', send: () => {}, rollCall: false });
+      /** Whether the live session had nothing left to do, as of the last chunk queued. */
+      let probe = null;
+      /** Until the live steps are waiting on the clock, or have nothing left to do. */
+      const settle = async () => {
+        if (!probe) {
+          const p = { quiet: false };
+          probe = p;
+          void live.idle().then(() => (p.quiet = true));
+        }
+        for (let i = 0; i < 20_000; i++) {
+          if (clock.waiting() > 0) return;
+          if (probe.quiet) return void (probe = null);
+          await (i < 500 ? new Promise((r) => setImmediate(r)) : sleep(1));
+        }
+        throw new Error('the live steps neither finished nor waited on the clock');
+      };
+      const baseline = buffersHeld();
+      /** The most held in the first half of the meeting, and in the second. */
+      const peak = [0, 0];
+      try {
+        for (let s = 1; s <= seconds; s++) {
+          const before = live.chunkIndex;
+          live.hold(Buffer.alloc(bytesPerSecond));
+          live.reached(s);
+          if (live.chunkIndex > before) probe = null;
+          await clock.runTo(s * 1000, settle);
+          if (s % 60 === 59) {
+            const half = s <= seconds / 2 ? 0 : 1;
+            peak[half] = Math.max(peak[half], buffersHeld() - baseline);
+          }
+        }
+        // The end of the meeting, as the websocket closing does it.
+        live.close();
+        const endedAt = clock.now();
+        const callsBeforeEnd = requests.length;
+        let idleAt = null;
+        void live.idle().then(() => (idleAt = clock.now()));
+        while (idleAt === null && clock.now() < endedAt + 24 * 3_600_000) {
+          await clock.runTo(clock.now() + 60_000, settle);
+          await new Promise((r) => setImmediate(r));
+        }
+        return {
+          peak,
+          chunks: live.chunkIndex,
+          calls: requests.length - n0,
+          callsAfterEnd: requests.length - callsBeforeEnd,
+          idleAfterEnd: idleAt === null ? Infinity : idleAt - endedAt,
+        };
+      } finally {
+        sdk = null;
+        onBackoff = null;
+        spend.__setLedgerForTests(L);
+      }
+    }
+
+    // Google takes the request and never answers. fetch gives up after
+    // undici's five minutes without headers, which callVertex does not retry.
+    const hang = await outage({ failAfterMs: 300_000, error: headersTimeout, seconds: 3_600 });
+    // Bounded: no more held in the second half hour than in the first, give
+    // or take one 60s chunk, and never more than about eight minutes of audio.
+    const [firstHalf, secondHalf] = hang.peak;
+    check(
+      'an hour of live calls that hang until fetch gives up: the audio held does not grow with the outage',
+      secondHalf <= firstHalf + 60 * bytesPerSecond && Math.max(firstHalf, secondHalf) < 16e6,
+      `${hang.chunks} chunks, ${hang.calls - hang.callsAfterEnd} calls during the meeting; ` +
+        `at most ${MB(firstHalf)} of buffers held in the first half hour, ${MB(secondHalf)} in the second`,
+    );
+    check(
+      'and at the end, idle() waits no longer than the one call in flight (5 min), not for the backlog',
+      hang.idleAfterEnd <= 300_000,
+      `idle() resolved ${mins(hang.idleAfterEnd)} after the end, after ${hang.callsAfterEnd} more calls`,
+    );
+
+    // Through the websocket: a meeting whose live calls hang, then the socket
+    // closes. Nobody is left to read live text.
+    const acks = (events) => events.filter((e) => e.type === 'chunk_ack').length;
+    const M = (await api(base, 'POST', '/api/meetings', { title: 'ws' })).body.id;
+    await api(base, 'POST', `/api/meetings/${M}/start`);
+    await api(base, 'POST', `/api/meetings/${M}/roll-call-done`);
+    const hung = [];
+    sdk = () => {
+      const call = deferred();
+      hung.push(call);
+      return call.promise;
+    };
+    const ws = new WebSocket(`ws://127.0.0.1:${new URL(base).port}/ws?meeting=${M}`);
+    const events = [];
+    ws.on('message', (d) => events.push(JSON.parse(d.toString())));
+    ws.on('error', () => {});
+    const closed = new Promise((resolve) => ws.on('close', resolve));
+    await new Promise((resolve) => ws.on('open', resolve));
+    await until(() => events.some((e) => e.type === 'ready'));
+    // Ten minutes, a second at a time, each acknowledged before the next.
+    for (let i = 1; i <= 600; i++) {
+      ws.send(ONE_SECOND);
+      const end = Date.now() + 2_000;
+      while (acks(events) < i && Date.now() < end) await sleep(1);
+    }
+    const startedWhileOpen = hung.length;
+    /** Live chunks made by the last second, the first of them in flight. */
+    const made = events.filter((e) => e.type === 'chunk_ack').at(-1)?.index ?? 0;
+    ws.close();
+    await closed;
+    await sleep(50);
+    // The outage goes on: the call in flight, and every one after it, fails
+    // to connect.
+    const atClose = requests.length;
+    sdk = () => {
+      throw connectTimeout();
+    };
+    for (const call of hung) call.reject(connectTimeout());
+    await until(() => requests.length - atClose >= MAX_ATTEMPTS * made - startedWhileOpen, 3_000);
+    await sleep(100);
+    const afterClose = requests.length - atClose;
+    sdk = null;
+    check(
+      'when the socket closes, the live chunks still waiting are dropped: at most the call in flight retries',
+      afterClose <= MAX_ATTEMPTS - 1,
+      `${afterClose} live call(s) after the close: ${made} chunks made, ${startedWhileOpen} call started ` +
+        `while open, the rest queued behind it; up to ${MAX_ATTEMPTS} attempts each`,
+    );
+
+    section('9c. Live gaps, live attempts, and a roll call that ends during a pause (#22, #27)');
+    const { LIVE_ATTEMPTS, REPLAY_LIVE_ATTEMPTS } = await import('../dist/gemini.js');
+    const gaps = (sent) => JSON.stringify(sent.filter((e) => e.type === 'live_gap').map((e) => [e.start, e.end]));
+    /** `seconds` more audio, cut into one live chunk ending at `to`. */
+    const feed = (session, to, seconds) => {
+      for (let s = to - seconds + 1; s <= to; s++) {
+        session.hold(Buffer.alloc(bytesPerSecond));
+        session.reached(s, { final: s === to });
+      }
+    };
+    useLedger(memStorage());
+    try {
+      // A chunk that fails on every attempt.
+      const sent = [];
+      const failing = createLiveSession({ meetingId: '2026-12-06-gaps0001', send: (e) => sent.push(e), rollCall: false });
+      sdk = () => {
+        throw new ApiError({ status: 503, message: 'overloaded' });
+      };
+      const n0 = requests.length;
+      feed(failing, 20, 20);
+      await failing.idle();
+      check(
+        `a live chunk is tried ${LIVE_ATTEMPTS} times, not ${MAX_ATTEMPTS}, then reported as a live_gap over its span`,
+        LIVE_ATTEMPTS === 2 && requests.length - n0 === LIVE_ATTEMPTS && gaps(sent) === '[[0,20]]',
+        `${requests.length - n0} attempt(s); gaps ${gaps(sent)}`,
+      );
+
+      // One call out, one waiting: a newer chunk replaces the waiting one.
+      const sent2 = [];
+      const hung2 = [];
+      sdk = () => {
+        const call = deferred();
+        hung2.push(call);
+        return call.promise;
+      };
+      const queued = createLiveSession({ meetingId: '2026-12-06-gaps0002', send: (e) => sent2.push(e), rollCall: false });
+      const n1 = requests.length;
+      feed(queued, 20, 20); // out
+      feed(queued, 25, 5); // waits
+      feed(queued, 30, 5); // replaces it
+      await sleep(20);
+      check(
+        'a chunk replaced while it waited is reported as a live_gap, and only one call is out',
+        gaps(sent2) === '[[20,25]]' && requests.length - n1 === 1,
+        `gaps ${gaps(sent2)}; ${requests.length - n1} call(s) out`,
+      );
+      queued.close();
+      // The call out fails in a way that is normally retried. Any later call
+      // fails the same way at once, so a retry that should not happen shows
+      // up as a count, not as a call that never answers.
+      sdk = () => {
+        throw new ApiError({ status: 503, message: 'overloaded' });
+      };
+      hung2[0].reject(new ApiError({ status: 503, message: 'overloaded' }));
+      const settled = await Promise.race([queued.idle().then(() => true), sleep(3_000).then(() => false)]);
+      check(
+        'after close(), the call out is not retried and the waiting chunk is never sent',
+        settled && requests.length - n1 === 1,
+        `${requests.length - n1} call(s) in all${settled ? '' : '; idle() had not resolved after 3 s'}`,
+      );
+
+      // Nothing after close() queues anything: audio handed over is not kept,
+      // and the recording reaching a chunk's length starts no call.
+      const shut = createLiveSession({ meetingId: '2026-12-06-gaps0003', send: () => {}, rollCall: false });
+      shut.close();
+      const n3 = requests.length;
+      const heldBefore = buffersHeld();
+      // 1,000 seconds of audio in separate buffers: 32 MB, if they were kept.
+      for (let s = 1; s <= 1_000; s++) shut.hold(Buffer.alloc(bytesPerSecond));
+      // Freed buffers are counted out after the collection, not during it.
+      buffersHeld();
+      await sleep(50);
+      const heldAfter = buffersHeld() - heldBefore;
+      check(
+        'after close(), hold() keeps no audio',
+        heldAfter < 8e6,
+        `${(heldAfter / 1e6).toFixed(1)} MB more held after 1,000 s of frames`,
+      );
+      feed(shut, 20, 20);
+      await shut.idle();
+      check(
+        'after close(), reaching a chunk\'s length sends no live call',
+        requests.length === n3 && shut.chunkIndex === 0,
+        `${requests.length - n3} call(s), chunk index ${shut.chunkIndex}`,
+      );
+
+      // The upload replay's option: more attempts for each live chunk.
+      const sent4 = [];
+      const patient = createLiveSession({
+        meetingId: '2026-12-06-gaps0004',
+        send: (e) => sent4.push(e),
+        rollCall: false,
+        liveAttempts: REPLAY_LIVE_ATTEMPTS,
+      });
+      const n4 = requests.length;
+      feed(patient, 20, 20);
+      await patient.idle();
+      check(
+        `with liveAttempts: REPLAY_LIVE_ATTEMPTS, a live chunk is tried ${REPLAY_LIVE_ATTEMPTS} times (MAX_ATTEMPTS), then reported as a gap`,
+        REPLAY_LIVE_ATTEMPTS === MAX_ATTEMPTS && requests.length - n4 === REPLAY_LIVE_ATTEMPTS && gaps(sent4) === '[[0,20]]',
+        `${requests.length - n4} attempt(s); gaps ${gaps(sent4)}`,
+      );
+    } finally {
+      sdk = null;
+      spend.__setLedgerForTests(L);
+    }
+
+    // The roll-call check says "finished" while the chair has paused.
+    {
+      const R = (await api(base, 'POST', '/api/meetings', { title: 'roll call' })).body.id;
+      await api(base, 'POST', `/api/meetings/${R}/start`);
+      const verdict = deferred();
+      sdk = (req) =>
+        req.config.responseSchema
+          ? verdict.promise.then(() => ok200(JSON.stringify({ finished: true, namesHeard: [], reason: 'done' }), usage(100, 10)))
+          : ok200('I am the chair', usage(100, 10));
+      const sent = [];
+      const rollCall = createLiveSession({ meetingId: R, send: (e) => sent.push(e) });
+      try {
+        const n2 = requests.length;
+        feed(rollCall, 20, 20);
+        await until(() => requests.slice(n2).some((r) => r.config.responseSchema));
+        const paused = await api(base, 'POST', `/api/meetings/${R}/pause`, { reason: 'muted' });
+        verdict.resolve();
+        await rollCall.idle();
+        const after = (await api(base, 'GET', `/api/meetings/${R}`)).body.meta;
+        check(
+          'a roll call that ends while paused leaves the meeting paused, marks where it ended, and resumes to the meeting proper',
+          paused.body.pauses.at(-1).resumeTo === 'roll_call' &&
+            after.status === 'paused' &&
+            after.rollCallEndedAt === 20 &&
+            after.pauses.at(-1).resumeTo === 'recording' &&
+            sent.some((e) => e.type === 'roll_call_ended'),
+          JSON.stringify({ status: after.status, rollCallEndedAt: after.rollCallEndedAt, pauses: after.pauses }),
+        );
+        const resumed = await api(base, 'POST', `/api/meetings/${R}/resume`);
+        check('and resume then goes to recording', resumed.body.status === 'recording', resumed.body.status);
+      } finally {
+        sdk = null;
+        rollCall.close();
+        await api(base, 'DELETE', `/api/meetings/${R}`);
+      }
+    }
+
+    // A closed session's reached() starts nothing, not even the roll call's
+    // time limit, which would otherwise end a roll call nobody is recording.
+    {
+      const C = (await api(base, 'POST', '/api/meetings', { title: 'closed roll call' })).body.id;
+      await api(base, 'POST', `/api/meetings/${C}/start`);
+      const sent = [];
+      const closedSession = createLiveSession({ meetingId: C, send: (e) => sent.push(e) });
+      try {
+        closedSession.close();
+        closedSession.reached(config.rollCall.maxSeconds + 1);
+        await closedSession.idle();
+        const after = (await api(base, 'GET', `/api/meetings/${C}`)).body.meta;
+        check(
+          'after close(), reached() past the roll call\'s time limit does not end it',
+          after.status === 'roll_call' && after.rollCallEndedAt === undefined && !sent.some((e) => e.type === 'roll_call_ended'),
+          JSON.stringify({ status: after.status, rollCallEndedAt: after.rollCallEndedAt, events: sent.map((e) => e.type) }),
+        );
+      } finally {
+        await api(base, 'DELETE', `/api/meetings/${C}`);
+      }
+    }
   }
 
   /* ----------------------------------------------- bucket and cold starts --- */

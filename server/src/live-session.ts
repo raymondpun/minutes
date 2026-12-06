@@ -3,6 +3,7 @@ import * as store from './store.js';
 import { transcribeChunk } from './pipeline/live.js';
 import { buildDigest } from './pipeline/digest.js';
 import { checkRollCall } from './pipeline/rollcall.js';
+import { LIVE_ATTEMPTS } from './gemini.js';
 import { SpendLimitError } from './spend.js';
 import { pcmDurationSeconds } from './wav.js';
 import type { ServerEvent, SpendScope } from './types.js';
@@ -69,6 +70,12 @@ export interface LiveSessionOptions {
   rollCall?: boolean;
   /** Called once per kind of limit, the first time a live call is refused by it. */
   onLimit?: (err: SpendLimitError) => void;
+  /**
+   * Attempts for each live chunk. A live meeting keeps LIVE_ATTEMPTS: its
+   * text is only useful while the meeting is still on that chunk. The upload
+   * replay passes REPLAY_LIVE_ATTEMPTS, and liveReplayCeiling prices that.
+   */
+  liveAttempts?: number;
 }
 
 export interface LiveSession {
@@ -81,17 +88,30 @@ export interface LiveSession {
    * is held; `final` queues whatever is held, however short.
    */
   reached(seconds: number, opts?: { final?: boolean }): void;
-  /** Drop held audio that will now never be sent. */
-  discardPending(): void;
+  /**
+   * Nobody is left to read live text. Drops the held audio and the chunk
+   * waiting its turn, and nothing queues after this. The call already out may
+   * finish, but is not retried. Summaries can still be flushed.
+   */
+  close(): void;
   /** Write the trailing summary block, if there is enough to summarise. */
   flushDigest(seconds: number): Promise<void>;
   /** Resolves once every queued live chunk, summary and roll call check has finished. */
   idle(): Promise<void>;
 }
 
+/** Audio for one live call, and the stretch of the recording it covers. */
+interface LiveChunk {
+  index: number;
+  audio: Buffer;
+  start: number;
+  end: number;
+}
+
 export function createLiveSession(opts: LiveSessionOptions): LiveSession {
   const { meetingId, send } = opts;
   const watchRollCall = opts.rollCall ?? true;
+  const liveAttempts = opts.liveAttempts ?? LIVE_ATTEMPTS;
 
   /** Work started but not awaited by its caller, so idle() can wait for it. */
   const inFlight = new Set<Promise<unknown>>();
@@ -123,8 +143,21 @@ export function createLiveSession(opts: LiveSessionOptions): LiveSession {
   let pendingBytes = 0;
   let chunkIndex = 0;
   let tail = '';
-  /** Serialises live transcriptions so chunks come back in order. */
-  let liveQueue: Promise<void> = Promise.resolve();
+
+  /**
+   * One live call out at a time, so chunks come back in order, and at most one
+   * chunk waiting behind it. In an outage each call can take minutes, and an
+   * unbounded queue held every chunk's audio for as long as the outage lasted,
+   * then paid for all of them after it, long after anyone wanted the text. A
+   * newer chunk replaces the waiting one: the newest text is the useful one.
+   */
+  let liveRunning = false;
+  let liveWaiting: LiveChunk | null = null;
+  let closed = false;
+
+  /** This stretch will have no live text. The audio is unaffected. */
+  const reportGap = ({ start, end }: { start: number; end: number }) =>
+    send({ type: 'live_gap', start, end });
 
   // Roll-call state. The phase ends by itself; the button is only a shortcut.
   const rollCallText: string[] = [];
@@ -169,10 +202,27 @@ export function createLiveSession(opts: LiveSessionOptions): LiveSession {
       if (!verdict.finished) return;
 
       rollCallDone = true;
-      await store.patchMeta(meetingId, {
-        status: 'recording',
-        rollCallEndedAt: nowSeconds,
+      // Decided against the record as it is now, not as it was before the
+      // check went out: the chair may have ended the roll call meanwhile, or
+      // paused. A pause then still ends the roll call here, and its resume goes
+      // to the meeting proper; writing 'recording' over it would have
+      // un-paused a meeting nobody was recording.
+      let ended = false;
+      await store.updateMeta(meetingId, (now) => {
+        if (now.status === 'roll_call') {
+          ended = true;
+          return { status: 'recording', rollCallEndedAt: nowSeconds };
+        }
+        const pauses = [...(now.pauses ?? [])];
+        const last = pauses.at(-1);
+        if (now.status === 'paused' && last?.resumeTo === 'roll_call') {
+          ended = true;
+          pauses[pauses.length - 1] = { ...last, resumeTo: 'recording' };
+          return { rollCallEndedAt: nowSeconds, pauses };
+        }
+        return null;
       });
+      if (!ended) return;
       // Count, not names. Cloud Logging retains for 30 days by default and is
       // readable by anyone with project viewer -- a wider audience than the
       // meeting had. This was the only line putting attendees' names there,
@@ -248,17 +298,65 @@ export function createLiveSession(opts: LiveSessionOptions): LiveSession {
     }
   };
 
+  /** Transcribe one chunk, then start the one waiting, if any. */
+  const runLive = (chunk: LiveChunk): void => {
+    liveRunning = true;
+    void track(
+      transcribeLive(chunk).finally(() => {
+        liveRunning = false;
+        const next = liveWaiting;
+        liveWaiting = null;
+        // Started before this call's promise settles, so idle() sees it.
+        if (next && !closed) runLive(next);
+      }),
+    );
+  };
+
+  const transcribeLive = async ({ index, audio, start, end }: LiveChunk): Promise<void> => {
+    try {
+      const text = cutToBytes(
+        await transcribeChunk(audio, tail, meetingId, () => !closed, liveAttempts),
+        LIVE_TEXT_MAX_BYTES,
+      );
+      if (!text) return;
+      tail = text.slice(-240);
+      await store.appendLive(meetingId, { start, end, text });
+      send({ type: 'live', start, end, text });
+
+      if (watchRollCall) {
+        rollCallText.push(text);
+        void track(maybeEndRollCall(end));
+      }
+
+      digestBuffer.push(text);
+      void track(maybeDigest(end));
+    } catch (err) {
+      // A failed live chunk is cosmetic -- the audio is already safe on disk
+      // and the real transcript is built from that at the end. A limit is
+      // told once as spend_limit, not as a gap per chunk; a deleted meeting
+      // has nobody to tell.
+      if (reportLimit(err)) return;
+      if (err instanceof store.MeetingDeleted) return;
+      console.warn(`[live] chunk ${index} failed:`, err);
+      reportGap({ start, end });
+    }
+  };
+
   return {
     get chunkIndex() {
       return chunkIndex;
     },
 
     hold(frame) {
+      // Nothing is held for a session nobody reads: it would only be dropped.
+      if (closed) return;
       pending.push(frame);
       pendingBytes += frame.length;
     },
 
     reached(seconds, { final = false } = {}) {
+      // Nothing queues after close(), not even a roll call check.
+      if (closed) return;
       if (!rollCallDone && seconds >= config.rollCall.maxSeconds) {
         void track(maybeEndRollCall(seconds));
       }
@@ -266,41 +364,32 @@ export function createLiveSession(opts: LiveSessionOptions): LiveSession {
       if (pendingBytes === 0) return;
       if (!final && pendingBytes < liveChunkBytes(seconds)) return;
 
-      const chunk = Buffer.concat(pending);
-      const endsAt = seconds;
-      const startsAt = Math.max(0, endsAt - pcmDurationSeconds(chunk.length));
-      const index = chunkIndex++;
+      const audio = Buffer.concat(pending);
+      const end = seconds;
+      const chunk: LiveChunk = {
+        index: chunkIndex++,
+        audio,
+        start: Math.max(0, end - pcmDurationSeconds(audio.length)),
+        end,
+      };
       pending = [];
       pendingBytes = 0;
 
-      liveQueue = track(
-        liveQueue.then(async () => {
-          try {
-            const text = cutToBytes(await transcribeChunk(chunk, tail, meetingId), LIVE_TEXT_MAX_BYTES);
-            if (!text) return;
-            tail = text.slice(-240);
-            await store.appendLive(meetingId, { start: startsAt, end: endsAt, text });
-            send({ type: 'live', start: startsAt, end: endsAt, text });
-
-            if (watchRollCall) {
-              rollCallText.push(text);
-              void track(maybeEndRollCall(endsAt));
-            }
-
-            digestBuffer.push(text);
-            void track(maybeDigest(endsAt));
-          } catch (err) {
-            // A failed live chunk is cosmetic -- the audio is already safe on
-            // disk and the real transcript is built from that at the end.
-            if (!reportLimit(err)) console.warn(`[live] chunk ${index} failed:`, err);
-          }
-        }),
-      );
+      if (!liveRunning) {
+        runLive(chunk);
+        return;
+      }
+      // Dropping the reference is what releases its audio.
+      if (liveWaiting) reportGap(liveWaiting);
+      liveWaiting = chunk;
     },
 
-    discardPending() {
+    close() {
+      closed = true;
       pending = [];
       pendingBytes = 0;
+      // Not reported as a gap: nobody is left to be told.
+      liveWaiting = null;
     },
 
     flushDigest(seconds) {

@@ -14,6 +14,8 @@ export interface UplinkCallbacks {
    * The uplink has stopped for good; reconnecting would never succeed.
    */
   onRefused: (reason: string) => void;
+  /** No live text will come for these recording-seconds; the recording itself is fine. */
+  onLiveGap: (start: number, end: number) => void;
 }
 
 /** The server's close code for a meeting that cannot take audio. */
@@ -83,6 +85,8 @@ export class Uplink {
         this.callbacks.onSecondsRecorded(message.seconds);
       } else if (message.type === 'spend_limit') {
         this.callbacks.onSpendLimit(message.scope, message.message);
+      } else if (message.type === 'live_gap') {
+        this.callbacks.onLiveGap(message.start, message.end);
       }
     };
 

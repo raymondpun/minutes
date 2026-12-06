@@ -1,5 +1,5 @@
 import { bytesPerSecond, config, liveChunkBytes } from './config.js';
-import { MAX_ATTEMPTS } from './gemini.js';
+import { MAX_ATTEMPTS, REPLAY_LIVE_ATTEMPTS } from './gemini.js';
 import {
   applySpeakerNames,
   IDENTIFY_MAX_OUTPUT_TOKENS,
@@ -213,7 +213,10 @@ export function liveReplayCeiling(
     );
 
   // The chunk boundaries the replay will make, a second of audio at a time.
-  let total = 0;
+  // Each live chunk is tried REPLAY_LIVE_ATTEMPTS times at most (the
+  // replay's, not a live meeting's), each summary MAX_ATTEMPTS, so the two are
+  // totalled apart.
+  let liveTotal = 0;
   let firstCall = 0;
   let held = 0;
   let chunks = 0;
@@ -224,7 +227,7 @@ export function liveReplayCeiling(
     const cost = liveCall(held / bytesPerSecond);
     chunks++;
     if (firstCall === 0) firstCall = cost;
-    total += cost;
+    liveTotal += cost;
     held = 0;
   }
 
@@ -250,10 +253,10 @@ export function liveReplayCeiling(
     },
     at,
   );
-  total += blocks * digest;
+  const total = liveTotal * REPLAY_LIVE_ATTEMPTS + blocks * digest * MAX_ATTEMPTS;
 
   const liveShare = Math.floor(Math.round(config.spend.meetingUsd * 1e9) / 2);
-  return { total: Math.min(total * MAX_ATTEMPTS, liveShare), firstCall };
+  return { total: Math.min(total, liveShare), firstCall };
 }
 
 /**

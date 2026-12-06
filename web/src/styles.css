@@ -707,6 +707,15 @@ button:disabled {
   color: var(--brass);
 }
 
+/* Why recording paused by itself: the one line the chair has to read. */
+.paused-headline {
+  font-size: 17px;
+  font-weight: 600;
+  line-height: 1.45;
+  color: var(--ink);
+  max-width: 34ch;
+}
+
 .controls {
   display: flex;
   gap: 10px;
@@ -797,6 +806,18 @@ button:disabled {
   font-size: 11.5px;
   font-variant-numeric: tabular-nums;
   margin-right: 8px;
+}
+
+/* A stretch with nothing recorded, or no live text. Set apart from what was
+   said, so it is never read as part of it. */
+.feed-gap {
+  font-size: 13px;
+  line-height: 1.5;
+  color: var(--ink-soft);
+  background: var(--brass-wash);
+  border-left: 3px solid var(--brass);
+  border-radius: 4px;
+  padding: 6px 10px;
 }
 
 .feed-truncated {
@@ -1435,6 +1456,60 @@ button:disabled {
   color: var(--ink);
 }
 
+/* A notice the chair can clear once read. */
+.notice-row {
+  display: flex;
+  align-items: center;
+  gap: 10px;
+}
+
+.notice-row > span {
+  flex: 1;
+}
+
+.notice-dismiss {
+  flex: 0 0 auto;
+  width: auto;
+  min-height: 36px;
+  padding: 6px 14px;
+  font-size: 13px;
+  font-weight: 600;
+  border-radius: 999px;
+  border: 1px solid var(--rule-strong);
+  background: var(--surface);
+  color: var(--ink);
+}
+
+/* ?debug=1 only: recorder events for checking on a phone. */
+.debug-log {
+  font-family: var(--font-data);
+  font-size: 11.5px;
+  color: var(--ink-soft);
+  background: var(--surface);
+  border: 1px dashed var(--rule-strong);
+  border-radius: var(--radius);
+  padding: 10px 12px;
+  overflow-wrap: anywhere;
+}
+
+.debug-log h2 {
+  font-size: 11.5px;
+  margin: 0 0 6px;
+}
+
+.debug-log ol {
+  list-style: none;
+  margin: 0;
+  padding: 0;
+  display: flex;
+  flex-direction: column;
+  gap: 2px;
+}
+
+.debug-log time {
+  color: var(--ink-faint);
+}
+
 .spinner {
   width: 30px;
   height: 30px;
@@ -1473,6 +1548,16 @@ button:disabled {
   font-family: var(--font-doc);
   font-size: 15px;
   line-height: 1.6;
+}
+
+.transcript-gap {
+  font-size: 13px;
+  line-height: 1.5;
+  color: var(--ink-soft);
+  border-top: 1px dashed var(--rule-strong);
+  border-bottom: 1px dashed var(--rule-strong);
+  padding: 6px 0;
+  font-style: italic;
 }
 
 .transcript-line .who {

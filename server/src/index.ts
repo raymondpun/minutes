@@ -30,11 +30,23 @@ import { createLiveSession } from './live-session.js';
 import { flushLedger, meetingUsage, monthUsage, SpendLimitError } from './spend.js';
 import { registerUploadRoutes, UPLOAD_GONE } from './upload.js';
 import { deleteMeeting, STOPPED_FOR_DELETE } from './meeting-delete.js';
+import {
+  gapRow,
+  gapsIn,
+  hasPause,
+  linesWithGaps,
+  pauseId,
+  pauseReason,
+  recordingClock,
+  reportedPause,
+  withPause,
+} from './pauses.js';
 import type {
   FailedReason,
   FailedStage,
   MeetingMeta,
   MeetingStatus,
+  Pause,
   RedraftOffer,
   RetryOffer,
   ServerEvent,
@@ -245,41 +257,102 @@ app.post(
   '/api/meetings/:id/roll-call-done',
   wrap(async (req, res) => {
     const id = req.params.id!;
-    requireStatus(await store.readMeta(id), 'end the roll call of', ['roll_call']);
-    const meta = await store.patchMeta(id, {
-      status: 'recording',
-      rollCallEndedAt: await store.recordedSeconds(id),
+    // Checked and written in one turn, so a pause that lands in between is not
+    // overwritten with 'recording'.
+    const meta = await store.updateMeta(id, async (current) => {
+      requireStatus(current, 'end the roll call of', ['roll_call']);
+      return { status: 'recording', rollCallEndedAt: await store.recordedSeconds(id) };
     });
     res.json(meta);
   }),
 );
 
 /**
- * Pause. The client releases the microphone, so the phone's recording
- * indicator goes out and the room can see it has stopped -- which matters more
- * than the tokens saved during a coffee break or an off-the-record aside.
+ * Pause, by the button or because capture stopped (a call took the
+ * microphone, say). The client releases the microphone, so the phone's
+ * recording indicator goes out and the room can see it has stopped -- which
+ * matters more than the tokens saved during a coffee break or an
+ * off-the-record aside.
+ *
+ * Safe to repeat: the client retries until it gets an answer, and the button
+ * and an interruption can both ask at once. A meeting already paused is
+ * answered as it is, with no second entry.
+ *
+ * The body may carry `pauseId`, the phone's id for this pause, reused on every
+ * retry and report of it. A pause the meeting already holds by that id is
+ * answered as it is, whatever the meeting is doing now: that is a retry, or a
+ * request that arrived after the resume that reported it, and pausing again
+ * would stop a recording that has carried on.
  */
 app.post(
   '/api/meetings/:id/pause',
   wrap(async (req, res) => {
     const id = req.params.id!;
-    const meta = await store.readMeta(id);
-    requireStatus(meta, 'pause', ['recording', 'roll_call']);
-    const at = await store.recordedSeconds(id);
-    const updated = await store.patchMeta(id, {
-      status: 'paused',
-      pauses: [...(meta.pauses ?? []), { at }],
+    const body = req.body as { reason?: unknown; pauseId?: unknown } | undefined;
+    const reason = pauseReason(body?.reason);
+    const knownAs = pauseId(body?.pauseId);
+    const updated = await store.updateMeta(id, async (meta) => {
+      if (hasPause(meta.pauses, knownAs)) return null;
+      if (meta.status === 'paused') return null;
+      requireStatus(meta, 'pause', ['recording', 'roll_call']);
+      const pause: Pause = {
+        at: await store.recordedSeconds(id),
+        reason,
+        pausedAt: new Date().toISOString(),
+        // A pause in the roll call goes back to it, so it can still end by
+        // itself and mark where it ended.
+        resumeTo: meta.status === 'roll_call' ? 'roll_call' : 'recording',
+        ...(knownAs ? { id: knownAs } : {}),
+      };
+      // A second pause with no audio since reuses the entry, and the list is
+      // capped (withPause).
+      return { status: 'paused', pauses: withPause(meta.pauses, pause) };
     });
     res.json(updated);
   }),
 );
 
+/**
+ * Back to the phase the pause left. Safe to repeat, like pause.
+ *
+ * The body may carry `{ pause: { reason, pausedAt, pauseId } }`: a pause the
+ * phone made whose request never got through (no signal while a call held the
+ * line, say). When the meeting is still recording, that pause is recorded now,
+ * already resumed, so the gap still shows in the transcript -- unless the
+ * meeting already holds a pause by that id, from its own late request or an
+ * earlier copy of this resume. A meeting that is paused already knows its
+ * pause, and the body is ignored.
+ */
 app.post(
   '/api/meetings/:id/resume',
   wrap(async (req, res) => {
-    requireStatus(await store.readMeta(req.params.id!), 'resume', ['paused']);
-    const meta = await store.patchMeta(req.params.id!, { status: 'recording' });
-    res.json(meta);
+    const id = req.params.id!;
+    const body = (req.body ?? {}) as { pause?: unknown };
+    const updated = await store.updateMeta(id, async (meta) => {
+      if (meta.status === 'recording' || meta.status === 'roll_call') {
+        const now = new Date();
+        const missed = reportedPause(body.pause, meta, now);
+        if (!missed || hasPause(meta.pauses, missed.id)) return null;
+        const pause: Pause = {
+          at: await store.recordedSeconds(id),
+          reason: missed.reason,
+          // None when nothing bounds the phone's time (reportedPause): the row
+          // then reads "Recording paused here".
+          ...(missed.pausedAt ? { pausedAt: missed.pausedAt } : {}),
+          resumedAt: now.toISOString(),
+          resumeTo: meta.status,
+          ...(missed.id ? { id: missed.id } : {}),
+        };
+        return { pauses: withPause(meta.pauses, pause) };
+      }
+      requireStatus(meta, 'resume', ['paused']);
+      const pauses = [...(meta.pauses ?? [])];
+      const last = pauses.at(-1);
+      if (last) pauses[pauses.length - 1] = { ...last, resumedAt: new Date().toISOString() };
+      // Entries from before resumeTo existed were all paused from recording.
+      return { status: last?.resumeTo === 'roll_call' ? 'roll_call' : 'recording', pauses };
+    });
+    res.json(updated);
   }),
 );
 
@@ -637,9 +710,16 @@ app.get(
     const id = req.params.id!;
     await restoreDocs(id);
     const transcript = await store.readTranscript(id);
-    const text = transcript
-      .map((s) => `[${formatTimestamp(s.start)}] ${s.speaker}: ${s.text}`)
-      .join('\n');
+    // A row where each pause was, so the words either side of it are not read
+    // as one conversation. An unreadable record only loses the rows: the
+    // download worked without it before, and still does.
+    const meta = await store.readMeta(id).catch(() => null);
+    const text = linesWithGaps(
+      transcript,
+      meta ? gapsIn(meta) : [],
+      (s) => `[${recordingClock(s.start)}] ${s.speaker}: ${s.text}`,
+      (pause) => `[${recordingClock(pause.at)}] ${gapRow(pause)}`,
+    ).join('\n');
     res.setHeader('Content-Type', 'text/plain; charset=utf-8');
     res.setHeader('Content-Disposition', `attachment; filename="transcript-${id}.txt"`);
     // BOM for the same reason as minutes.md below: once saved, the file's
@@ -1667,11 +1747,13 @@ wss.on('connection', (ws: WebSocket, req) => {
   ws.on('close', () => {
     socketClosed = true;
     // Nothing to salvage from the audio: every frame was written to disk the
-    // moment it arrived. The held audio only buffers toward the next live
-    // transcription, which is disposable -- the real transcript comes from the
-    // file. But flush the trailing summary block so the last stretch of the
-    // meeting is not missing from the scrollback.
-    live.discardPending();
+    // moment it arrived. The held audio and the live chunk waiting its turn
+    // only lead to live text, which is disposable -- the real transcript comes
+    // from the file -- and nobody is left to read it. Closing them also means a
+    // reconnect's new session never runs alongside this one's backlog. But
+    // flush the trailing summary block so the last stretch of the meeting is
+    // not missing from the scrollback.
+    live.close();
     void store
       .recordedSeconds(meetingId)
       .then((seconds) => live.flushDigest(seconds))
@@ -1723,15 +1805,6 @@ function localTime(): string {
     hour: '2-digit',
     minute: '2-digit',
   });
-}
-
-function formatTimestamp(seconds: number): string {
-  const h = Math.floor(seconds / 3600);
-  const m = Math.floor((seconds % 3600) / 60);
-  const s = Math.floor(seconds % 60);
-  const mm = m.toString().padStart(2, '0');
-  const ss = s.toString().padStart(2, '0');
-  return h > 0 ? `${h}:${mm}:${ss}` : `${mm}:${ss}`;
 }
 
 fs.mkdirSync(path.join(config.dataDir, 'meetings'), { recursive: true });
