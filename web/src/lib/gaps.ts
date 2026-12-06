@@ -112,25 +112,31 @@ export function feedGapRows(pauses: readonly PauseEntry[], liveGaps: readonly Ga
 }
 
 /**
- * Gap rows for a transcript, from `meta.pauses`, as the server renders them.
- * A meeting stopped while paused ends with a pause that never resumed, at or
- * past the end of the audio: nothing follows it, so it is left out.
+ * Gap rows for a transcript, from `meta.pauses`, as the server renders them
+ * (gapsIn in server/src/pauses.ts): entries without a usable `at` are dropped,
+ * the rest go in recording order, and a meeting stopped while paused, whose
+ * last pause never resumed and is at or past the end of the audio, has that
+ * pause left out: nothing follows it.
  */
 export function pauseRows(
   pauses: readonly PauseEntry[] | undefined,
   durationSeconds?: number,
 ): GapRow[] {
-  const list = pauses ?? [];
-  const last = list[list.length - 1];
-  const trailing =
-    last && !last.resumedAt && durationSeconds !== undefined && last.at >= durationSeconds
-      ? last
-      : null;
-  return list
-    .map((p, i) => ({ pause: p, row: { at: p.at, text: gapRowText(p), key: `pause-${i}` } }))
-    .filter(({ pause }) => pause !== trailing)
-    .map(({ row }) => row)
-    .sort((a, b) => a.at - b.at);
+  const list = (Array.isArray(pauses) ? pauses : [])
+    // The key is the place in meta.pauses, so it stays unique and stable.
+    .map((pause, i) => ({ pause, key: `pause-${i}` }))
+    .filter(({ pause }) => pause && typeof pause.at === 'number' && Number.isFinite(pause.at))
+    .sort((a, b) => a.pause.at - b.pause.at);
+  const last = list[list.length - 1]?.pause;
+  if (
+    last &&
+    !last.resumedAt &&
+    typeof durationSeconds === 'number' &&
+    last.at >= durationSeconds
+  ) {
+    list.pop();
+  }
+  return list.map(({ pause, key }) => ({ at: pause.at, text: gapRowText(pause), key }));
 }
 
 export type Row<T> = { kind: 'item'; item: T; index: number } | { kind: 'gap'; gap: GapRow };

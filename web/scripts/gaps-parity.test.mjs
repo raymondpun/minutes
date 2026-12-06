@@ -124,6 +124,30 @@ const LAYOUTS = {
   'without a duration, nothing is left out': { pauses: [stillPaused(40)] },
   'an old meta.json: { at } only': { pauses: [{ at: 15 }, { at: 30 }], durationSeconds: 40 },
   'no pauses': { pauses: [] },
+  // The server sorts before it picks the trailing pause; so must the web.
+  'out of order: the trailing pause is the latest, not the last listed': {
+    pauses: [stillPaused(40), resumed(15)],
+    durationSeconds: 40,
+  },
+  'out of order: an unresumed pause listed last but not the latest stays': {
+    pauses: [stillPaused(45), stillPaused(25)],
+    durationSeconds: 40,
+  },
+  'out of order, no trailing pause: still placed by time': {
+    pauses: [resumed(30), { at: 5 }, resumed(15)],
+    durationSeconds: 40,
+  },
+  // The server drops entries whose `at` is not a finite number; so must the web.
+  'an at that is not a finite number is dropped': {
+    pauses: [{ at: Number.NaN }, { at: '15' }, { at: null }, { at: Number.POSITIVE_INFINITY }, {}, resumed(15)],
+    durationSeconds: 40,
+  },
+  'a null entry is dropped': { pauses: [null, resumed(15)], durationSeconds: 40 },
+  'a dropped entry listed last does not hide the trailing pause': {
+    pauses: [stillPaused(40), { at: Number.NaN }],
+    durationSeconds: 40,
+  },
+  'a duration that is not a number leaves the last pause in': { pauses: [stillPaused(40)], durationSeconds: null },
 };
 
 describe('where the rows go: the web places them as the server does', () => {
