@@ -35,6 +35,117 @@ const MEETING_ID = /^\d{4}-\d{2}-\d{2}-[a-z0-9]{8}$/;
 
 export const isMeetingId = (id: string): boolean => MEETING_ID.test(id);
 
+/**
+ * Meetings deleted, or being deleted, while this process has been running.
+ * Work already in flight when a meeting is deleted -- a model call, an
+ * archive, an upload to the bucket -- finishes later, and each writer checks
+ * here so that it cannot put the meeting back. Not saved: after a restart the
+ * local folder is gone, and with a bucket the boot restore fills this in again
+ * from the tombstones (gcs.ts).
+ *
+ * Two states, because a delete can still fail until the bucket has its
+ * tombstone:
+ *  - `deleting`: the tombstone is being written. New work for the meeting --
+ *    a bucket write, a paid call, a restore -- is refused, but nothing already
+ *    written is removed: the delete may yet fail, and the meeting be kept.
+ *  - `deleted`: the tombstone is confirmed. A write that lands from now on is
+ *    removed again.
+ */
+const deletions = new Map<string, 'deleting' | 'deleted'>();
+
+/** Meetings for which work was refused while `deleting`; see unmarkDeleting. */
+const refusedWhileDeleting = new Set<string>();
+
+/**
+ * For each meeting in `deleting`, what settles the moment it leaves that
+ * state, either way. Kept with the state itself, so that whatever moves a
+ * meeting on from `deleting` also lets go of everyone waiting on it.
+ */
+const leavingDeleting = new Map<string, { settled: Promise<void>; settle: () => void }>();
+
+function stopWaiting(id: string): void {
+  leavingDeleting.get(id)?.settle();
+  leavingDeleting.delete(id);
+}
+
+export class MeetingDeleted extends Error {
+  constructor(id: string) {
+    super(`Meeting ${id} has been deleted`);
+    this.name = 'MeetingDeleted';
+  }
+}
+
+/** A delete has started: refuse new work until it is confirmed or given up. */
+export function markDeleting(id: string): void {
+  if (deletions.get(id) === 'deleted') return;
+  deletions.set(id, 'deleting');
+  refusedWhileDeleting.delete(id);
+  if (!leavingDeleting.has(id)) {
+    let settle!: () => void;
+    const settled = new Promise<void>((resolve) => (settle = resolve));
+    leavingDeleting.set(id, { settled, settle });
+  }
+}
+
+/** The delete is confirmed: the meeting never comes back. */
+export function markDeleted(id: string): void {
+  deletions.set(id, 'deleted');
+  refusedWhileDeleting.delete(id);
+  stopWaiting(id);
+}
+
+/**
+ * Only for a delete that could not be completed: the meeting is kept. Never
+ * undoes a confirmed delete. Returns whether any work was refused while the
+ * delete was being tried, which the caller then has to make up for.
+ */
+export function unmarkDeleting(id: string): boolean {
+  if (deletions.get(id) === 'deleting') {
+    deletions.delete(id);
+    stopWaiting(id);
+  }
+  return refusedWhileDeleting.delete(id);
+}
+
+/**
+ * Wait until the meeting is no longer `deleting`: its delete confirmed or
+ * given up. Only that decision, not the clearing away after it, so a caller
+ * holding the meeting's claim or a run slot is not kept waiting on the
+ * bucket. Never rejects. Waits again if another delete has started meanwhile.
+ */
+export async function deletingDecided(id: string): Promise<void> {
+  while (deletions.get(id) === 'deleting') {
+    // Always there while `deleting`: markDeleting adds it, and only
+    // markDeleted and unmarkDeleting, which end that state, take it away.
+    await leavingDeleting.get(id)?.settled;
+  }
+}
+
+/** Confirmed deleted: its tombstone is in the bucket, or there is no bucket. */
+export const isDeleted = (id: string): boolean => deletions.get(id) === 'deleted';
+
+/** A delete is being tried and may still fail. */
+export const isDeleting = (id: string): boolean => deletions.get(id) === 'deleting';
+
+/** Deleted, or being deleted. Only a question: nothing is noted. */
+export const deletedOrDeleting = (id: string): boolean => deletions.has(id);
+
+/**
+ * Whether new work for the meeting is refused: deleted, or being deleted. A
+ * refusal while `deleting` is noted, so that a delete which fails can make up
+ * for the work it held back.
+ */
+export function refusesWork(id: string): boolean {
+  const state = deletions.get(id);
+  if (state === 'deleting') refusedWhileDeleting.add(id);
+  return state !== undefined;
+}
+
+/** Throw MeetingDeleted for a meeting deleted, or being deleted, in this process. */
+export function refuseDeleted(id: string): void {
+  if (refusesWork(id)) throw new MeetingDeleted(id);
+}
+
 function dir(id: string): string {
   // Ids are server-generated hex, but never build a path from client input
   // without checking it.
@@ -63,7 +174,11 @@ const paths = {
 export async function createMeeting(
   input: Omit<MeetingMeta, 'id' | 'status' | 'createdAt'>,
 ): Promise<MeetingMeta> {
-  const id = `${new Date().toISOString().slice(0, 10)}-${crypto.randomBytes(4).toString('hex')}`;
+  const newId = () => `${new Date().toISOString().slice(0, 10)}-${crypto.randomBytes(4).toString('hex')}`;
+  let id = newId();
+  // A deleted id refuses every write: a new meeting given one would be
+  // unusable, and its archive removed as soon as it landed.
+  while (deletedOrDeleting(id)) id = newId();
   const meta: MeetingMeta = {
     ...input,
     pauses: input.pauses ?? [],
@@ -209,6 +324,11 @@ export class RecordingClosed extends Error {
  */
 export function appendPcm(id: string, chunk: Buffer): Promise<void> {
   if (closedRecordings.has(id)) return Promise.reject(new RecordingClosed(id));
+  // reopenRecording clears the closed mark; a deleted meeting stays deleted,
+  // and the mkdir below would otherwise bring its folder back. While the
+  // delete is still being tried the folder is there, and the audio is kept
+  // in case the delete fails.
+  if (isDeleted(id)) return Promise.reject(new MeetingDeleted(id));
 
   let stream = appendStreams.get(id);
   if (!stream) {
@@ -351,6 +471,16 @@ export async function deleteUpload(id: string): Promise<void> {
   await fsp.rm(paths.upload(id), { force: true });
 }
 
+/**
+ * Remove only the local recording, for when the bucket's copy has been
+ * confirmed to be the same audio. The documents and the meeting stay.
+ */
+export async function deletePcm(id: string): Promise<void> {
+  await closePcm(id);
+  await fsp.rm(paths.pcm(id), { force: true });
+}
+
+export const metaPath = paths.meta;
 export const pcmPath = paths.pcm;
 export const wavPath = paths.wav;
 export const meetingDir = dir;
@@ -448,7 +578,15 @@ function piecePath(id: string, key: string): string {
 
 export async function writeTranscriptPiece(id: string, key: string, text: string): Promise<void> {
   const file = piecePath(id, key);
-  await fsp.mkdir(path.dirname(file), { recursive: true });
+  // A local write: refused once the delete is confirmed, not while it may
+  // still fail and the meeting be kept.
+  if (isDeleted(id)) throw new MeetingDeleted(id);
+  // Not recursive: the pieces folder is made inside the meeting's folder, never
+  // the meeting's folder itself. A piece that finishes after the meeting was
+  // deleted then fails here instead of bringing the folder back.
+  await fsp.mkdir(path.dirname(file)).catch((err: NodeJS.ErrnoException) => {
+    if (err.code !== 'EEXIST') throw err;
+  });
   const tmp = `${file}.${process.pid}.${crypto.randomBytes(4).toString('hex')}.tmp`;
   await fsp.writeFile(tmp, text);
   await fsp.rename(tmp, file);

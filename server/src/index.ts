@@ -29,6 +29,7 @@ import { BadInput, Busy, HttpError, requireStatus, TooManyRuns, wrap } from './h
 import { createLiveSession } from './live-session.js';
 import { flushLedger, meetingUsage, monthUsage, SpendLimitError } from './spend.js';
 import { registerUploadRoutes, UPLOAD_GONE } from './upload.js';
+import { deleteMeeting, STOPPED_FOR_DELETE } from './meeting-delete.js';
 import type {
   FailedReason,
   FailedStage,
@@ -134,7 +135,9 @@ app.get(
     // local list is empty or partial. Waiting is invisible; an empty history
     // is alarming. See the boot block for the promise.
     await indexRestored;
-    res.json(await store.listMeetings());
+    // A deleted meeting whose folder is still going, or came back from a
+    // write that was already under way, is not shown.
+    res.json((await store.listMeetings()).filter((m) => !store.isDeleted(m.id)));
   }),
 );
 
@@ -170,11 +173,7 @@ app.get(
     const id = req.params.id!;
     // On a cold start only the meeting index was restored, so pull this
     // meeting's documents down the first time it is opened.
-    if (gcs.enabled()) {
-      await gcs
-        .restoreMeeting(id, store.meetingDir(id))
-        .catch((err) => console.warn(`[archive] restore failed for ${id}:`, err));
-    }
+    await restoreDocs(id);
     const meta = await store.readMeta(id);
     void resumeIfStalled(meta);
     const [transcript, speakers, minutes, live, digest, audioBytes] = await Promise.all([
@@ -756,17 +755,11 @@ app.delete(
   }),
 );
 
+/** Delete a meeting, here and in the bucket, for good (see meeting-delete.ts). */
 app.delete(
   '/api/meetings/:id',
   wrap(async (req, res) => {
-    const id = req.params.id!;
-    await store.deleteMeeting(id);
-    await gcs.deleteAudio(id).catch(() => {});
-    // A long recording's pieces, here and in the bucket: parts of the
-    // recording and of its transcript, which must not outlive the meeting.
-    await discardTranscriptPieces(id).catch((err) =>
-      console.warn(`[pipeline] could not discard the transcript's pieces for deleted ${id}:`, err),
-    );
+    await deleteMeeting(req.params.id!, { archive });
     res.json({ ok: true });
   }),
 );
@@ -783,6 +776,8 @@ const uploads = registerUploadRoutes(app, {
   runTranscription: (id) => runTranscription(id),
   recordFailure: (id, stage, err) => recordFailure(id, stage, err),
   runningHere: (id) => running.has(id),
+  whileHeld,
+  leaseHeld,
 });
 
 /* ------------------------------------------------------------ pipeline --- */
@@ -809,6 +804,20 @@ function claim(id: string): boolean {
   if (running.has(id)) return false;
   running.add(id);
   return true;
+}
+
+/**
+ * Do `work` holding the meeting's claim, so no run can start on it meanwhile;
+ * resolves undefined, without doing it, if the meeting is already claimed.
+ * For housekeeping that must not overlap a run, such as the upload sweep.
+ */
+async function whileHeld<T>(id: string, work: () => Promise<T>): Promise<T | undefined> {
+  if (!claim(id)) return undefined;
+  try {
+    return await work();
+  } finally {
+    running.delete(id);
+  }
 }
 
 /**
@@ -1016,7 +1025,7 @@ const archiveQueues = new Map<string, Promise<void>>();
  * retry an unguarded write.
  */
 function archive(id: string): Promise<void> {
-  if (!gcs.enabled()) return Promise.resolve();
+  if (!gcs.enabled() || store.refusesWork(id)) return Promise.resolve();
   const next = (archiveQueues.get(id) ?? Promise.resolve()).then(() => archiveNow(id));
   archiveQueues.set(id, next);
   void next.finally(() => {
@@ -1029,6 +1038,9 @@ async function archiveNow(id: string, metaOnly = false): Promise<void> {
   let lastError: unknown;
   for (const wait of [0, 1_500, 3_000]) {
     if (wait) await new Promise((r) => setTimeout(r, wait));
+    // A deleted meeting is never archived again, whatever was queued for it;
+    // nor one being deleted, which the delete makes up for if it fails.
+    if (store.refusesWork(id)) return;
     try {
       const kept = metaOnly
         ? await gcs.archiveMeta(id, store.meetingDir(id))
@@ -1039,6 +1051,7 @@ async function archiveNow(id: string, metaOnly = false): Promise<void> {
       }
       return;
     } catch (err) {
+      if (err instanceof store.MeetingDeleted) return;
       lastError = err;
     }
   }
@@ -1047,7 +1060,7 @@ async function archiveNow(id: string, metaOnly = false): Promise<void> {
 
 /** The heartbeat: meta.json alone, in the same queue as full archives. */
 function archiveMetaOnly(id: string): Promise<void> {
-  if (!gcs.enabled()) return Promise.resolve();
+  if (!gcs.enabled() || store.refusesWork(id)) return Promise.resolve();
   const next = (archiveQueues.get(id) ?? Promise.resolve()).then(() => archiveNow(id, true));
   archiveQueues.set(id, next);
   void next.finally(() => {
@@ -1173,7 +1186,7 @@ const INTERRUPTED_TWICE =
  * slot first.
  */
 async function resumeIfStalled(seen: MeetingMeta): Promise<void> {
-  if (!STAGE_OF_STATUS[seen.status] || !claim(seen.id)) return;
+  if (!STAGE_OF_STATUS[seen.status] || store.deletedOrDeleting(seen.id) || !claim(seen.id)) return;
   const id = seen.id;
   let slot = false;
   try {
@@ -1186,7 +1199,7 @@ async function resumeIfStalled(seen: MeetingMeta): Promise<void> {
     // Read again under the claim and the slot: the copy passed in can predate a
     // run that has finished since.
     const meta = await store.readMeta(id);
-    if (!STAGE_OF_STATUS[meta.status]) return;
+    if (!STAGE_OF_STATUS[meta.status] || store.deletedOrDeleting(id)) return;
 
     // The stage comes from the decision, not from this copy: with a bucket it is
     // the archived one, which may be further on.
@@ -1351,6 +1364,20 @@ async function recordFailure(
   err: unknown,
   reason: FailedReason = err instanceof SpendLimitError ? 'spend_limit' : 'error',
 ): Promise<void> {
+  // A delete being tried may still fail: wait to know whether the meeting is
+  // still there before recording anything. Only for that decision: this run
+  // still holds the meeting's claim and a run slot, which must not also wait
+  // on the bucket being cleared after it.
+  await store.deletingDecided(id);
+  // Deleted while the stage ran: not a failure. Nothing is restored, marked
+  // or archived, any of which would bring the meeting back.
+  if (store.isDeleted(id)) {
+    console.warn(`[pipeline] ${id} was deleted while ${stage}; stopped`);
+    return;
+  }
+  // Refused while a delete was tried, and the delete then failed: the meeting
+  // is kept, and must not sit in a working status with nothing running.
+  if (err instanceof store.MeetingDeleted) err = new Error(STOPPED_FOR_DELETE);
   console.error(`[pipeline] ${stage} failed for ${id}:`, err);
   try {
     if (stage === 'drafting') await restoreDocs(id);
@@ -1750,6 +1777,13 @@ void indexRestored.then(async () => {
     console.warn('[boot] stall scan failed:', err);
   }
 });
+
+// Uploads abandoned part way, or converted and never confirmed: their files
+// are cleared once untouched for UPLOAD_ABANDON_HOURS (see upload.ts). After
+// the index restore, then hourly.
+const sweepUploads = () => uploads.sweep().catch((err) => console.warn('[sweep] failed:', err));
+void indexRestored.then(sweepUploads);
+if (config.uploadAbandonHours > 0) setInterval(() => void sweepUploads(), 60 * 60 * 1000).unref();
 
 server.listen(config.port, () => {
   console.log(`minutes server on :${config.port}`);

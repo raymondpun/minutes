@@ -214,6 +214,24 @@ gcloud run services remove-iam-policy-binding minutes --region europe-west1 \
   --member=allUsers --role=roles/run.invoker
 ```
 
+**What the lifecycle rule leaves alone.** The rule matches only names ending in
+`audio.wav`. When a meeting is deleted, the app writes a marker,
+`deleted/<meeting-id>`, holding only the time of the delete
+([Deleting a meeting](README.md#deleting-a-meeting)). Every restore checks for
+it. The markers are a few dozen bytes each and never expire. **Do not remove
+them by hand.** Without its marker, anything of a deleted meeting still under
+`meetings/<id>/` can be restored, and the meeting comes back.
+
+**If you edit the lifecycle rule by hand**, keep its age equal to
+`RETAIN_AUDIO_DAYS` on the service. The app never reads the rule. The
+[abandoned-upload sweep](README.md#abandoned-uploads-are-cleared) uses
+`RETAIN_AUDIO_DAYS` to judge when the bucket's copy of an unconfirmed recording
+expires, and removes the local copy only when the bucket's copy will last
+beyond the next `UPLOAD_ABANDON_HOURS`. A rule shorter than
+`RETAIN_AUDIO_DAYS` can remove the bucket's copy after the local one has gone,
+and **Process recording** then sends the person back to choose the same file
+again. Issue #25 tracks reading the rule directly.
+
 ## 2.3 Two locations, not one
 
 These are different settings and conflating them will bite you:
@@ -490,6 +508,7 @@ set them on the service yourself.
 | `UPLOAD_MAX_BYTES` | `500000000` | Largest uploaded file, in bytes |
 | `UPLOAD_MAX_SECONDS` | `14400` | Longest uploaded recording, in seconds, measured after conversion. Longer is refused, never cut |
 | `UPLOAD_MIN_FREE_BYTES` | `500000000` | Free space kept back in `DATA_DIR`; an upload piece or a conversion that would leave less is refused. On Cloud Run this is memory |
+| `UPLOAD_ABANDON_HOURS` | `24` | Hours an upload may sit untouched before the sweep clears its files, at start-up and hourly. `0` = never. Unreadable or negative = `24` |
 | `FFMPEG_MEMORY_LIMIT_MB` | `1024` | Memory `ffmpeg` and `ffprobe` may reserve, through `prlimit`. `0` = no cap |
 | `FFMPEG_PATH` / `FFPROBE_PATH` | `ffmpeg` / `ffprobe` | The programs that check and convert an uploaded recording. The image has both |
 
@@ -546,8 +565,8 @@ sets, alongside Node and the app:
 
 | What | How big |
 | --- | --- |
-| An uploaded file, until it is converted | up to `UPLOAD_MAX_BYTES`, 500 MB |
-| Its converted audio, until the minutes are drafted | 32,000 bytes a second: 115 MB an hour, 461 MB for four hours |
+| An uploaded file, until it is converted, or cleared once left unfinished for `UPLOAD_ABANDON_HOURS` | up to `UPLOAD_MAX_BYTES`, 500 MB |
+| Its converted audio, until the minutes are drafted, or cleared once left unconfirmed for `UPLOAD_ABANDON_HOURS` if the bucket has the same copy | 32,000 bytes a second: 115 MB an hour, 461 MB for four hours |
 | `ffmpeg` while it converts | at most `FFMPEG_MEMORY_LIMIT_MB`, usually far less |
 | A meeting being recorded on the same instance | 115 MB an hour |
 
@@ -571,8 +590,10 @@ Two things keep that bounded:
   Cloud Run has not been checked here.
 
 If you raise `UPLOAD_MAX_BYTES` or `UPLOAD_MAX_SECONDS`, raise `--memory` with
-them. Abandoned uploads also stay in memory until their meeting is deleted
-([Using a recording in the README](README.md#abandoned-uploads-stay-until-deleted)).
+them. An abandoned upload holds its memory for up to `UPLOAD_ABANDON_HOURS`
+(24) before the sweep clears it; a converted recording nobody confirmed is
+cleared only when the bucket holds the same copy
+([Abandoned uploads are cleared](README.md#abandoned-uploads-are-cleared)).
 
 Each upload request carries one 8 MiB piece, well under Cloud Run's limit on a
 request.
@@ -774,7 +795,17 @@ service account has `roles/storage.objectAdmin` on the `europe-west1` bucket.
 recording** and upload a short file. Converting is free. If the confirm screen
 appears with the recording's length, `ffmpeg` is in the image. "ffmpeg is not
 installed on the server" means the service is running an image built from an
-older `Dockerfile`. You can delete the meeting without processing it.
+older `Dockerfile`. The confirm screen has no delete button. To remove the test
+meeting without processing it, find its `id` in the list and delete it, with
+`URL` and `TOKEN` from step 3:
+
+```bash
+curl -s -H "Authorization: Bearer $TOKEN" $URL/api/meetings
+curl -s -X DELETE -H "Authorization: Bearer $TOKEN" $URL/api/meetings/<id>   # {"ok":true}
+```
+
+That removes it here and in the bucket, and leaves a `deleted/<id>` marker
+there ([Deleting a meeting](README.md#deleting-a-meeting)).
 
 ## Upgrading to a model per stage
 
@@ -898,7 +929,7 @@ scope to this project → alert at 50%, 90%, 100%.
 | Microphone button does nothing on the phone | Not a secure context | Use the `https://…run.app` URL, never an IP |
 | iPhone stops recording partway | Screen locked | Auto-Lock → Never; don't switch apps |
 | "ffmpeg is not installed on the server, so recordings cannot be converted." | The image predates Use a recording, or, locally, `ffmpeg` is not installed | Redeploy from the current code. Locally: `sudo apt install ffmpeg`, or set `FFMPEG_PATH` and `FFPROBE_PATH` |
-| "The server does not have enough free space…" | An upload piece or a conversion would leave less than `UPLOAD_MIN_FREE_BYTES` free | Wait for other work to finish, delete abandoned uploads, or raise `--memory`. See [Uploaded recordings on Cloud Run](#uploaded-recordings-on-cloud-run) |
+| "The server does not have enough free space…" | An upload piece or a conversion would leave less than `UPLOAD_MIN_FREE_BYTES` free | Wait for other work to finish, delete abandoned uploads (the sweep clears them after `UPLOAD_ABANDON_HOURS`), or raise `--memory`. See [Uploaded recordings on Cloud Run](#uploaded-recordings-on-cloud-run) |
 | "Another recording is being converted on the server just now." | One conversion runs at a time | Try again in a minute |
 | "The server restarted before the recording was ready…" | The instance was replaced while the upload was converting, or before it was confirmed without a copy in the bucket | Choose the same file again |
 | "This recording is … long, longer than 4 h, the most the app takes." | Over `UPLOAD_MAX_SECONDS` | Split the recording, or raise `UPLOAD_MAX_SECONDS` (and memory) |
@@ -930,8 +961,8 @@ gcloud run services logs read minutes --region europe-west1 --limit 100
 ```bash
 gcloud run services delete minutes --region europe-west1
 
-# Deletes every recording, transcript and set of minutes, and the spending
-# record under usage/. Irreversible.
+# Deletes every recording, transcript and set of minutes, the spending
+# record under usage/ and the deleted/ markers. Irreversible.
 gcloud storage rm -r gs://ray-minutes-app-recordings
 
 gcloud iam service-accounts delete \

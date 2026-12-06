@@ -156,6 +156,12 @@ export default function Upload({ meta, initialFile, notice, onFinished, onLeave 
       await api.deleteMeeting(meta.id);
       onLeave();
     } catch (err) {
+      // 404 means the meeting exists nowhere: it was already deleted, for
+      // example from another tab. That is the outcome asked for, so leave.
+      if (err instanceof ApiError && err.status === 404) {
+        onLeave();
+        return;
+      }
       setError(message(err));
       setDeleting(false);
     }

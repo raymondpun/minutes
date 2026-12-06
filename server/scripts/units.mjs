@@ -433,6 +433,39 @@ console.log('\n8. Model per stage');
   }
 }
 
+console.log('\n8b. UPLOAD_ABANDON_HOURS (#13)');
+{
+  // Read once, at import, as in section 8: a process of its own per case,
+  // from an empty environment and folder.
+  const cwd = fs.mkdtempSync(path.join(os.tmpdir(), 'minutes-config-'));
+  const script = `
+    const { config } = await import(${JSON.stringify(new URL('../dist/config.js', import.meta.url).href)});
+    process.stdout.write(JSON.stringify(config.uploadAbandonHours));
+  `;
+  const hoursWith = (env) => {
+    const run = spawnSync(process.execPath, ['--input-type=module', '-e', script], {
+      cwd,
+      env: { GOOGLE_CLOUD_PROJECT: 'unit-test', ...env },
+      encoding: 'utf8',
+    });
+    if (run.status !== 0) throw new Error(`config child failed: ${run.stderr}`);
+    return JSON.parse(run.stdout);
+  };
+  try {
+    check('unset gives 24', hoursWith({}) === 24, String(hoursWith({})));
+    check('0 gives 0: the sweep is off', hoursWith({ UPLOAD_ABANDON_HOURS: '0' }) === 0, String(hoursWith({ UPLOAD_ABANDON_HOURS: '0' })));
+    check('6 gives 6', hoursWith({ UPLOAD_ABANDON_HOURS: '6' }) === 6, String(hoursWith({ UPLOAD_ABANDON_HOURS: '6' })));
+    const fallback = ['-3', 'abc', '', '  '].map((raw) => [raw, hoursWith({ UPLOAD_ABANDON_HOURS: raw })]);
+    check(
+      'negative, unreadable and blank give 24',
+      fallback.every(([, got]) => got === 24),
+      fallback.map(([raw, got]) => `${JSON.stringify(raw)} -> ${got}`).join(', '),
+    );
+  } finally {
+    fs.rmSync(cwd, { recursive: true, force: true });
+  }
+}
+
 console.log('\n9. Transcript timing fitted to the audio');
 {
   // Speech-like bursts: a tone with a 4 Hz syllable envelope that dips to a

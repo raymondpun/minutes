@@ -41,6 +41,16 @@ export interface UploadDeps {
   recordFailure: (id: string, stage: FailedStage, err: unknown) => Promise<void>;
   /** Whether this process holds the meeting for a run (a conversion included). */
   runningHere: (id: string) => boolean;
+  /** Do `work` holding the meeting's claim; undefined, without doing it, if it is already held. */
+  whileHeld: <T>(id: string, work: () => Promise<T>) => Promise<T | undefined>;
+  /** Whether a run's heartbeat says another instance is working on the meeting. */
+  leaseHeld: (meta: MeetingMeta) => boolean;
+}
+
+/** What the sweep is told: the time it is now, and how old counts as abandoned. */
+export interface SweepOptions {
+  now?: number;
+  hours?: number;
 }
 
 export interface Uploads {
@@ -54,6 +64,11 @@ export interface Uploads {
   sourceExists: (id: string) => Promise<boolean>;
   /** Back to setup with nothing received, saying why; the meeting can be uploaded to again. */
   startAgain: (id: string, why: string) => Promise<MeetingMeta>;
+  /**
+   * Clear the local files of uploads untouched for `hours` (UPLOAD_ABANDON_HOURS).
+   * Resolves to what was removed, as `<id>/<file>`.
+   */
+  sweep: (options?: SweepOptions) => Promise<string[]>;
 }
 
 /** Try again on a conversion whose file is no longer here. */
@@ -263,6 +278,50 @@ async function startAgain(id: string, why = LOST_ON_RESTART): Promise<MeetingMet
       replayedSeconds: undefined,
     },
   });
+}
+
+/** Said on a meeting whose abandoned upload the sweep cleared. */
+export const abandonedUpload = (hours: number) =>
+  `This upload was left unfinished for over ${hours} hours, so the part received was removed. ` +
+  'Choose the same file again to upload it.';
+
+/**
+ * How long after a meeting's local record is written its archive can land:
+ * archive() queues per meeting and retries for a few seconds, each attempt a
+ * read and a guarded write of up to 15 seconds. An archived record written
+ * later than this after the local one was written by someone else.
+ */
+const ARCHIVE_LAG_MS = 10 * 60_000;
+
+/** Whether `file` was last written before `cutoff` (ms). A missing file is not. */
+async function writtenBefore(file: string, cutoff: number): Promise<boolean> {
+  try {
+    return (await fsp.stat(file)).mtimeMs < cutoff;
+  } catch {
+    return false;
+  }
+}
+
+/**
+ * Whether `file` is gone. The removals in store do not all report a failure
+ * (deleteAudio settles each one), so the sweep looks before it says it removed
+ * anything. A file that cannot be looked at is not taken as gone.
+ */
+async function gone(file: string): Promise<boolean> {
+  try {
+    await fsp.stat(file);
+    return false;
+  } catch (err) {
+    return (err as NodeJS.ErrnoException).code === 'ENOENT';
+  }
+}
+
+let latestSweep: Uploads['sweep'] | undefined;
+
+/** The sweep of the server started last in this process: for tests to call directly. */
+export function sweepAbandonedUploads(options?: SweepOptions): Promise<string[]> {
+  if (!latestSweep) return Promise.reject(new Error('No server has registered the upload routes'));
+  return latestSweep(options);
 }
 
 const minutes = (seconds: number) => Math.floor(seconds / 60);
@@ -614,7 +673,141 @@ export function registerUploadRoutes(app: Express, deps: UploadDeps): Uploads {
     await deps.runTranscription(id);
   }
 
-  return { convert: convertToUploaded, sourceExists, startAgain };
+  /**
+   * An upload's large files are on this instance's disk -- on Cloud Run, its
+   * memory. One abandoned part way (the person walked away, or started a new
+   * meeting for the same file) reaches the server as nothing at all, so there
+   * is no moment to clean up at; nor does one converted and never confirmed.
+   * This sweep finds them by age instead: the file, and the meeting's record,
+   * both untouched for `hours`.
+   *
+   * Only ever an uploaded recording's meeting, in `setup`, `failed` at
+   * converting, or `uploaded`: never one being recorded, converted or
+   * processed, here or elsewhere, nor one deleted. Each is decided again under
+   * its upload queue and its claim, so a piece, a finish or a confirm cannot
+   * land in the middle.
+   */
+  async function sweep({ now = Date.now(), hours = config.uploadAbandonHours }: SweepOptions = {}) {
+    const removed: string[] = [];
+    if (!(hours > 0)) return removed;
+    for (const seen of await store.listMeetings()) {
+      if (seen.source !== 'upload' || !['setup', 'failed', 'uploaded'].includes(seen.status)) continue;
+      // Pieces arriving, or a finish being taken: in use, not abandoned.
+      if (uploadQueues.has(seen.id)) continue;
+      try {
+        const files = await oneAtATime(seen.id, () =>
+          deps.whileHeld(seen.id, () => sweepOne(seen.id, now, hours)),
+        );
+        removed.push(...(files ?? []));
+      } catch (err) {
+        // One meeting's failure does not stop the rest.
+        console.warn(`[sweep] could not clear the abandoned upload of ${seen.id}:`, err);
+      }
+    }
+    return removed;
+  }
+
+  async function sweepOne(id: string, now: number, hours: number): Promise<string[]> {
+    const cutoff = now - hours * 3_600_000;
+    // Again: the list can be minutes old by the time this meeting's turn comes.
+    const meta = await store.readMeta(id);
+    if (meta.source !== 'upload' || store.deletedOrDeleting(id) || deps.leaseHeld(meta)) return [];
+    if (!(await writtenBefore(store.metaPath(id), cutoff))) return [];
+
+    if (meta.status === 'setup' || (meta.status === 'failed' && meta.failedStage === 'converting')) {
+      if (!(await writtenBefore(store.uploadPath(id), cutoff))) return [];
+      // startAgain removes the bucket's recording and the archive below
+      // replaces its record: only if no other instance has moved on since.
+      if (!(await archivedCopyAllows(id, meta, { required: false }))) return [];
+      // upload.src goes with the rest of the old recording.
+      await startAgain(id, abandonedUpload(hours));
+      await deps.archive(id);
+      if (!(await gone(store.uploadPath(id)))) {
+        // Back at setup all the same; a later sweep tries the file again.
+        console.warn(`[sweep] could not remove the abandoned upload of ${id}; it is still here`);
+        return [];
+      }
+      console.log(`[sweep] removed the abandoned upload of ${id}`);
+      return [`${id}/upload.src`];
+    }
+
+    if (meta.status === 'uploaded') {
+      // The converted audio, waiting for a confirm that never came. Only
+      // removed on the strength of the bucket's copy being the same audio,
+      // and staying there: processing then fetches it from there.
+      if (!gcs.enabled() || !(await writtenBefore(store.pcmPath(id), cutoff))) return [];
+      if (!(await archivedCopyAllows(id, meta, { required: true }))) return [];
+      // Asked once, for both checks below.
+      let archived: gcs.AudioObject | null;
+      try {
+        archived = await gcs.audioObject(id);
+      } catch (err) {
+        console.warn(`[sweep] could not read the archived audio of ${id}; keeping it here:`, err);
+        return [];
+      }
+      if (!archived) return [];
+      // The lifecycle rule removes the bucket's copy RETAIN_AUDIO_DAYS after
+      // it was written. If that comes before the next sweep could look again,
+      // this one is about to be the only copy. Checked first: it costs
+      // nothing, where the comparison reads the whole file.
+      if (!(gcs.audioExpiresAt(archived) > now + hours * 3_600_000)) {
+        console.log(`[sweep] keeping the local audio of ${id}: the bucket's copy may expire before long`);
+        return [];
+      }
+      const bytes = await store.pcmSize(id);
+      const same = await gcs
+        .audioMatchesFile(id, store.pcmPath(id), bytes, { strict: true, object: archived })
+        .catch((err) => {
+          console.warn(`[sweep] could not compare the archived audio of ${id}; keeping it here:`, err);
+          return false;
+        });
+      if (!same) return [];
+      await store.deletePcm(id);
+      if (!(await gone(store.pcmPath(id)))) {
+        console.warn(`[sweep] could not remove the local audio of ${id}; it is still here`);
+        return [];
+      }
+      console.log(`[sweep] removed the local audio of ${id}, unconfirmed for over ${hours} hours; the bucket has it`);
+      return [`${id}/audio.pcm`];
+    }
+    return [];
+  }
+
+  /**
+   * Whether the bucket's record of the meeting lets the sweep act on this
+   * instance's copy, which is never fetched again once on disk: another
+   * instance may have taken the meeting on since, and the leases this copy
+   * holds say nothing of that. Without a bucket there is no other copy.
+   *
+   * The archived record must be absent (unless `required`), or agree with this
+   * copy -- the same status, stage, run and consent -- with no lease held
+   * elsewhere, and not written after this copy. This instance's own archive
+   * of it lands a little after the local write; ARCHIVE_LAG_MS allows for
+   * that. Throws if the bucket cannot say; the sweep then leaves the meeting.
+   */
+  async function archivedCopyAllows(
+    id: string,
+    mine: MeetingMeta,
+    { required }: { required: boolean },
+  ): Promise<boolean> {
+    if (!gcs.enabled()) return true;
+    const stored = await gcs.readVersioned(`meetings/${id}/meta.json`);
+    if (!stored) return !required;
+    const theirs = JSON.parse(stored.text) as MeetingMeta;
+    const agrees =
+      theirs.status === mine.status &&
+      theirs.failedStage === mine.failedStage &&
+      theirs.runId === mine.runId &&
+      Boolean(theirs.consentedAt) === Boolean(mine.consentedAt);
+    if (!agrees || deps.leaseHeld(theirs)) return false;
+    // An object without an update time is taken as newer: nothing says not.
+    const archivedAt = Date.parse(stored.updated ?? '');
+    const writtenHere = (await fsp.stat(store.metaPath(id))).mtimeMs;
+    return archivedAt <= writtenHere + ARCHIVE_LAG_MS;
+  }
+
+  latestSweep = sweep;
+  return { convert: convertToUploaded, sourceExists, startAgain, sweep };
 }
 
 /** Statuses that only come after someone confirmed the recording. */
@@ -705,6 +898,9 @@ async function archivedAudio(id: string): Promise<boolean> {
  */
 function forThePerson(err: unknown): Error {
   if (err instanceof convert.UnsupportedRecording || err instanceof convert.FfmpegMissing) return err;
+  // Refused because the meeting was being deleted: recordFailure says so, or
+  // says nothing if the delete went through.
+  if (err instanceof store.MeetingDeleted) return err;
   if (err instanceof convert.RecordingTooLong) return new Error(convert.tooLongMessage());
   // Written for the person already: no free space.
   if (err instanceof HttpError) return new Error(err.message);

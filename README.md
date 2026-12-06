@@ -301,6 +301,15 @@ caps their memory with `prlimit`, which is part of `util-linux` and normally
 already installed. Without it they run uncapped and the server log says so.
 The Docker image has both.
 
+**Old uploads in your local data folder are cleared.** The server runs the
+[abandoned-upload sweep](#abandoned-uploads-are-cleared) every time it starts,
+`npm run dev` included, and then every hour. In a `DATA_DIR` you keep between
+runs, an upload left unfinished for 24 hours goes back to "choose the file
+again" and loses the part already sent. With `GCS_BUCKET` in `.env`, a
+converted recording nobody confirmed can also lose its local `audio.pcm`, and
+**Process recording** fetches it from the bucket instead. To keep them, put
+`UPLOAD_ABANDON_HOURS=0` in `.env`.
+
 **The dev server listens on all interfaces.** Both Vite (`:5173`) and the API
 server (`:8080`) accept connections from any machine that can reach yours, on
 your network or through a tunnel. The app has no login, so anyone who reaches
@@ -450,7 +459,9 @@ minutes from it in the same way. It is for two things:
    times. If the upload stops (the connection drops, the phone locks, you
    press **Stop and finish later**), open the meeting from the list and choose
    the same file again. It carries on from where the server got to, as long
-   as the file is the same size.
+   as the file is the same size and you come back within
+   `UPLOAD_ABANDON_HOURS` (see
+   [Abandoned uploads are cleared](#abandoned-uploads-are-cleared)).
 3. **Converting (free).** The server checks the file with `ffprobe`, then
    converts it with `ffmpeg` into the audio the microphone sends: 16 kHz mono.
    No AI call is made, and nothing is spent. Once the conversion is complete
@@ -497,6 +508,7 @@ of the first four hours would read as if that were the whole meeting.
 | `UPLOAD_MAX_BYTES` | `500000000` (500 MB) | Largest file accepted, from the size the browser declares before any of it is stored |
 | `UPLOAD_MAX_SECONDS` | `14400` (4 hours) | Longest recording, measured on the converted audio. This also bounds what processing it can cost |
 | `UPLOAD_MIN_FREE_BYTES` | `500000000` | Free space kept back in `DATA_DIR`. A piece of an upload, or a conversion, that would leave less is refused with "The server does not have enough free space…". On Cloud Run that space is the instance's memory (see [DEPLOY.md](DEPLOY.md#uploaded-recordings-on-cloud-run)) |
+| `UPLOAD_ABANDON_HOURS` | `24` | How long an upload may sit untouched before the sweep clears its files (see [Abandoned uploads are cleared](#abandoned-uploads-are-cleared)). `0` turns the sweep off. An unreadable or negative value means `24` |
 | `FFMPEG_MEMORY_LIMIT_MB` | `1024` | Memory `ffmpeg` and `ffprobe` may reserve, enforced with `prlimit`. A file built to make a decoder allocate gigabytes is stopped instead of taking the server down. `0` turns it off |
 | `FFMPEG_PATH`, `FFPROBE_PATH` | `ffmpeg`, `ffprobe` | The programs the server runs |
 
@@ -537,8 +549,10 @@ server is short of free space, or `ffmpeg` is not installed. **Try again**
 converts the uploaded file again. It is free: no AI call, no run slot, and it
 ends at the confirm screen, never at a paid step. If the uploaded file has
 gone (the server restarted), Try again sends you back to choose the same file
-again. **Re-process the recording from scratch** is refused for a recording
-nobody has confirmed.
+again. A failed conversion left for `UPLOAD_ABANDON_HOURS` goes back there by
+itself, when the [sweep](#abandoned-uploads-are-cleared) clears the file.
+**Re-process the recording from scratch** is refused for a recording nobody
+has confirmed.
 
 ### If the server restarts
 
@@ -548,7 +562,7 @@ survive it.
 
 | Where it had got to | Running locally | On Cloud Run, with a bucket |
 | --- | --- | --- |
-| Uploading | The part already sent is kept. Open the meeting and choose the same file: it carries on | The meeting is only on the instance, so it goes with it. Start a new one |
+| Uploading | The part already sent is kept until the [sweep](#abandoned-uploads-are-cleared) clears it. Open the meeting and choose the same file: it carries on | The meeting is only on the instance, so it goes with it. Start a new one |
 | Converting | Converted again from the uploaded file once the server finds the run stalled ([at start-up or when the meeting is opened](#when-processing-is-interrupted)) | The uploaded file went with the instance. The meeting goes back to the upload screen with "The server restarted before the recording was ready…": choose the same file again |
 | Waiting for you to confirm | Nothing changes | The converted audio was saved to the bucket as `audio.wav` before the confirm screen, and **Process recording** fetches it back. With `RETAIN_AUDIO_DAYS=0` it was not saved there, so you are sent back to choose the file again |
 | Reading through | Carries on from transcription. The read-through is not repeated: that would pay for live text twice | The same. The audio is in the bucket by then |
@@ -564,13 +578,38 @@ so a recording nobody confirms is deleted after `RETAIN_AUDIO_DAYS` days. With
 stay in the bucket. So with `0` it goes to the bucket only once you confirm,
 and drafting deletes it, as it does every recording with that setting.
 
-### Abandoned uploads stay until deleted
+### Abandoned uploads are cleared
 
-A meeting left part-way through its upload keeps the part received (up to
-`UPLOAD_MAX_BYTES`) in its folder. One left at the confirm screen keeps its
-converted audio, about 115 MB an hour. Nothing removes them yet; that is
-issue #13. On Cloud Run that space is memory. Delete the meetings you will not
-finish: deleting a meeting removes its uploaded file and its audio.
+A meeting left part-way through its upload holds the part received (up to
+`UPLOAD_MAX_BYTES`) in its folder. One left at the confirm screen holds its
+converted audio, about 115 MB an hour. On Cloud Run that space is memory.
+Walking away, closing the tab or never pressing **Process recording** sends
+nothing to the server, so the server finds these files by age instead.
+
+**When.** A sweep runs once when the server starts, after the meeting list is
+restored from the bucket, and then every hour. `UPLOAD_ABANDON_HOURS=0` turns
+it off.
+
+**Untouched** means the meeting's `meta.json` and the file itself were both
+last written more than `UPLOAD_ABANDON_HOURS` (24) hours ago.
+
+**What it clears:**
+
+| Where the upload stopped | What the sweep does |
+| --- | --- |
+| Uploading (`setup`), or failed while converting | Removes `upload.src`, and any converted audio left from an earlier attempt, here and in the bucket. The meeting goes back to the upload screen with nothing received and "This upload was left unfinished for over 24 hours, so the part received was removed. Choose the same file again to upload it." The number is `UPLOAD_ABANDON_HOURS` |
+| Waiting for you to confirm (`uploaded`) | Removes the local `audio.pcm` only when all of these hold: a bucket is configured; its `audio.wav` matches the local file in both size and MD5; and the lifecycle rule will not remove that copy within the next `UPLOAD_ABANDON_HOURS`, judged from its creation time plus `RETAIN_AUDIO_DAYS`. The meeting stays at the confirm screen, and **Process recording** fetches the audio from the bucket. Otherwise the local file is kept: no bucket, `RETAIN_AUDIO_DAYS=0` (nothing is saved to the bucket before you confirm), a copy that differs, or a check that fails |
+
+**What it never touches:** a meeting being recorded, converted, read through
+or processed, on this server or, by its heartbeat, on another; an upload with
+pieces arriving or a finish under way; a meeting being deleted; and a meeting
+recorded from the microphone. With a bucket, it also leaves a meeting alone
+when the bucket's copy of its record shows another instance has moved it on.
+Each meeting is checked again just before anything is removed.
+
+The meeting itself is never removed. The server log has one `[sweep]` line for
+each file removed. A failure on one meeting is logged and the sweep moves on
+to the next.
 
 ## Getting good results
 
@@ -660,6 +699,46 @@ That is what makes scale-to-zero safe rather than lossy.
 
 **Without a bucket, run it locally**, or past meetings will disappear.
 
+### Deleting a meeting
+
+The app offers **Delete this meeting** on the upload screen of a recording that
+was stopped, refused or needs its file again. Any meeting can be deleted with
+`DELETE /api/meetings/<id>`.
+
+A delete removes everything kept for the meeting: its folder here (documents,
+`upload.src`, `audio.pcm`, transcript pieces), and with a bucket every object
+under `gs://<bucket>/meetings/<id>/` (documents, `audio.wav`, `pieces/` and
+`transcript-pieces/`). It also writes a small marker, `deleted/<id>`, in the
+bucket. Nothing brings a deleted meeting back: not a restart, not opening its
+link, not automatic resume. Restoring from the bucket checks for the marker
+first, so another instance that opens the meeting removes its own copy instead,
+and a restart removes any of its objects still in the bucket. The meeting list
+leaves it out, and its link answers 404.
+
+Work already under way for the meeting stops at its next step. No new AI call
+is sent for it, retries included; a call already sent finishes and is paid for.
+A stage that stops this way is not recorded as a failure. It cannot recreate
+the meeting's folder, and anything it writes to the bucket afterwards is
+removed again.
+
+| Answer | When |
+| --- | --- |
+| `200 { ok: true }` | Deleted. Also for a meeting already deleted, so deleting twice does no harm |
+| `404` "Meeting not found" | The meeting exists nowhere: no folder here, nothing in the bucket, no marker. Nothing is written. The upload screen treats this as done |
+| `503` "The meeting could not be deleted just now, so it has been kept. Try again in a moment." | The bucket did not take the marker, and confirms it is not there. Nothing was removed |
+| `503` "The meeting could not be deleted just now. Try again in a moment." | The bucket could not say whether the meeting exists, or whether the marker landed. Nothing was removed here, but if the marker did land, the next restore from the bucket (a restart, or opening the meeting) removes it. Try again |
+
+If a stage was refused while the failed delete was being tried, the meeting
+shows as failed at that stage with "This stopped because the meeting was being
+deleted, and the delete did not go through. Try again." **Try again** carries
+on.
+
+Without a bucket, the delete removes the folder and nothing more is needed: no
+marker is written, and nothing can restore the meeting.
+
+Deleting a meeting does not reduce the [spending record](#where-the-record-lives):
+what it cost stays counted for that day and month.
+
 ### Getting the minutes out
 
 | Format | How | Use |
@@ -694,6 +773,8 @@ transcripts are always kept. That includes the pieces of a long recording,
 transcript is saved; the rule catches any a failed run leaves behind. It also
 includes the converted audio of an uploaded recording that was never confirmed
 (see [If the server restarts](#if-the-server-restarts)).
+The `deleted/<id>` markers of [deleted meetings](#deleting-a-meeting) do not
+end in `audio.wav`, so they never expire.
 
 Whatever you set, the consent announcement on the pre-flight screen reads the
 configured value, so it never tells the room something untrue.
@@ -1198,8 +1279,8 @@ connect off this machine. It also sets `MINUTES_IGNORE_DOTENV=1`, so neither
 | --- | --- |
 | `units.mjs` | WAV framing byte by byte, sample-boundary offsets, the chunk ramp, finding speech in the audio and fitting transcript times to it, the Markdown renderer, and the Word document — inflated from the zip and asserted against parsed XML, because grepping compressed bytes proves nothing about what Word opens. |
 | `pipeline.mjs` | The model stubbed out, so everything *downstream* of a Gemini call runs: shifting segment timestamps into meeting time, de-duplicating the overlap seam, carrying speaker labels between segments, rejecting a hallucinated speaker, backfilling the minutes header, raising a review flag for every unnamed voice, unowned action and unclear vote, choosing the voice samples, merged and non-participant voices reaching the minutes prompt and the attendance lists, and a long recording transcribed in pieces, resumed and tried again. |
-| `spend.mjs` | Spending limits, settlement, the monthly record (with conflicts and storage failures forced), automatic resume and Try again, with the model call stubbed and any connection off this machine refused. |
-| `upload.mjs` | Use a recording and the `.env` loading: every upload route, the conversion, the read-through, resume and Try again, the stop at Who was speaking? and the rules for confirming speakers, with small fake `ffprobe` and `ffmpeg` programs, so neither needs to be installed. A last part runs the real programs over files they make themselves, when they are installed. |
+| `spend.mjs` | Spending limits, settlement, the monthly record (with conflicts and storage failures forced), automatic resume and Try again, deleting a meeting (the marker in the bucket, a failed delete, and work still running when the delete lands), with the model call stubbed and any connection off this machine refused. |
+| `upload.mjs` | Use a recording and the `.env` loading: every upload route, the conversion, the read-through, resume and Try again, the stop at Who was speaking?, the rules for confirming speakers and the abandoned-upload sweep, with small fake `ffprobe` and `ffmpeg` programs, so neither needs to be installed. A last part runs the real programs over files they make themselves, when they are installed. |
 | `smoke.mjs` | A real server, real HTTP, a real websocket carrying real synthetic PCM. Audio lands on disk to the byte, roll call / pause / resume move the state machine correctly, clips extract at the right offsets, traversal is refused. |
 
 **What none of them can tell you** is whether the prompts work — whether Gemini
@@ -1219,8 +1300,6 @@ and it should be the first thing you run.
   server is safe, but the browser cannot re-attach to it; you would need to stop
   and start a new one. An uploaded recording is different: reload, open the
   meeting, and choose the same file to carry on the upload.
-- **Abandoned uploads stay until deleted.** See
-  [Using a recording](#abandoned-uploads-stay-until-deleted).
 - **An uploaded recording is at most four hours** (`UPLOAD_MAX_SECONDS`) and
   500 MB (`UPLOAD_MAX_BYTES`).
 - **Cloud Run cuts a request at 60 minutes**, and a websocket is one request. A
