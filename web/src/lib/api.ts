@@ -85,22 +85,32 @@ export const api = {
   rollCallDone: (id: string) =>
     request<MeetingMeta>(`/api/meetings/${id}/roll-call-done`, { method: 'POST' }),
 
-  /** Safe to repeat: an already paused meeting answers with its meta. */
-  pauseMeeting: (id: string, reason: PauseReason = 'manual') =>
+  /**
+   * Safe to repeat: an already paused meeting answers with its meta, and so
+   * does one that already has a pause with this `pauseId`.
+   */
+  pauseMeeting: (id: string, reason: PauseReason = 'manual', pauseId?: string) =>
     request<MeetingMeta>(`/api/meetings/${id}/pause`, {
       method: 'POST',
-      body: JSON.stringify({ reason }),
+      body: JSON.stringify(pauseId ? { reason, pauseId } : { reason }),
     }),
 
   /**
    * Safe to repeat: an already recording meeting answers with its meta.
    * `pause` is a pause no pause request got through for: a meeting still
-   * recording on the server records it, so the gap is kept.
+   * recording on the server records it, so the gap is kept. Its `pauseId` is
+   * the one its pause requests carried, so the server records it only once.
    */
-  resumeMeeting: (id: string, pause?: { reason: PauseReason; pausedAt: string }) =>
+  resumeMeeting: (id: string, pause?: { reason: PauseReason; pausedAt: string; pauseId: string }) =>
     request<MeetingMeta>(`/api/meetings/${id}/resume`, {
       method: 'POST',
-      ...(pause ? { body: JSON.stringify({ pause: { reason: pause.reason, pausedAt: pause.pausedAt } }) } : {}),
+      ...(pause
+        ? {
+            body: JSON.stringify({
+              pause: { reason: pause.reason, pausedAt: pause.pausedAt, pauseId: pause.pauseId },
+            }),
+          }
+        : {}),
     }),
 
   stopMeeting: (id: string) =>

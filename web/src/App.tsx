@@ -4,7 +4,7 @@ import { startRecorder, type RecorderCallbacks, type RecorderHandle } from './li
 import { Uplink } from './lib/uplink';
 import { ScreenLockGuard } from './lib/wakeLock';
 import { addGap, type Gap, type PauseEntry } from './lib/gaps';
-import { debugEnabled, pushEvent, secondsFromBytes, type DebugEntry } from './lib/pauses';
+import { debugEnabled, newPauseId, pushEvent, secondsFromBytes, type DebugEntry } from './lib/pauses';
 import { createPauseController, type PauseController, type PauseState } from './lib/pauseController';
 import Setup from './screens/Setup';
 import Preflight from './screens/Preflight';
@@ -179,7 +179,8 @@ export default function App() {
     pauserRef.current = createPauseController<Uplink, RecorderHandle>(
       {
         meetingId: () => meetingIdRef.current,
-        pauseMeeting: (id, reason) => api.pauseMeeting(id, reason),
+        pauseMeeting: (id, reason, pauseId) => api.pauseMeeting(id, reason, pauseId),
+        newPauseId,
         resumeMeeting: (id, pause) => api.resumeMeeting(id, pause),
         startRecorder: (gen, uplink, deviceId) =>
           startRecorder(recorderCallbacks(uplink, gen), deviceId),

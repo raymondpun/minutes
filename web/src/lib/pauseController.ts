@@ -28,6 +28,11 @@ export interface UnheardPause {
   reason: PauseReason;
   /** ISO wall time the pause began, as the phone saw it. */
   pausedAt: string;
+  /**
+   * The pause's id, the same one its pause requests carried, so the server
+   * records it once however many of them, and of these, reach it (R6).
+   */
+  pauseId: string;
 }
 
 /** The pause in force: why, where in the recording, and since when. */
@@ -58,7 +63,10 @@ export interface UplinkLike {
 export interface PauseControllerDeps<U extends UplinkLike, R extends RecorderLike> {
   /** The meeting being recorded; null when there is none. */
   meetingId(): string | null;
-  pauseMeeting(id: string, reason: PauseReason): Promise<unknown>;
+  /** `pauseId`: the same for every attempt at one pause. */
+  pauseMeeting(id: string, reason: PauseReason, pauseId: string): Promise<unknown>;
+  /** A new pause's id (newPauseId() in pauses.ts; a fake in tests). */
+  newPauseId(): string;
   /** `pause`: one no pause request got through for, for the server to record. */
   resumeMeeting(id: string, pause?: UnheardPause): Promise<{ status: string }>;
   /**
@@ -207,6 +215,23 @@ export function createPauseController<U extends UplinkLike, R extends RecorderLi
     if (task) await Promise.race([task, deps.delay(SETTLE_MS)]);
   };
 
+  /**
+   * A pause request reached the server, or may have, after recording
+   * continued, or while it was continuing: the server must not stay paused
+   * behind a screen that says recording. A resume still going may have
+   * reached the server before this pause did, so wait for it, then go by the
+   * screen. A resume with nothing to report changes nothing on a meeting that
+   * is already recording.
+   */
+  const resumeAfterLatePause = (id: string) => {
+    const after = resumeTask ?? Promise.resolve();
+    void after
+      .catch(() => {})
+      .then(() => {
+        if (phase !== 'paused') void deps.resumeMeeting(id).catch(() => {});
+      });
+  };
+
   /** Wait `ms`, or less if cancelPauseRequest() is called meanwhile. */
   const retryWait = (ms: number) =>
     new Promise<void>((resolve) => {
@@ -230,33 +255,35 @@ export function createPauseController<U extends UplinkLike, R extends RecorderLi
    * `token` is taken when the pause began, so the person acting during the
    * drain also stops the retries. The first attempt is still sent: the pause
    * is part of the record, and a resume after it is ordered behind it below.
+   * Every attempt carries the pause's id, so the server records it once.
    */
   const tellServerPaused = async (entry: PauseRecord, id: string, token: number) => {
-    const { reason } = entry;
+    const { reason, pauseId } = entry;
     let wait = 1_000;
     for (;;) {
       deps.log(`pause request (${reason})`);
       try {
-        await deps.pauseMeeting(id, reason);
+        await deps.pauseMeeting(id, reason, pauseId);
         entry.heard = true;
         if (token !== pauseToken) {
-          // Recording continued, or is continuing, while this was in flight:
-          // the server must not stay paused behind a screen that says
-          // recording. A resume still going may have reached the server
-          // before this pause did, so wait for it, then go by the screen.
-          const after = resumeTask ?? Promise.resolve();
-          void after.then(() => {
-            if (phase !== 'paused') void deps.resumeMeeting(id).catch(() => {});
-          });
+          resumeAfterLatePause(id);
           return;
         }
         deps.log('pause request ok');
         if (pause?.retrying) setPause({ ...pause, retrying: false });
         return;
       } catch (err) {
-        if (token !== pauseToken) return;
         const status = deps.statusOf(err);
-        if (status !== undefined && status >= 400 && status < 500 && status !== 429) {
+        const refusal = status !== undefined && status >= 400 && status < 500 && status !== 429;
+        if (token !== pauseToken) {
+          // The person acted while this was in flight. A refusal changed
+          // nothing at the server, but any other failure may be an answer
+          // lost on the way back from a pause the server applied: treat it
+          // as one that landed late.
+          if (!refusal) resumeAfterLatePause(id);
+          return;
+        }
+        if (refusal) {
           deps.log(`pause request refused (${status})`);
           on.onError(`${message(err)} — recording has stopped, but the server was not told.`);
           return;
@@ -318,7 +345,7 @@ export function createPauseController<U extends UplinkLike, R extends RecorderLi
       const at = secondsFromBytes(deps.bytesCaptured());
       const since = deps.now();
       const pausedAt = new Date(since).toISOString();
-      const entry: PauseRecord = { reason, pausedAt, heard: false };
+      const entry: PauseRecord = { reason, pausedAt, pauseId: deps.newPauseId(), heard: false };
       record = entry;
       setPause({ reason, at, since, retrying: false });
       setGaps([...gaps, { at, reason, pausedAt, resumeTo: from }]);
@@ -405,7 +432,9 @@ export function createPauseController<U extends UplinkLike, R extends RecorderLi
       // paused. One still in flight may land later; the resume that follows
       // it (tellServerPaused) closes it again.
       const unheard: UnheardPause | undefined =
-        record && !record.heard ? { reason: record.reason, pausedAt: record.pausedAt } : undefined;
+        record && !record.heard
+          ? { reason: record.reason, pausedAt: record.pausedAt, pauseId: record.pauseId }
+          : undefined;
       deps.log(unheard ? 'resume request, with the pause' : 'resume request');
       let resumedTo: ResumeTo = resumeTo;
       try {

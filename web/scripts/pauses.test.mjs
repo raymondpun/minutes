@@ -14,11 +14,38 @@ const {
   debugEnabled,
   keepsMic,
   MIC_STILL_IN_USE,
+  newPauseId,
+  PAUSE_ID_LENGTH,
   pauseHeadline,
   pushEvent,
   savedUpToText,
   secondsFromBytes,
 } = await import('../src/lib/pauses.ts');
+
+describe('a pause id (contract R6)', () => {
+  test('16 characters from [A-Za-z0-9_-], which the server accepts', () => {
+    assert.equal(PAUSE_ID_LENGTH, 16);
+    for (let i = 0; i < 200; i++) {
+      const id = newPauseId();
+      assert.match(id, /^[A-Za-z0-9_-]{16}$/);
+      // The server's own check.
+      assert.match(id, /^[A-Za-z0-9_-]{8,40}$/);
+    }
+  });
+
+  test('random: no two alike, and every character in use', () => {
+    const ids = Array.from({ length: 2000 }, () => newPauseId());
+    assert.equal(new Set(ids).size, ids.length);
+    // 32,000 characters drawn from 64: each is all but certain to appear.
+    assert.equal(new Set(ids.join('')).size, 64);
+  });
+
+  test('drawn with crypto.getRandomValues', (t) => {
+    const spy = t.mock.method(globalThis.crypto, 'getRandomValues', (bytes) => bytes.fill(0));
+    assert.equal(newPauseId(), 'A'.repeat(16));
+    assert.equal(spy.mock.callCount(), 1);
+  });
+});
 
 describe('the clock is the audio captured', () => {
   test('32,000 bytes is one second of 16 kHz mono 16-bit audio', () => {

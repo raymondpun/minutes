@@ -40,6 +40,11 @@ export interface Pause {
   resumedAt?: string;
   /** The phase to return to. */
   resumeTo?: 'recording' | 'roll_call';
+  /**
+   * The id the phone gave this pause, so a retry or a late report of it is
+   * recognised. Never shown.
+   */
+  id?: string;
 }
 
 export interface UploadInfo {

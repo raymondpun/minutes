@@ -56,6 +56,24 @@ export function continuedText(pausedMs: number): string {
     : `Recording continued. About ${minutes} min were not recorded.`;
 }
 
+/** How many characters a pause id has (contract revision 3, R6). */
+export const PAUSE_ID_LENGTH = 16;
+
+/** 64 characters, so each random byte picks one evenly (`byte & 63`). */
+const PAUSE_ID_ALPHABET = 'ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz0123456789_-';
+
+/**
+ * A new pause's id: 16 random characters from [A-Za-z0-9_-]. It goes with
+ * every request and every report of that one pause, so the server recognises
+ * a retry, or a late request for a pause it already recorded from a resume.
+ */
+export function newPauseId(): string {
+  const bytes = crypto.getRandomValues(new Uint8Array(PAUSE_ID_LENGTH));
+  let id = '';
+  for (let i = 0; i < bytes.length; i++) id += PAUSE_ID_ALPHABET.charAt((bytes[i] ?? 0) & 63);
+  return id;
+}
+
 /** The message for a mic still in use when Continue recording is tapped. */
 export const MIC_STILL_IN_USE =
   'The microphone is still in use. Finish the call, then tap Continue recording.';
