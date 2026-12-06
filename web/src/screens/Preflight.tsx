@@ -1,7 +1,7 @@
 import { useEffect, useState } from 'react';
 import { api } from '../lib/api';
 import { listMicrophones } from '../lib/recorder';
-import { isIOS, ScreenLockGuard } from '../lib/wakeLock';
+import { isIOS, isPhone, ScreenLockGuard } from '../lib/wakeLock';
 import type { MeetingMeta } from '../types';
 
 interface Props {
@@ -103,6 +103,14 @@ export default function Preflight({ meta, starting, error, onStart, onBack }: Pr
           </p>
         </div>
       </div>
+
+      {isPhone() && (
+        <div className="banner warn">
+          Turn on Do Not Disturb or a Focus mode on this phone. A call can take the
+          microphone.
+          {isIOS() && ' On iPhone a call stops the recording until you come back to this page.'}
+        </div>
+      )}
 
       {isIOS() && (
         <div className="banner warn">
