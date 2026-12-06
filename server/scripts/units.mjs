@@ -716,6 +716,7 @@ console.log('\n10. Gaps where the recording was paused (#27)');
     gapsIn,
     hasPause,
     linesWithGaps,
+    MAX_MERGED_IDS,
     MAX_PAUSES,
     pauseId,
     pauseReason,
@@ -946,7 +947,7 @@ console.log('\n10. Gaps where the recording was paused (#27)');
     check(
       'past the cap, a pause at a different position folds in with no wall times: "Recording paused here" (R8)',
       foldPause.length === MAX_PAUSES &&
-        JSON.stringify(fp) === JSON.stringify({ at: lastAt, reason: 'muted', resumeTo: 'roll_call', id: 'lastentry1' }) &&
+        JSON.stringify(fp) === JSON.stringify({ at: lastAt, reason: 'muted', resumeTo: 'roll_call', id: 'lastentry1', ids: ['newpause01'] }) &&
         gapRow(fp) === 'Recording paused here',
       JSON.stringify(fp),
     );
@@ -1174,13 +1175,77 @@ console.log('\n10. Gaps where the recording was paused (#27)');
       JSON.stringify(withPause([noId], secondNoId)),
     );
     check('a new entry is appended with its id as given', withPause([first], { ...second, at: 11 })[1].id === 'secondid12');
+    check(
+      'a new entry, and a merge where no id was merged away, has no `ids` key',
+      !('ids' in withPause([first], { ...second, at: 11 })[1]) &&
+        !('ids' in withPause([noId], second)[0]) &&
+        !('ids' in withPause([noId], secondNoId)[0]) &&
+        !('ids' in withPause([first], secondNoId)[0]),
+    );
+
+    // A merge keeps every id, not just the first, so a late /pause or a
+    // repeated resume carrying a merged-away id is still recognised.
+    const mergedOnce = withPause([first], second)[0];
+    check(
+      'a merge keeps the new entry\'s id in `ids` (R6)',
+      mergedOnce.id === 'firstid123' && JSON.stringify(mergedOnce.ids) === JSON.stringify(['secondid12']),
+      JSON.stringify(mergedOnce),
+    );
+    check(
+      'hasPause finds a merged-away id as well as the entry\'s own (R6)',
+      hasPause([mergedOnce], 'secondid12') && hasPause([mergedOnce], 'firstid123') && !hasPause([mergedOnce], 'thirdid123'),
+    );
+    const third = { ...second, reason: 'ended', id: 'thirdid123' };
+    const mergedTwice = withPause([mergedOnce], third)[0];
+    check(
+      'a second merge adds to `ids`, oldest first, and keeps the first id (R6)',
+      mergedTwice.id === 'firstid123' && JSON.stringify(mergedTwice.ids) === JSON.stringify(['secondid12', 'thirdid123']),
+      JSON.stringify(mergedTwice),
+    );
+    const dupes = [
+      withPause([mergedOnce], { ...second, id: 'secondid12' })[0],
+      withPause([mergedOnce], { ...second, id: 'firstid123' })[0],
+      withPause([{ ...first, ids: ['secondid12', 'secondid12', 'firstid123'] }], third)[0],
+    ];
+    check(
+      'no id is held twice, and the entry\'s own id is never in `ids` (R6)',
+      JSON.stringify(dupes[0].ids) === JSON.stringify(['secondid12']) &&
+        JSON.stringify(dupes[1].ids) === JSON.stringify(['secondid12']) &&
+        JSON.stringify(dupes[2].ids) === JSON.stringify(['secondid12', 'thirdid123']),
+      JSON.stringify(dupes.map((d) => d.ids)),
+    );
+    let run = [first];
+    const runIds = Array.from({ length: MAX_MERGED_IDS + 3 }, (_, i) => `runpause${String(i).padStart(2, '0')}`);
+    for (const id of runIds) run = withPause(run, { ...second, id });
+    const capped = run[0];
+    check(
+      `\`ids\` holds at most ${MAX_MERGED_IDS}, the oldest dropped first, and hasPause follows it (R6)`,
+      MAX_MERGED_IDS === 8 &&
+        run.length === 1 &&
+        capped.id === 'firstid123' &&
+        JSON.stringify(capped.ids) === JSON.stringify(runIds.slice(-MAX_MERGED_IDS)) &&
+        hasPause(run, runIds.at(-1)) &&
+        hasPause(run, runIds.at(-MAX_MERGED_IDS)) &&
+        !hasPause(run, runIds[0]) &&
+        hasPause(run, 'firstid123'),
+      JSON.stringify(capped.ids),
+    );
+    check(
+      'a stored `ids` that is not a list, or holds non-strings, is not trusted (R6)',
+      JSON.stringify(withPause([{ ...first, ids: 'secondid12' }], third)[0].ids) === JSON.stringify(['thirdid123']) &&
+        JSON.stringify(withPause([{ ...first, ids: [3, null, 'secondid12'] }], third)[0].ids) === JSON.stringify(['secondid12', 'thirdid123']) &&
+        !hasPause([{ at: 1, ids: 'secondid12' }], 'secondid12') &&
+        !hasPause([{ at: 1, ids: null }, null], 'secondid12'),
+    );
 
     // Never rendered or sent to the model.
-    const resumed = { ...first, id: good };
+    const resumed = { ...first, id: good, ids: ['MergedAway_00001', 'MergedAway_00002'] };
     const prompt = minutesPrompt({ meta: { ...meta, pauses: [resumed] }, transcript, speakers: [] });
+    const secret = [good, ...resumed.ids, 'MergedAway'];
     check(
-      'the id is in no gap row, no prompt line, and not in the minutes prompt (R6)',
-      !gapRow(resumed).includes(good) && !gapPromptLine(resumed).includes(good) && !prompt.includes(good) && prompt.includes('The recording was paused at'),
+      'the id and the merged ids are in no gap row, no prompt line, and not in the minutes prompt (R6)',
+      secret.every((s) => !gapRow(resumed).includes(s) && !gapPromptLine(resumed).includes(s) && !prompt.includes(s)) &&
+        prompt.includes('The recording was paused at'),
     );
   }
 }

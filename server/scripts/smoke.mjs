@@ -457,6 +457,49 @@ try {
           oldPause.meta.pauses.length === old2.meta.pauses.length + 1 &&
           oldResume.status === 200 && oldResume.meta.status === 'recording',
       );
+
+      // A pause that merges into the one before it (no audio between) keeps
+      // its id too, so a repeat of the resume that reported it, or its own
+      // late /pause, is still recognised.
+      addAudio(1);
+      const fId = 'FirstPause_00001';
+      const gId = 'MergedPause_0002';
+      await post('pause', { reason: 'manual', pauseId: fId });
+      await post('resume');
+      const gBody = { pause: { reason: 'muted', pausedAt: new Date().toISOString(), pauseId: gId } };
+      const gReported = await post('resume', gBody);
+      const fg = gReported.meta.pauses.at(-1);
+      check(
+        'a missed pause at the same place as the last merges into it, keeping both ids (R6)',
+        gReported.status === 200 &&
+          gReported.meta.pauses.length === oldResume.meta.pauses.length + 1 &&
+          fg.id === fId &&
+          JSON.stringify(fg.ids) === JSON.stringify([gId]),
+        JSON.stringify(fg),
+      );
+      addAudio(2);
+      const gAgain = await post('resume', gBody);
+      check(
+        'the same resume again, after 2 s of audio, adds nothing: the merged-away id is known (R6)',
+        gAgain.status === 200 &&
+          gAgain.meta.status === 'recording' &&
+          JSON.stringify(gAgain.meta.pauses) === JSON.stringify(gReported.meta.pauses),
+        `${gAgain.status} ${JSON.stringify(gAgain.meta.pauses.slice(-2))}`,
+      );
+      addAudio(1);
+      const gLate = await post('pause', { reason: 'muted', pauseId: gId });
+      check(
+        'a late /pause with the merged-away id leaves the meeting recording and adds nothing (R6)',
+        gLate.status === 200 &&
+          gLate.meta.status === 'recording' &&
+          JSON.stringify(gLate.meta.pauses) === JSON.stringify(gReported.meta.pauses),
+        `${gLate.status} ${gLate.meta.status} ${JSON.stringify(gLate.meta.pauses.slice(-2))}`,
+      );
+      const transcriptTxt = await (await fetch(`${BASE}/api/meetings/${r3.id}/transcript.txt`)).text();
+      check(
+        'no pause id, own or merged, appears in transcript.txt (R6)',
+        ![fId, gId, missedId, ownId].some((s) => transcriptTxt.includes(s)) && transcriptTxt.includes('Not recorded for about'),
+      );
     }
     await fetch(`${BASE}/api/meetings/${r3.id}`, { method: 'DELETE' });
   }

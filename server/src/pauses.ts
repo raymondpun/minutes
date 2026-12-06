@@ -55,11 +55,42 @@ export function pauseId(value: unknown): string | undefined {
 }
 
 /**
- * Whether `pauses` already holds the pause with this id: a retry, or a late
- * report of a pause the server has heard of another way. No id, never.
+ * Most ids of merged-away pauses an entry keeps in `ids`, besides its own. A
+ * merge needs no audio between two pauses, so a run of them is possible; the
+ * newest are the ones a late or repeated report is likeliest to carry.
+ */
+export const MAX_MERGED_IDS = 8;
+
+/**
+ * Whether `pauses` already holds the pause with this id, as an entry's own
+ * `id` or as one merged into it (`ids`): a retry, or a late report of a pause
+ * the server has heard of another way. No id, never.
  */
 export function hasPause(pauses: Pause[] | undefined, id: string | undefined): boolean {
-  return id !== undefined && Array.isArray(pauses) && pauses.some((p) => p?.id === id);
+  return (
+    id !== undefined &&
+    Array.isArray(pauses) &&
+    pauses.some((p) => p?.id === id || (Array.isArray(p?.ids) && p.ids.includes(id)))
+  );
+}
+
+/**
+ * The ids of the pauses merged into an entry whose own id is `keep`: those it
+ * held already, then the new entry's, each once, never `keep` itself, and only
+ * the newest MAX_MERGED_IDS. A stored value that is not a string is dropped.
+ */
+function mergedIds(keep: string | undefined, last: Pause, entry: Pause): string[] {
+  const all: unknown[] = [
+    ...(Array.isArray(last.ids) ? last.ids : []),
+    last.id,
+    entry.id,
+    ...(Array.isArray(entry.ids) ? entry.ids : []),
+  ];
+  const ids: string[] = [];
+  for (const id of all) {
+    if (typeof id === 'string' && id !== keep && !ids.includes(id)) ids.push(id);
+  }
+  return ids.slice(-MAX_MERGED_IDS);
 }
 
 /**
@@ -68,7 +99,8 @@ export function hasPause(pauses: Pause[] | undefined, id: string | undefined): b
  * instead: it keeps its position, the time it first paused at and its id, and
  * takes the new reason, the new phase to return to, and the new entry's
  * resume time, which for a pause still running is none. An entry with no id
- * takes the new one's, so a later report of the new pause is still known.
+ * takes the new one's; otherwise the new id goes in `ids`. Either way a late
+ * or repeated report of the merged-away pause is still known (hasPause).
  *
  * Past the cap the new pause is at a later position, with recorded audio
  * between the two. Wall times from the first pause to the second's resume
@@ -88,8 +120,10 @@ export function withPause(pauses: Pause[] | undefined, entry: Pause): Pause[] {
     resumeTo: entry.resumeTo,
     id: last.id ?? entry.id,
   };
+  const ids = mergedIds(merged.id, last, entry);
+  merged.ids = ids.length > 0 ? ids : undefined;
   // Absent rather than undefined, as on a fresh entry.
-  for (const key of ['reason', 'pausedAt', 'resumedAt', 'resumeTo', 'id'] as const) {
+  for (const key of ['reason', 'pausedAt', 'resumedAt', 'resumeTo', 'id', 'ids'] as const) {
     if (merged[key] === undefined) delete merged[key];
   }
   return [...list.slice(0, -1), merged];

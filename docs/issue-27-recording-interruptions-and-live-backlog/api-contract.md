@@ -350,8 +350,13 @@ Where it differs from the sections above, this section wins.
     That covers a late `/pause` after a `/resume` that reported it, and a retry.
   - **On `/resume`:** if the reported pause's id already exists, add nothing, and resume or no-op as
     usual. That covers a resume carrying a missed pause that is sent twice.
-  - A merge (R4) keeps the existing entry's `id` when it has one; otherwise it takes the new one.
-- **Types,** in both copies: `Pause` gains `id?: string`.
+  - A merge (R4, or a fold at the cap) keeps the existing entry's `id` when it has one; otherwise it
+    takes the new one.
+  - **Every merged id is kept:** the entry's `ids` holds the ids of the other pauses merged into it,
+    each once and never its own `id`, at most 8 (the oldest dropped beyond that). "Already exists"
+    above means an entry's `id` or one of its `ids`. Without this, a late `/pause` or a repeated
+    `/resume` carrying the merged-away id would pause again or add a second entry.
+- **Types,** in both copies: `Pause` gains `id?: string` and `ids?: string[]` (type only on the web).
 - **Client:** in the catch of the pause request, when the token has changed (the person continued
   or ended) and the error is not a 4xx refusal, take the same path as a success that lands after a
   resume: once the resume task settles, send a resume if the screen is not paused. A resume with no

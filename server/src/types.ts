@@ -43,6 +43,12 @@ export interface Pause {
    * model, or shown. Absent on old entries and from old clients.
    */
   id?: string;
+  /**
+   * The ids of other pauses merged into this entry (withPause), so a late or
+   * repeated report of one of them is recognised too. At most 8, newest kept;
+   * never rendered, sent to the model, or shown. Absent when there are none.
+   */
+  ids?: string[];
 }
 
 /** Where the audio came from: the phone's microphone, or a file someone uploaded. */

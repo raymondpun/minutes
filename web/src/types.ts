@@ -45,6 +45,8 @@ export interface Pause {
    * recognised. Never shown.
    */
   id?: string;
+  /** The ids of other pauses the server merged into this entry. Never shown. */
+  ids?: string[];
 }
 
 export interface UploadInfo {
