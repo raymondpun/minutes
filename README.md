@@ -892,6 +892,7 @@ Each entry in `meta.json`'s `pauses` holds:
 | `pausedAt`, `resumedAt` | Wall times, in ISO, as the server stamped them; a pause reported with the resume keeps the phone's `pausedAt`, held within bounds (below). No `resumedAt` while paused, or when the meeting ended paused |
 | `resumeTo` | `recording` or `roll_call`: the phase the resume returns to. Absent on old entries, read as `recording` |
 | `id` | The phone's id for the pause, so a repeated or late report of it is recorded once. Never shown, rendered or sent to the model |
+| `ids` | The ids of other pauses merged into this entry (at most 8), for the same purpose. Never shown either |
 
 Old entries with only `at` still load.
 
@@ -947,12 +948,15 @@ malformed JSON `400`.
   it is ignored and the request is still a pause. The phone makes 16
   characters and reuses them for every retry and report of one pause.
 - **`pausedAt`** in a reported pause is the phone's clock, so it is held
-  between the later of the meeting's creation and the last pause's resume, and
-  now. Unreadable, or with neither bound usable, it is now. It is stored as
-  the server's own ISO string.
+  between the later of the meeting's creation and the last pause's resume (its
+  `pausedAt` if it has no usable resume), and now. Unreadable, it is now. With
+  no usable bound at all, the entry gets no `pausedAt` and reads "Recording
+  paused here" rather than a guessed length. It is stored as the server's own
+  ISO string.
 - **Merging.** A pause at the same `at` as the last entry (no audio since)
-  reuses that entry: it keeps its first `pausedAt` and its `id`, and takes the
-  new `reason`, `resumeTo` and `resumedAt`.
+  reuses that entry: it keeps its first `pausedAt` and its `id`, adds the new
+  pause's id to `ids` (at most 8, so a late report of either is still
+  recognised), and takes the new `reason`, `resumeTo` and `resumedAt`.
 - **At most 200 entries.** Past that a new pause is never refused, because
   refusing it would leave a real recording running; it folds into the last
   entry. If that entry is at a different position, it loses both wall times
