@@ -12,6 +12,7 @@ const {
   causeText,
   feedGapRows,
   gapRowText,
+  gapsInTail,
   interleave,
   liveGapText,
   pauseRows,
@@ -265,5 +266,59 @@ describe('a meeting stopped while paused', () => {
       pauseRows([{ at: 600 }, { at: 600, pausedAt: local(9, 0), resumedAt: local(9, 1) }], 600).length,
       2,
     );
+  });
+});
+
+describe('the gaps in the live feed when it shows only its tail', () => {
+  const line = (start) => ({ start, text: `line ${start}` });
+  const startOf = (l) => l.start;
+  const row = (at) => ({ at, text: `gap ${at}`, key: `gap-${at}` });
+  const ats = (rows) => rows.map((r) => r.at);
+  // Lines at 0, 10, ..., 90; the tail is the last four: 60, 70, 80, 90.
+  const lines = Array.from({ length: 10 }, (_, i) => line(i * 10));
+  const from = 6;
+
+  test('a gap between the last hidden line and the first shown one is kept', () => {
+    // interleave() over the whole feed puts it just above line 60.
+    assert.deepEqual(ats(gapsInTail(lines, from, startOf, [row(55)])), [55]);
+  });
+
+  test('a gap at the first shown line is kept; one at the last hidden line is not', () => {
+    assert.deepEqual(ats(gapsInTail(lines, from, startOf, [row(50), row(60)])), [60]);
+  });
+
+  test('gaps above the hidden lines are left out; those in and after the tail kept', () => {
+    assert.deepEqual(ats(gapsInTail(lines, from, startOf, [row(0), row(25), row(75), row(200)])), [75, 200]);
+  });
+
+  test('nothing hidden: every gap', () => {
+    const gaps = [row(0), row(55)];
+    assert.equal(gapsInTail(lines, 0, startOf, gaps), gaps);
+    assert.equal(gapsInTail([], 3, startOf, gaps), gaps);
+  });
+
+  test('everything hidden: only the gaps after the last line', () => {
+    assert.deepEqual(ats(gapsInTail(lines, 10, startOf, [row(85), row(95)])), [95]);
+    assert.deepEqual(ats(gapsInTail(lines, 99, startOf, [row(85), row(95)])), [95]);
+  });
+
+  test('two lines at one time, cut between them: a gap at that time stays above both', () => {
+    const tied = [line(0), line(10), line(10), line(20)];
+    assert.deepEqual(ats(gapsInTail(tied, 2, startOf, [row(10)])), []);
+  });
+
+  // The rule itself: the tail with its gaps reads exactly as the whole feed
+  // does after its last hidden line, for every place the feed can be cut.
+  test('the tail reads as the end of the whole feed, for every cut', () => {
+    const gaps = [0, 5, 10, 10, 35, 50, 55, 90, 91].map((at, i) => ({ at, text: `gap ${at}`, key: `gap-${i}` }));
+    const starts = [0, 10, 10, 20, 30, 50, 50, 60, 90];
+    const feed = starts.map((start, i) => ({ start, id: `line-${i}` }));
+    const key = (r) => (r.kind === 'gap' ? r.gap.key : r.item.id);
+    const whole = interleave(feed, startOf, gaps).map(key);
+    for (let cut = 0; cut <= feed.length; cut++) {
+      const expected = cut === 0 ? whole : whole.slice(whole.indexOf(feed[cut - 1].id) + 1);
+      const tail = interleave(feed.slice(cut), startOf, gapsInTail(feed, cut, startOf, gaps)).map(key);
+      assert.deepEqual(tail, expected, `cut at ${cut}`);
+    }
   });
 });

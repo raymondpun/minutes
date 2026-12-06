@@ -139,6 +139,26 @@ export function pauseRows(
   return list.map(({ pause, key }) => ({ at: pause.at, text: gapRowText(pause), key }));
 }
 
+/**
+ * The gap rows for a list cut to its tail, `items` from index `from` on: the
+ * ones interleave() places at or after `items[from]` in the whole list. That
+ * is every gap after the start of the last hidden item, including one between
+ * it and the first shown item, which goes above the first shown item.
+ */
+export function gapsInTail<T>(
+  items: readonly T[],
+  from: number,
+  startOf: (item: T) => number,
+  gaps: readonly GapRow[],
+): readonly GapRow[] {
+  const hidden = items[Math.min(from, items.length) - 1];
+  if (hidden === undefined) return gaps;
+  // interleave() puts a gap before the first item starting at or after it,
+  // so one at the hidden item's start goes above it, out of the tail.
+  const after = startOf(hidden);
+  return gaps.filter((g) => g.at > after);
+}
+
 export type Row<T> = { kind: 'item'; item: T; index: number } | { kind: 'gap'; gap: GapRow };
 
 /**

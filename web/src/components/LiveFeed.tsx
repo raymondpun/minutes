@@ -1,5 +1,5 @@
 import { memo, useEffect, useMemo, useRef, useState } from 'react';
-import { interleave, type GapRow } from '../lib/gaps';
+import { gapsInTail, interleave, type GapRow } from '../lib/gaps';
 import { formatElapsed } from '../lib/time';
 import type { DigestBlock, LiveLine } from '../types';
 
@@ -72,12 +72,14 @@ function LiveFeed({
   );
 
   // Gap lines sit between the lines, but not in search results: they say
-  // nothing that matches. In the tail, only the gaps within it.
+  // nothing that matches. In the tail, only the gaps that go within it,
+  // including one just above its first line.
   const shownGaps = useMemo(() => {
     if (searching) return NO_GAPS;
-    const first = rendered[0];
-    return truncated && first ? gaps.filter((g) => g.at >= first.start) : gaps;
-  }, [searching, truncated, rendered, gaps]);
+    return truncated
+      ? gapsInTail(visibleLines, visibleLines.length - TAIL, (line) => line.start, gaps)
+      : gaps;
+  }, [searching, truncated, visibleLines, gaps]);
 
   const lineElements = useMemo(
     () =>
