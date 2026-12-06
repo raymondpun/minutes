@@ -23,13 +23,18 @@
  * track outright, and sometimes the frames simply stop. Each of these is
  * reported once through onInterrupted. From then on nothing more is passed to
  * onAudio -- a muted track's silence is not the meeting -- until the app calls
- * resumeContext(), so the app decides when recording continues.
+ * resumeContext(), so the app decides when recording continues. The one
+ * exception is the worklet's answer to the flush asked for at the
+ * interruption: audio captured before it. Only that first answer is passed
+ * on, and before the gate opens again the worklet is told to drop what it
+ * buffered meanwhile.
  *
  * The page going hidden is only a notice (onVisibility). On Android capture
  * keeps working in the background; on iPhone a hidden page whose capture stops
  * is caught by the context's state, the track's mute or the watchdog, which
- * also checks at once when the page is visible again (timers may not have run
- * while it was hidden).
+ * also checks as soon as the page is visible again (timers may not have run
+ * while it was hidden), once the worklet messages already waiting have been
+ * handled.
  *
  * This module is loaded by plain Node in web/scripts (type stripping): any
  * import must carry its .ts extension, and only erasable syntax is allowed.
@@ -44,10 +49,16 @@ const TARGET_SAMPLE_RATE = 16_000;
 /** Post ~1s of audio at a time: small enough to feel live, large enough to be cheap. */
 const EMIT_SAMPLES = TARGET_SAMPLE_RATE;
 
-/** No frame for longer than this while recording means capture has stopped. */
+/**
+ * No frame for longer than this while recording means capture has stopped,
+ * once at least two checks in a row have seen no frame. With the watchdog
+ * looking every second that is reported 3-4 s after the last frame.
+ */
 const STALL_MS = 3_000;
 /** How often the watchdog looks. */
 const WATCHDOG_MS = 1_000;
+/** Checks in a row that must see no frame before a stall is reported. */
+const QUIET_CHECKS = 2;
 /** How long resumeContext() waits for the context, which can hang on iPhone mid-call. */
 const RESUME_TIMEOUT_MS = 2_000;
 
@@ -64,11 +75,16 @@ class CaptureProcessor extends AudioWorkletProcessor {
     // quarter of a second of audio -- the last word of the meeting, and again
     // at every pause -- so the main thread can ask for it before tearing down.
     // That answer is wrapped as { flush }, so it is passed on even while the
-    // main thread is dropping frames after an interruption.
+    // main thread is dropping frames after an interruption. 'drop' throws
+    // away what was buffered while the main thread was dropping frames, so
+    // none of it is posted once recording continues.
     this.port.onmessage = (e) => {
       if (e.data === 'flush') {
         const merged = this.take();
         if (merged) this.port.postMessage({ flush: merged }, [merged.buffer]);
+      } else if (e.data === 'drop') {
+        this.buffer = [];
+        this.count = 0;
       }
     };
   }
@@ -105,7 +121,7 @@ export interface RecorderCallbacks {
   onError: (error: Error) => void;
   /**
    * Capture has stopped, or what arrives is not the room. Once per cause: at
-   * once for an event, after ~3 s without a frame for 'stalled'. Everything
+   * once for an event, 3-4 s after the last frame for 'stalled'. Everything
    * captured before it has already gone to onAudio.
    */
   onInterrupted: (reason: InterruptionReason) => void;
@@ -228,7 +244,17 @@ export async function startRecorder(
   const causes = new Set<InterruptionReason>();
   /** Shut at the first interruption, opened again only by resumeContext(). */
   let gateShut = false;
+  /**
+   * The gate shut and the worklet was asked for its tail, which has not come
+   * yet. Only that one answer is passed on while the gate is shut: it is audio
+   * captured before the interruption. Any later one is not.
+   */
+  let tailAwaited = false;
   let lastFrameAt = Date.now();
+  /** A frame has arrived since the watchdog last looked. */
+  let frameSinceCheck = false;
+  /** Watchdog checks in a row that saw no frame. */
+  let quietChecks = 0;
 
   const note = (event: string) => {
     try {
@@ -281,20 +307,22 @@ export async function startRecorder(
     }
   };
 
-  /** Ask the worklet for what it holds below its post threshold. */
-  const askForTail = () => {
+  const tellWorklet = (message: 'flush' | 'drop') => {
     try {
-      node.port.postMessage('flush');
+      node.port.postMessage(message);
     } catch {
       /* already gone */
     }
   };
+  /** Ask the worklet for what it holds below its post threshold. */
+  const askForTail = () => tellWorklet('flush');
 
   node.port.onmessage = (event: MessageEvent<Float32Array | { flush: Float32Array }>) => {
     try {
       const data = event.data;
       if (data instanceof Float32Array) {
         lastFrameAt = Date.now();
+        frameSinceCheck = true;
         // After an interruption nothing more is the meeting until the app
         // says recording continues.
         if (gateShut) return;
@@ -305,7 +333,13 @@ export async function startRecorder(
         take(data, false);
       } else if (data && data.flush instanceof Float32Array) {
         // The worklet's tail, asked for at an interruption or at stop: audio
-        // captured before it, so it is passed on whole even with the gate shut.
+        // captured before it, so it is passed on whole even with the gate
+        // shut. With the gate shut only the first answer is: anything after
+        // it was captured after the interruption.
+        if (gateShut) {
+          if (!tailAwaited) return;
+          tailAwaited = false;
+        }
         take(data.flush, true);
       }
     } catch (err) {
@@ -328,6 +362,7 @@ export async function startRecorder(
       } catch (err) {
         fail(err);
       }
+      tailAwaited = true;
       askForTail();
     }
     callbacks.onInterrupted(reason);
@@ -373,11 +408,29 @@ export async function startRecorder(
   };
   ctx.addEventListener('statechange', onStateChange);
 
-  /** No frames for too long while audio should be flowing: report it. */
+  // A track can be muted before it is ever handed to us (a call already in
+  // progress), and then no 'mute' event comes.
+  if (track?.muted) {
+    note('track muted at the start');
+    interrupt('muted');
+  }
+
+  /**
+   * No frames for too long while audio should be flowing: report it. One
+   * check alone is not enough: the first one after timers were held up (a
+   * hidden page, a busy main thread) can run before frames already waiting
+   * are handled.
+   */
   const checkFrames = () => {
     if (stopped || gateShut) return;
+    if (frameSinceCheck) {
+      frameSinceCheck = false;
+      quietChecks = 0;
+      return;
+    }
+    quietChecks++;
     const quiet = Date.now() - lastFrameAt;
-    if (quiet > STALL_MS) {
+    if (quietChecks >= QUIET_CHECKS && quiet > STALL_MS) {
       note(`watchdog: no audio for ${Math.round(quiet / 1000)} s`);
       interrupt('stalled');
     }
@@ -388,8 +441,10 @@ export async function startRecorder(
     const hidden = document.visibilityState === 'hidden';
     note(hidden ? 'page hidden' : 'page visible');
     callbacks.onVisibility?.(hidden);
-    // Timers may not have run while hidden, so look now rather than in a second.
-    if (!hidden) checkFrames();
+    // Timers may not have run while hidden, so look now rather than in a
+    // second -- but after the worklet messages already waiting, or frames
+    // that did arrive would read as a stall.
+    if (!hidden) setTimeout(checkFrames, 0);
   };
   document.addEventListener('visibilitychange', onVisibilityChange);
 
@@ -425,8 +480,14 @@ export async function startRecorder(
     restore('suspended');
     restore('interrupted');
     if (causes.size > 0) return false;
+    // What the worklet buffered while the gate was shut is not the meeting:
+    // drop it before letting frames through again.
+    tellWorklet('drop');
+    tailAwaited = false;
     gateShut = false;
     lastFrameAt = Date.now();
+    frameSinceCheck = false;
+    quietChecks = 0;
     note('capture continued');
     return true;
   };
@@ -443,7 +504,10 @@ export async function startRecorder(
 
     // Ask the worklet for whatever it is still holding below its post
     // threshold, and give it a moment to arrive, before tearing anything down.
-    askForTail();
+    // With the gate shut what it holds was captured after the interruption,
+    // so it is not asked for; the moment still lets the interruption's own
+    // tail arrive.
+    if (!gateShut) askForTail();
     await new Promise((r) => setTimeout(r, 60));
 
     // Flush the tail so the last partial second is not thrown away.
