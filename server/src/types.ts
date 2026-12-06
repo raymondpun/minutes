@@ -37,6 +37,12 @@ export interface Pause {
   resumedAt?: string;
   /** The phase the resume returns to. Absent on old entries, which mean 'recording'. */
   resumeTo?: 'recording' | 'roll_call';
+  /**
+   * The id the phone gave this pause, so a late or repeated report of it is
+   * recognised. Checked against a fixed pattern; never rendered, sent to the
+   * model, or shown. Absent on old entries and from old clients.
+   */
+  id?: string;
 }
 
 /** Where the audio came from: the phone's microphone, or a file someone uploaded. */

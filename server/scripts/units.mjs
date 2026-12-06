@@ -710,8 +710,19 @@ console.log('\n9. Transcript timing fitted to the audio');
 
 console.log('\n10. Gaps where the recording was paused (#27)');
 {
-  const { gapPromptLine, gapRow, gapsIn, linesWithGaps, MAX_PAUSES, pauseReason, PROMPT_GAP_LINES, reportedPause, withPause } =
-    await import('../dist/pauses.js');
+  const {
+    gapPromptLine,
+    gapRow,
+    gapsIn,
+    hasPause,
+    linesWithGaps,
+    MAX_PAUSES,
+    pauseId,
+    pauseReason,
+    PROMPT_GAP_LINES,
+    reportedPause,
+    withPause,
+  } = await import('../dist/pauses.js');
   const { minutesPrompt } = await import('../dist/prompts.js');
 
   check(
@@ -963,6 +974,104 @@ console.log('\n10. Gaps where the recording was paused (#27)');
       'a meeting with no readable creation time clamps only to now',
       reportedPause({ pausedAt: '2020-01-01T00:00:00Z' }, undefined, now).pausedAt === '2020-01-01T00:00:00.000Z' &&
         reportedPause({ pausedAt: '2020-01-01T00:00:00Z' }, 'garbage', now).pausedAt === '2020-01-01T00:00:00.000Z',
+    );
+  }
+
+  // R6: each pause carries the phone's id, so a late or repeated report of it
+  // is recognised. A bad id is ignored as though absent.
+  {
+    const good = 'Ab3_-xYz09QwErTy'; // 16, as the phone makes them
+    check(
+      'a pause id of 8 to 40 characters from [A-Za-z0-9_-] is accepted as sent (R6)',
+      pauseId(good) === good && pauseId('a'.repeat(8)) === 'a'.repeat(8) && pauseId('Z'.repeat(40)) === 'Z'.repeat(40),
+    );
+    const bad = [
+      'a'.repeat(41), // one too long
+      'a'.repeat(7), // one too short
+      '',
+      'abcdéfgh12', // unicode letter
+      'abcd\u{1F600}efgh', // emoji
+      'abcdefgh\n', // a trailing newline, which a `$` without the `m` flag must not let through
+      'abc defgh',
+      'abcd.efgh',
+      '../../etc/passwd',
+      '<script>x</script>',
+      12345678,
+      null,
+      undefined,
+      {},
+      ['abcdefgh'],
+    ];
+    check(
+      'anything else is no id at all: too long (41), too short, unicode, spaces, punctuation, not a string (R6)',
+      bad.every((value) => pauseId(value) === undefined),
+      bad.filter((value) => pauseId(value) !== undefined).map((v) => JSON.stringify(v)).join(' '),
+    );
+
+    const list = [{ at: 1 }, { at: 2, id: good }, { at: 3, id: 'otherid12' }];
+    check(
+      'a pause is found by its id; no id, an unknown id, or no list finds nothing (R6)',
+      hasPause(list, good) &&
+        hasPause(list, 'otherid12') &&
+        !hasPause(list, undefined) &&
+        !hasPause(list, 'unknown123') &&
+        !hasPause(undefined, good) &&
+        !hasPause([{ at: 1 }, null], good),
+    );
+
+    const created = '2026-12-06T01:00:00.000Z';
+    const now = new Date('2026-12-06T02:00:00.000Z');
+    const withId = reportedPause({ reason: 'muted', pausedAt: '2026-12-06T01:30:00Z', pauseId: good }, created, now);
+    check(
+      'a reported pause keeps a valid id as `id` (R6)',
+      JSON.stringify(withId) === JSON.stringify({ reason: 'muted', pausedAt: '2026-12-06T01:30:00.000Z', id: good }),
+      JSON.stringify(withId),
+    );
+    const badIds = ['a'.repeat(41), 'abcdéfgh12', '<script>', 12345678, null];
+    check(
+      'a reported pause with a bad id is still recorded, with no id key (R6)',
+      badIds.every((pauseId) => {
+        const r = reportedPause({ reason: 'muted', pausedAt: '2026-12-06T01:30:00Z', pauseId }, created, now);
+        return r && r.reason === 'muted' && !('id' in r);
+      }),
+    );
+    check(
+      'an old client\'s reported pause, with no id, is read as before (R6)',
+      JSON.stringify(reportedPause({ reason: 'muted', pausedAt: '2026-12-06T01:30:00Z' }, created, now)) ===
+        JSON.stringify({ reason: 'muted', pausedAt: '2026-12-06T01:30:00.000Z' }),
+    );
+    check(
+      'only `pauseId` gives the id: an `id` field in the request is not read (R6)',
+      !('id' in reportedPause({ reason: 'muted', pausedAt: '2026-12-06T01:30:00Z', id: good }, created, now)),
+    );
+
+    const first = { at: 10, reason: 'muted', pausedAt: '2026-12-06T02:00:00.000Z', resumedAt: '2026-12-06T02:01:00.000Z', resumeTo: 'recording', id: 'firstid123' };
+    const second = { at: 10, reason: 'stalled', pausedAt: '2026-12-06T02:02:00.000Z', resumeTo: 'recording', id: 'secondid12' };
+    check(
+      'a merge keeps the existing entry\'s id (R6)',
+      withPause([first], second)[0].id === 'firstid123',
+      JSON.stringify(withPause([first], second)),
+    );
+    const { id: _dropped, ...noId } = first;
+    check(
+      'a merge into an entry with no id takes the new one (R6)',
+      withPause([noId], second)[0].id === 'secondid12',
+      JSON.stringify(withPause([noId], second)),
+    );
+    const { id: _none, ...secondNoId } = second;
+    check(
+      'a merge where neither has an id leaves no id key (R6)',
+      !('id' in withPause([noId], secondNoId)[0]),
+      JSON.stringify(withPause([noId], secondNoId)),
+    );
+    check('a new entry is appended with its id as given', withPause([first], { ...second, at: 11 })[1].id === 'secondid12');
+
+    // Never rendered or sent to the model.
+    const resumed = { ...first, id: good };
+    const prompt = minutesPrompt({ meta: { ...meta, pauses: [resumed] }, transcript, speakers: [] });
+    check(
+      'the id is in no gap row, no prompt line, and not in the minutes prompt (R6)',
+      !gapRow(resumed).includes(good) && !gapPromptLine(resumed).includes(good) && !prompt.includes(good) && prompt.includes('The recording was paused at'),
     );
   }
 }

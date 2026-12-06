@@ -33,7 +33,9 @@ import { deleteMeeting, STOPPED_FOR_DELETE } from './meeting-delete.js';
 import {
   gapRow,
   gapsIn,
+  hasPause,
   linesWithGaps,
+  pauseId,
   pauseReason,
   recordingClock,
   reportedPause,
@@ -275,13 +277,22 @@ app.post(
  * Safe to repeat: the client retries until it gets an answer, and the button
  * and an interruption can both ask at once. A meeting already paused is
  * answered as it is, with no second entry.
+ *
+ * The body may carry `pauseId`, the phone's id for this pause, reused on every
+ * retry and report of it. A pause the meeting already holds by that id is
+ * answered as it is, whatever the meeting is doing now: that is a retry, or a
+ * request that arrived after the resume that reported it, and pausing again
+ * would stop a recording that has carried on.
  */
 app.post(
   '/api/meetings/:id/pause',
   wrap(async (req, res) => {
     const id = req.params.id!;
-    const reason = pauseReason((req.body as { reason?: unknown } | undefined)?.reason);
+    const body = req.body as { reason?: unknown; pauseId?: unknown } | undefined;
+    const reason = pauseReason(body?.reason);
+    const knownAs = pauseId(body?.pauseId);
     const updated = await store.updateMeta(id, async (meta) => {
+      if (hasPause(meta.pauses, knownAs)) return null;
       if (meta.status === 'paused') return null;
       requireStatus(meta, 'pause', ['recording', 'roll_call']);
       const pause: Pause = {
@@ -291,6 +302,7 @@ app.post(
         // A pause in the roll call goes back to it, so it can still end by
         // itself and mark where it ended.
         resumeTo: meta.status === 'roll_call' ? 'roll_call' : 'recording',
+        ...(knownAs ? { id: knownAs } : {}),
       };
       // A second pause with no audio since reuses the entry, and the list is
       // capped (withPause).
@@ -303,11 +315,13 @@ app.post(
 /**
  * Back to the phase the pause left. Safe to repeat, like pause.
  *
- * The body may carry `{ pause: { reason, pausedAt } }`: a pause the phone made
- * whose request never got through (no signal while a call held the line, say).
- * When the meeting is still recording, that pause is recorded now, already
- * resumed, so the gap still shows in the transcript. A meeting that is paused
- * already knows its pause, and the body is ignored.
+ * The body may carry `{ pause: { reason, pausedAt, pauseId } }`: a pause the
+ * phone made whose request never got through (no signal while a call held the
+ * line, say). When the meeting is still recording, that pause is recorded now,
+ * already resumed, so the gap still shows in the transcript -- unless the
+ * meeting already holds a pause by that id, from its own late request or an
+ * earlier copy of this resume. A meeting that is paused already knows its
+ * pause, and the body is ignored.
  */
 app.post(
   '/api/meetings/:id/resume',
@@ -318,13 +332,14 @@ app.post(
       if (meta.status === 'recording' || meta.status === 'roll_call') {
         const now = new Date();
         const missed = reportedPause(body.pause, meta.createdAt, now);
-        if (!missed) return null;
+        if (!missed || hasPause(meta.pauses, missed.id)) return null;
         const pause: Pause = {
           at: await store.recordedSeconds(id),
           reason: missed.reason,
           pausedAt: missed.pausedAt,
           resumedAt: now.toISOString(),
           resumeTo: meta.status,
+          ...(missed.id ? { id: missed.id } : {}),
         };
         return { pauses: withPause(meta.pauses, pause) };
       }

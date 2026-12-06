@@ -319,6 +319,110 @@ try {
         !Number.isNaN(Date.parse(last2.resumedAt)),
       JSON.stringify(last2),
     );
+
+    // R6: the phone's id for each pause, so a late or repeated report of the
+    // same pause is recognised.
+    {
+      const missedId = 'Mi55ed_Pause-001';
+      addAudio(1);
+      const body = { pause: { reason: 'muted', pausedAt: new Date().toISOString(), pauseId: missedId } };
+      const before = (await post('resume')).meta.pauses;
+      const firstReport = await post('resume', body);
+      check(
+        'a missed pause reported with its id is recorded with it as `id` (R6)',
+        firstReport.status === 200 &&
+          firstReport.meta.status === 'recording' &&
+          firstReport.meta.pauses.length === before.length + 1 &&
+          firstReport.meta.pauses.at(-1).id === missedId &&
+          firstReport.meta.pauses.at(-1).reason === 'muted',
+        `${firstReport.status} ${JSON.stringify(firstReport.meta.pauses.at(-1))}`,
+      );
+      // The reviewer's first scenario: the same resume sent again after more
+      // audio arrived. Without the id it would be a second gap at a new place.
+      addAudio(1);
+      const secondReport = await post('resume', body);
+      check(
+        'a second resume carrying the same missed pause, after audio grew, adds nothing (R6)',
+        secondReport.status === 200 &&
+          secondReport.meta.status === 'recording' &&
+          JSON.stringify(secondReport.meta.pauses) === JSON.stringify(firstReport.meta.pauses),
+        `${secondReport.status} ${JSON.stringify(secondReport.meta.pauses.slice(-2))}`,
+      );
+      // The reviewer's second scenario: the pause request itself, landing
+      // after the resume that reported it. Pausing now would stop a recording
+      // that has carried on.
+      addAudio(1);
+      const latePause = await post('pause', { reason: 'muted', pauseId: missedId });
+      check(
+        'a late /pause with an id the resume already recorded leaves the meeting recording and adds no entry (R6)',
+        latePause.status === 200 &&
+          latePause.meta.status === 'recording' &&
+          JSON.stringify(latePause.meta.pauses) === JSON.stringify(firstReport.meta.pauses),
+        `${latePause.status} ${latePause.meta.status} ${JSON.stringify(latePause.meta.pauses.slice(-2))}`,
+      );
+
+      // A pause that did get through: stored with its id, and a retry of it
+      // landing after the resume changes nothing.
+      addAudio(1);
+      const ownId = 'OwnPause_0000002';
+      const paused3 = await post('pause', { reason: 'stalled', pauseId: ownId });
+      check(
+        '/pause stores a valid pauseId as `id` (R6)',
+        paused3.status === 200 && paused3.meta.status === 'paused' && paused3.meta.pauses.at(-1).id === ownId && paused3.meta.pauses.at(-1).reason === 'stalled',
+        JSON.stringify(paused3.meta.pauses.at(-1)),
+      );
+      const resumed3 = await post('resume');
+      addAudio(1);
+      const retry = await post('pause', { reason: 'stalled', pauseId: ownId });
+      check(
+        'a retry of a pause already recorded, landing after the resume: 200, still recording, nothing added (R6)',
+        retry.status === 200 && retry.meta.status === 'recording' && JSON.stringify(retry.meta.pauses) === JSON.stringify(resumed3.meta.pauses),
+        `${retry.status} ${retry.meta.status}`,
+      );
+
+      // A bad id is ignored as though absent: the pause still happens.
+      addAudio(1);
+      const longId = await post('pause', { reason: 'muted', pauseId: 'a'.repeat(41) });
+      check(
+        'a /pause with a 41-character id is still a pause, stored with no id (R6)',
+        longId.status === 200 && longId.meta.status === 'paused' && longId.meta.pauses.length === retry.meta.pauses.length + 1 && !('id' in longId.meta.pauses.at(-1)),
+        `${longId.status} ${JSON.stringify(longId.meta.pauses.at(-1))}`,
+      );
+      const afterLong = await post('resume');
+      addAudio(1);
+      const unicode = await post('resume', { pause: { reason: 'muted', pausedAt: new Date().toISOString(), pauseId: 'pauséidé12' } });
+      check(
+        'a reported pause with a unicode id is still recorded, with no id (R6)',
+        unicode.status === 200 && unicode.meta.pauses.length === afterLong.meta.pauses.length + 1 && !('id' in unicode.meta.pauses.at(-1)),
+        JSON.stringify(unicode.meta.pauses.at(-1)),
+      );
+
+      // An old client sends no id: everything works as before, and a repeat
+      // after more audio is a new entry, since nothing says it is the same.
+      addAudio(1);
+      const oldBody = { pause: { reason: 'ended', pausedAt: new Date().toISOString() } };
+      const old1 = await post('resume', oldBody);
+      addAudio(1);
+      const old2 = await post('resume', oldBody);
+      check(
+        'an old client with no ids: a reported pause is recorded with no id, and a repeat after more audio is another (R6)',
+        old1.status === 200 &&
+          old1.meta.pauses.length === unicode.meta.pauses.length + 1 &&
+          !('id' in old1.meta.pauses.at(-1)) &&
+          old2.status === 200 &&
+          old2.meta.pauses.length === old1.meta.pauses.length + 1,
+        `${old1.meta.pauses.length} ${old2.meta.pauses.length}`,
+      );
+      addAudio(1);
+      const oldPause = await post('pause', { reason: 'muted' });
+      const oldResume = await post('resume');
+      check(
+        'an old client\'s /pause and /resume with no id: paused, then recording, one entry with no id (R6)',
+        oldPause.status === 200 && oldPause.meta.status === 'paused' && !('id' in oldPause.meta.pauses.at(-1)) &&
+          oldPause.meta.pauses.length === old2.meta.pauses.length + 1 &&
+          oldResume.status === 200 && oldResume.meta.status === 'recording',
+      );
+    }
     await fetch(`${BASE}/api/meetings/${r3.id}`, { method: 'DELETE' });
   }
 

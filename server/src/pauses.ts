@@ -40,11 +40,35 @@ export const MAX_PAUSES = 200;
 export const PROMPT_GAP_LINES = 50;
 
 /**
+ * What a pause id must look like. The phone makes 16 characters from this
+ * set; anything from 8 to 40 of them is accepted.
+ */
+const PAUSE_ID = /^[A-Za-z0-9_-]{8,40}$/;
+
+/**
+ * The id to store for a pause, from a request: the value itself when it is a
+ * string of the expected shape, else none, as though it was never sent. A
+ * request with a bad id is still a pause, as one from an old client is.
+ */
+export function pauseId(value: unknown): string | undefined {
+  return typeof value === 'string' && PAUSE_ID.test(value) ? value : undefined;
+}
+
+/**
+ * Whether `pauses` already holds the pause with this id: a retry, or a late
+ * report of a pause the server has heard of another way. No id, never.
+ */
+export function hasPause(pauses: Pause[] | undefined, id: string | undefined): boolean {
+  return id !== undefined && Array.isArray(pauses) && pauses.some((p) => p?.id === id);
+}
+
+/**
  * `pauses` with `entry` added. When no audio was recorded since the last
  * entry (the same `at`), or the list is full, the last entry is reused
- * instead: it keeps its position and the time it first paused at, and takes
- * the new reason, the new phase to return to, and the new entry's resume
- * time, which for a pause still running is none.
+ * instead: it keeps its position, the time it first paused at and its id, and
+ * takes the new reason, the new phase to return to, and the new entry's
+ * resume time, which for a pause still running is none. An entry with no id
+ * takes the new one's, so a later report of the new pause is still known.
  */
 export function withPause(pauses: Pause[] | undefined, entry: Pause): Pause[] {
   const list = [...(pauses ?? [])];
@@ -56,9 +80,10 @@ export function withPause(pauses: Pause[] | undefined, entry: Pause): Pause[] {
     pausedAt: last.pausedAt ?? entry.pausedAt,
     resumedAt: entry.resumedAt,
     resumeTo: entry.resumeTo,
+    id: last.id ?? entry.id,
   };
   // Absent rather than undefined, as on a fresh entry.
-  for (const key of ['reason', 'pausedAt', 'resumedAt', 'resumeTo'] as const) {
+  for (const key of ['reason', 'pausedAt', 'resumedAt', 'resumeTo', 'id'] as const) {
     if (merged[key] === undefined) delete merged[key];
   }
   return [...list.slice(0, -1), merged];
@@ -66,25 +91,28 @@ export function withPause(pauses: Pause[] | undefined, entry: Pause): Pause[] {
 
 /**
  * A pause the client made but the server never heard of, sent with the
- * resume as `{ reason, pausedAt }`. The reason is checked as a pause
- * request's is. The time comes from the phone's clock, so it is kept within
- * what the server knows: not after now, and not before the meeting was
- * created; an unreadable time is now. It is stored as the server's own ISO
- * string, never as the text that came in. Null when there is no pause object.
+ * resume as `{ reason, pausedAt, pauseId }`. The reason and the id are
+ * checked as a pause request's are. The time comes from the phone's clock, so
+ * it is kept within what the server knows: not after now, and not before the
+ * meeting was created; an unreadable time is now. It is stored as the
+ * server's own ISO string, never as the text that came in. Null when there is
+ * no pause object.
  */
 export function reportedPause(
   value: unknown,
   createdAt: string | undefined,
   now: Date,
-): { reason: PauseReason; pausedAt: string } | null {
+): { reason: PauseReason; pausedAt: string; id?: string } | null {
   if (typeof value !== 'object' || value === null || Array.isArray(value)) return null;
-  const { reason, pausedAt } = value as { reason?: unknown; pausedAt?: unknown };
+  const { reason, pausedAt, pauseId: sentId } = value as { reason?: unknown; pausedAt?: unknown; pauseId?: unknown };
+  const id = pauseId(sentId);
   const latest = now.getTime();
   const parsed = typeof pausedAt === 'string' ? Date.parse(pausedAt) : NaN;
   let at = Number.isFinite(parsed) ? Math.min(parsed, latest) : latest;
   const created = typeof createdAt === 'string' ? Date.parse(createdAt) : NaN;
   if (Number.isFinite(created) && created <= latest) at = Math.max(at, created);
-  return { reason: pauseReason(reason), pausedAt: new Date(at).toISOString() };
+  // Absent rather than undefined when there is none, as on an old client's pause.
+  return { reason: pauseReason(reason), pausedAt: new Date(at).toISOString(), ...(id ? { id } : {}) };
 }
 
 /** Why nothing was recorded, in words, for a pause stored with `reason`. */
