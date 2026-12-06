@@ -566,18 +566,32 @@ try {
         capPaused.meta.pauses.length === 200 &&
         capLast.at === 99.5 &&
         capLast.reason === 'muted' &&
-        capLast.pausedAt === '2026-08-03T09:00:00.000Z' &&
+        // R8: folded at a different position, so no wall times: they would
+        // span the 10 s recorded between the two pauses.
+        !('pausedAt' in capLast) &&
         !('resumedAt' in capLast),
       `${capPaused.status} ${capPaused.meta.pauses?.length} ${JSON.stringify(capLast)}`,
     );
     const capResumed = await capPost('resume');
     fs.appendFileSync(path.join(DATA, 'meetings', CAP, 'audio.pcm'), Buffer.alloc(32_000));
     const capReported = await capPost('resume', { pause: { reason: 'stalled', pausedAt: new Date().toISOString() } });
+    const capReportedLast = capReported.meta.pauses?.at(-1);
     check(
-      'and a pause reported with a resume folds too',
+      'and a pause reported with a resume folds too, with no wall times (R8)',
       capResumed.status === 200 && capResumed.meta.status === 'recording' &&
-        capReported.status === 200 && capReported.meta.pauses.length === 200 && capReported.meta.pauses.at(-1).reason === 'stalled',
-      `${capReported.status} ${capReported.meta.pauses?.length} ${JSON.stringify(capReported.meta.pauses?.at(-1))}`,
+        capReported.status === 200 && capReported.meta.pauses.length === 200 && capReportedLast.reason === 'stalled' &&
+        capReportedLast.at === 99.5 && !('pausedAt' in capReportedLast) && !('resumedAt' in capReportedLast),
+      `${capReported.status} ${capReported.meta.pauses?.length} ${JSON.stringify(capReportedLast)}`,
+    );
+    const capTxt = await fetch(`${BASE}/api/meetings/${CAP}/transcript.txt`);
+    const capLines = (await capTxt.text()).replace(/^﻿/, '').split('\n');
+    check(
+      'the folded entry\'s row in transcript.txt is "Recording paused here", the others keep their minutes (R8)',
+      capTxt.status === 200 &&
+        capLines.length === 200 &&
+        capLines.at(-1) === '[01:39] Recording paused here' &&
+        capLines.at(-2) === '[01:39] Not recorded for about 1 min — paused',
+      JSON.stringify(capLines.slice(-2)),
     );
     await fetch(`${BASE}/api/meetings/${CAP}`, { method: 'DELETE' });
   }

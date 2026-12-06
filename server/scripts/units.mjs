@@ -929,6 +929,56 @@ console.log('\n10. Gaps where the recording was paused (#27)');
       'a record already over the cap (from before it) does not grow, and loses no entry',
       withPause(oversized, { at: 9_999, reason: 'manual', resumeTo: 'recording' }).length === MAX_PAUSES + 5,
     );
+
+    // R8: a fold at a different position spans recorded audio, so its wall
+    // times are dropped; a fold at the same position is R4's merge, unchanged.
+    const full = Array.from({ length: MAX_PAUSES }, (_, i) => ({
+      at: i,
+      reason: 'manual',
+      pausedAt: '2026-12-06T02:00:00.000Z',
+      resumedAt: '2026-12-06T02:01:00.000Z',
+      resumeTo: 'recording',
+      ...(i === MAX_PAUSES - 1 ? { id: 'lastentry1' } : {}),
+    }));
+    const lastAt = MAX_PAUSES - 1;
+    const foldPause = withPause(full, { at: 500, reason: 'muted', pausedAt: '2026-12-06T05:00:00.000Z', resumeTo: 'roll_call', id: 'newpause01' });
+    const fp = foldPause.at(-1);
+    check(
+      'past the cap, a pause at a different position folds in with no wall times: "Recording paused here" (R8)',
+      foldPause.length === MAX_PAUSES &&
+        JSON.stringify(fp) === JSON.stringify({ at: lastAt, reason: 'muted', resumeTo: 'roll_call', id: 'lastentry1' }) &&
+        gapRow(fp) === 'Recording paused here',
+      JSON.stringify(fp),
+    );
+    const foldReported = withPause(full, {
+      at: 500, reason: 'stalled', pausedAt: '2026-12-06T05:00:00.000Z', resumedAt: '2026-12-06T05:30:00.000Z', resumeTo: 'recording',
+    }).at(-1);
+    check(
+      'past the cap, a reported pause (already resumed) folds in with no wall times either (R8)',
+      !('pausedAt' in foldReported) && !('resumedAt' in foldReported) && foldReported.at === lastAt && foldReported.reason === 'stalled' &&
+        gapRow(foldReported) === 'Recording paused here' &&
+        !/minute/.test(gapPromptLine(foldReported)),
+      `${JSON.stringify(foldReported)} / ${gapPromptLine(foldReported)}`,
+    );
+    const stamped = { ...fp, resumedAt: '2026-12-06T05:45:00.000Z' };
+    check(
+      'and once resumed it still reads "Recording paused here", and stays a gap in the transcript (R8)',
+      gapRow(stamped) === 'Recording paused here' &&
+        gapsIn({ pauses: [...foldPause.slice(0, -1), stamped], durationSeconds: 600 }).at(-1).at === lastAt &&
+        gapsIn({ pauses: foldPause, durationSeconds: 600 }).at(-1).at === lastAt,
+    );
+    const sameAtAtCap = withPause(full, { at: lastAt, reason: 'ended', pausedAt: '2026-12-06T05:00:00.000Z', resumedAt: '2026-12-06T05:10:00.000Z', resumeTo: 'recording' }).at(-1);
+    check(
+      'at the cap, a pause at the same position is still R4\'s merge: first pausedAt kept, new resumedAt (R8)',
+      sameAtAtCap.pausedAt === '2026-12-06T02:00:00.000Z' && sameAtAtCap.resumedAt === '2026-12-06T05:10:00.000Z' && sameAtAtCap.reason === 'ended',
+      JSON.stringify(sameAtAtCap),
+    );
+    const belowCap = withPause(full.slice(0, 3), { at: 2, reason: 'ended', pausedAt: '2026-12-06T05:00:00.000Z', resumedAt: '2026-12-06T05:10:00.000Z', resumeTo: 'recording' }).at(-1);
+    check(
+      'below the cap, a same-position merge keeps its wall times as before (R8)',
+      belowCap.pausedAt === '2026-12-06T02:00:00.000Z' && belowCap.resumedAt === '2026-12-06T05:10:00.000Z',
+      JSON.stringify(belowCap),
+    );
   }
 
   // R3: the pause sent with a resume, checked and clamped.

@@ -69,16 +69,22 @@ export function hasPause(pauses: Pause[] | undefined, id: string | undefined): b
  * takes the new reason, the new phase to return to, and the new entry's
  * resume time, which for a pause still running is none. An entry with no id
  * takes the new one's, so a later report of the new pause is still known.
+ *
+ * Past the cap the new pause is at a later position, with recorded audio
+ * between the two. Wall times from the first pause to the second's resume
+ * would count that audio as lost, so the entry keeps neither and reads
+ * "Recording paused here".
  */
 export function withPause(pauses: Pause[] | undefined, entry: Pause): Pause[] {
   const list = [...(pauses ?? [])];
   const last = list.at(-1);
   if (!last || (last.at !== entry.at && list.length < MAX_PAUSES)) return [...list, entry];
+  const sameAt = last.at === entry.at;
   const merged: Pause = {
     ...last,
     reason: entry.reason,
-    pausedAt: last.pausedAt ?? entry.pausedAt,
-    resumedAt: entry.resumedAt,
+    pausedAt: sameAt ? (last.pausedAt ?? entry.pausedAt) : undefined,
+    resumedAt: sameAt ? entry.resumedAt : undefined,
     resumeTo: entry.resumeTo,
     id: last.id ?? entry.id,
   };
