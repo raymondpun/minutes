@@ -27,6 +27,66 @@ export function pauseReason(value: unknown): PauseReason {
   return PAUSE_REASONS.find((reason) => reason === value) ?? 'manual';
 }
 
+/**
+ * Most entries a meeting's pauses keep. Every pause request can add one, and
+ * a meeting's record is read and written whole on every change, so without a
+ * cap anyone who can reach the meeting could grow it without end. Past the
+ * cap a pause folds into the last entry: it is never refused, because a
+ * refused pause would leave a real recording running.
+ */
+export const MAX_PAUSES = 200;
+
+/** Most gap lines the minutes are drafted with; the rest are counted in one line. */
+export const PROMPT_GAP_LINES = 50;
+
+/**
+ * `pauses` with `entry` added. When no audio was recorded since the last
+ * entry (the same `at`), or the list is full, the last entry is reused
+ * instead: it keeps its position and the time it first paused at, and takes
+ * the new reason, the new phase to return to, and the new entry's resume
+ * time, which for a pause still running is none.
+ */
+export function withPause(pauses: Pause[] | undefined, entry: Pause): Pause[] {
+  const list = [...(pauses ?? [])];
+  const last = list.at(-1);
+  if (!last || (last.at !== entry.at && list.length < MAX_PAUSES)) return [...list, entry];
+  const merged: Pause = {
+    ...last,
+    reason: entry.reason,
+    pausedAt: last.pausedAt ?? entry.pausedAt,
+    resumedAt: entry.resumedAt,
+    resumeTo: entry.resumeTo,
+  };
+  // Absent rather than undefined, as on a fresh entry.
+  for (const key of ['reason', 'pausedAt', 'resumedAt', 'resumeTo'] as const) {
+    if (merged[key] === undefined) delete merged[key];
+  }
+  return [...list.slice(0, -1), merged];
+}
+
+/**
+ * A pause the client made but the server never heard of, sent with the
+ * resume as `{ reason, pausedAt }`. The reason is checked as a pause
+ * request's is. The time comes from the phone's clock, so it is kept within
+ * what the server knows: not after now, and not before the meeting was
+ * created; an unreadable time is now. It is stored as the server's own ISO
+ * string, never as the text that came in. Null when there is no pause object.
+ */
+export function reportedPause(
+  value: unknown,
+  createdAt: string | undefined,
+  now: Date,
+): { reason: PauseReason; pausedAt: string } | null {
+  if (typeof value !== 'object' || value === null || Array.isArray(value)) return null;
+  const { reason, pausedAt } = value as { reason?: unknown; pausedAt?: unknown };
+  const latest = now.getTime();
+  const parsed = typeof pausedAt === 'string' ? Date.parse(pausedAt) : NaN;
+  let at = Number.isFinite(parsed) ? Math.min(parsed, latest) : latest;
+  const created = typeof createdAt === 'string' ? Date.parse(createdAt) : NaN;
+  if (Number.isFinite(created) && created <= latest) at = Math.max(at, created);
+  return { reason: pauseReason(reason), pausedAt: new Date(at).toISOString() };
+}
+
 /** Why nothing was recorded, in words, for a pause stored with `reason`. */
 export function pauseCause(reason: PauseReason | undefined): string {
   switch (reason) {

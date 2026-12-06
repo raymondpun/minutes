@@ -167,8 +167,17 @@ try {
   check('resume when already recording: 200, nothing changed', again.status === 200 && again.meta.status === 'recording' && JSON.stringify(again.meta.pauses) === JSON.stringify(resumed.pauses), `${again.status} ${JSON.stringify(again.meta.pauses)}`);
   const muted = await post('pause', { reason: 'muted' });
   check('a pause with a reason stores it', muted.status === 200 && muted.meta.pauses.at(-1)?.reason === 'muted', JSON.stringify(muted.meta.pauses.at(-1)));
+  check(
+    'with no audio since the last pause, the pause reuses its entry: first pausedAt kept, resumedAt cleared (R4)',
+    muted.meta.pauses.length === 1 &&
+      muted.meta.pauses[0].at === first.at &&
+      muted.meta.pauses[0].pausedAt === first.pausedAt &&
+      !('resumedAt' in muted.meta.pauses[0]) &&
+      muted.meta.pauses[0].resumeTo === 'recording',
+    JSON.stringify(muted.meta.pauses),
+  );
   const twice = await post('pause', { reason: 'stalled' });
-  check('pause when already paused: 200, no new entry, the first reason kept', twice.status === 200 && twice.meta.status === 'paused' && twice.meta.pauses.length === 2 && twice.meta.pauses.at(-1).reason === 'muted', `${twice.status} ${JSON.stringify(twice.meta.pauses)}`);
+  check('pause when already paused: 200, no new entry, the first reason kept', twice.status === 200 && twice.meta.status === 'paused' && JSON.stringify(twice.meta.pauses) === JSON.stringify(muted.meta.pauses) && twice.meta.pauses.at(-1).reason === 'muted', `${twice.status} ${JSON.stringify(twice.meta.pauses)}`);
   await post('resume');
   for (const bad of ['<script>', 123, null, 'hidden']) {
     const r = await post('pause', { reason: bad });
@@ -179,6 +188,139 @@ try {
   const notJsonMeta = await notJson.json();
   check('a body that is not JSON is manual', notJson.status === 200 && notJsonMeta.pauses.at(-1)?.reason === 'manual', `${notJson.status} ${JSON.stringify(notJsonMeta.pauses?.at(-1))}`);
   await post('resume');
+
+  // R3: a pause the phone made but the server never heard of, sent with the
+  // resume. Audio is added between them so each is its own entry.
+  {
+    // A meeting of its own, so the audio added here changes nothing later.
+    const r3 = await (await fetch(`${BASE}/api/meetings`, {
+      method: 'POST',
+      headers: { 'Content-Type': 'application/json' },
+      body: JSON.stringify({ title: 'Reported pauses' }),
+    })).json();
+    const post = async (route, body) => {
+      const r = await fetch(`${BASE}/api/meetings/${r3.id}/${route}`, {
+        method: 'POST',
+        ...(body === undefined ? {} : { headers: { 'Content-Type': 'application/json' }, body: JSON.stringify(body) }),
+      });
+      return { status: r.status, meta: await r.json() };
+    };
+    await post('start');
+    await post('roll-call-done');
+    const pcm = path.join(DATA, 'meetings', r3.id, 'audio.pcm');
+    fs.writeFileSync(pcm, Buffer.alloc(3 * 32_000));
+    const addAudio = (seconds) => fs.appendFileSync(pcm, Buffer.alloc(seconds * 32_000));
+    const createdMs = Date.parse(r3.createdAt);
+    const iso = (ms) => new Date(ms).toISOString();
+    const keys = (p) => Object.keys(p ?? {}).sort().join();
+
+    const start = (await post('resume')).meta;
+    addAudio(1);
+    // The phone's own clock, written with an offset: stored as the server's
+    // ISO string. A moment after the meeting was created, and before now.
+    await sleep(30);
+    const sentAt = createdMs + 10;
+    const plus8 = new Date(sentAt + 8 * 3_600_000).toISOString().replace('Z', '+08:00');
+    const t0 = Date.now();
+    const one = await post('resume', { pause: { reason: 'muted', pausedAt: plus8 } });
+    const t1 = Date.now();
+    const added = one.meta.pauses?.at(-1);
+    check(
+      'resume while recording, with a pause: 200, appended as paused and already resumed (R3)',
+      one.status === 200 &&
+        one.meta.status === 'recording' &&
+        one.meta.pauses.length === start.pauses.length + 1 &&
+        added.at === 4 &&
+        added.reason === 'muted' &&
+        added.pausedAt === iso(sentAt) &&
+        Date.parse(added.resumedAt) >= t0 - 5 && Date.parse(added.resumedAt) <= t1 + 5 &&
+        added.resumeTo === 'recording' &&
+        keys(added) === 'at,pausedAt,reason,resumeTo,resumedAt',
+      `${one.status} ${JSON.stringify(added)}`,
+    );
+    check(
+      'and its row says how long, with no clock times',
+      /^Not recorded for about \d+ min — the microphone was taken, probably by a call$/.test(
+        (await import('../dist/pauses.js')).gapRow(added),
+      ),
+    );
+
+    const same = await post('resume', { pause: { reason: 'stalled', pausedAt: iso(createdMs + 200) } });
+    const merged = same.meta.pauses?.at(-1);
+    check(
+      'with no audio since, the reported pause gives the last entry the new resumedAt: first pausedAt kept (R4)',
+      same.status === 200 &&
+        same.meta.pauses.length === one.meta.pauses.length &&
+        merged.at === 4 &&
+        merged.reason === 'stalled' &&
+        merged.pausedAt === iso(sentAt) &&
+        Date.parse(merged.resumedAt) >= Date.parse(added.resumedAt),
+      JSON.stringify(merged),
+    );
+
+    addAudio(1);
+    const bad = await post('resume', { pause: { reason: '<script>', pausedAt: iso(createdMs + 300) } });
+    check(
+      'an invalid reason in it is stored as manual',
+      bad.status === 200 && bad.meta.pauses.at(-1).at === 5 && bad.meta.pauses.at(-1).reason === 'manual',
+      JSON.stringify(bad.meta.pauses.at(-1)),
+    );
+
+    addAudio(1);
+    const f0 = Date.now();
+    const future = await post('resume', { pause: { reason: 'muted', pausedAt: '2099-01-01T00:00:00Z' } });
+    const f1 = Date.now();
+    const fp = future.meta.pauses.at(-1);
+    check(
+      'a pausedAt after now is clamped to now',
+      future.status === 200 && fp.at === 6 && Date.parse(fp.pausedAt) >= f0 - 5 && Date.parse(fp.pausedAt) <= f1 + 5,
+      JSON.stringify(fp),
+    );
+
+    addAudio(1);
+    const early = await post('resume', { pause: { reason: 'muted', pausedAt: '2020-01-01T00:00:00Z' } });
+    check(
+      'a pausedAt before the meeting was created is clamped to its creation',
+      early.status === 200 && early.meta.pauses.at(-1).at === 7 && early.meta.pauses.at(-1).pausedAt === iso(createdMs),
+      JSON.stringify(early.meta.pauses.at(-1)),
+    );
+
+    addAudio(1);
+    const u0 = Date.now();
+    const garbled = await post('resume', { pause: { reason: 'ended', pausedAt: 'yesterday<script>' } });
+    const u1 = Date.now();
+    const gp = garbled.meta.pauses.at(-1);
+    check(
+      'an unreadable pausedAt is now, and never stored as sent',
+      garbled.status === 200 && gp.at === 8 && gp.reason === 'ended' && Date.parse(gp.pausedAt) >= u0 - 5 && Date.parse(gp.pausedAt) <= u1 + 5,
+      JSON.stringify(gp),
+    );
+
+    addAudio(1);
+    const before = garbled.meta.pauses;
+    let unchanged = true;
+    for (const body of [{}, { pause: null }, { pause: 'muted' }, { pause: ['muted'] }, { pause: 3 }]) {
+      const r = await post('resume', body);
+      unchanged &&= r.status === 200 && r.meta.status === 'recording' && JSON.stringify(r.meta.pauses) === JSON.stringify(before);
+    }
+    check('with no pause object in the body, resume while recording changes nothing', unchanged);
+
+    // A meeting the server knows is paused: the pause in the body is ignored.
+    const paused2 = await post('pause', { reason: 'muted' });
+    const resumed2 = await post('resume', { pause: { reason: 'stalled', pausedAt: iso(createdMs + 400) } });
+    const last2 = resumed2.meta.pauses.at(-1);
+    check(
+      'resume while paused ignores a pause in the body: only resumedAt is added',
+      resumed2.status === 200 &&
+        resumed2.meta.status === 'recording' &&
+        resumed2.meta.pauses.length === paused2.meta.pauses.length &&
+        last2.reason === 'muted' &&
+        last2.pausedAt === paused2.meta.pauses.at(-1).pausedAt &&
+        !Number.isNaN(Date.parse(last2.resumedAt)),
+      JSON.stringify(last2),
+    );
+    await fetch(`${BASE}/api/meetings/${r3.id}`, { method: 'DELETE' });
+  }
 
   // A pause in the roll call returns to it, and the roll call still ends.
   const rc = await (await fetch(`${BASE}/api/meetings`, {
@@ -195,6 +337,13 @@ try {
   };
   const early = await rcPost('pause');
   check('pause before recording starts is refused', early.status === 409, `${early.status}`);
+  const earlyResume = await rcPost('resume', { pause: { reason: 'muted', pausedAt: new Date().toISOString() } });
+  const rcSetup = await (await fetch(`${BASE}/api/meetings/${rc.id}`)).json();
+  check(
+    'resume with a pause before recording starts is refused, and records nothing',
+    earlyResume.status === 409 && rcSetup.meta.pauses.length === 0,
+    `${earlyResume.status} ${JSON.stringify(rcSetup.meta.pauses)}`,
+  );
   await rcPost('start');
   const rcPaused = await rcPost('pause', { reason: 'interrupted' });
   check('a pause in the roll call remembers it', rcPaused.meta.status === 'paused' && rcPaused.meta.pauses.at(-1)?.resumeTo === 'roll_call', JSON.stringify(rcPaused.meta.pauses));
@@ -223,6 +372,77 @@ try {
       txtLines.length === 3,
     JSON.stringify(txtLines),
   );
+  // A pause reported with the resume during the roll call returns to it.
+  {
+    const rc2 = await (await fetch(`${BASE}/api/meetings`, {
+      method: 'POST',
+      headers: { 'Content-Type': 'application/json' },
+      body: JSON.stringify({ title: 'Roll call reported pause' }),
+    })).json();
+    await fetch(`${BASE}/api/meetings/${rc2.id}/start`, { method: 'POST' });
+    const r = await fetch(`${BASE}/api/meetings/${rc2.id}/resume`, {
+      method: 'POST',
+      headers: { 'Content-Type': 'application/json' },
+      body: JSON.stringify({ pause: { reason: 'interrupted', pausedAt: rc2.createdAt } }),
+    });
+    const m = await r.json();
+    check(
+      'resume in the roll call, with a pause: recorded with resumeTo roll_call, and still in the roll call (R3)',
+      r.status === 200 && m.status === 'roll_call' && m.pauses.length === 1 && m.pauses[0].resumeTo === 'roll_call' && m.pauses[0].reason === 'interrupted' && m.pauses[0].pausedAt === rc2.createdAt,
+      `${r.status} ${m.status} ${JSON.stringify(m.pauses)}`,
+    );
+    await fetch(`${BASE}/api/meetings/${rc2.id}`, { method: 'DELETE' });
+  }
+
+  // R4: a record at the cap stays at it, through both routes, and pausing
+  // still works.
+  {
+    const CAP = '2026-08-03-pausecap';
+    fs.mkdirSync(path.join(DATA, 'meetings', CAP), { recursive: true });
+    const full = Array.from({ length: 200 }, (_, i) => ({
+      at: i * 0.5, reason: 'manual', pausedAt: '2026-08-03T09:00:00.000Z', resumedAt: '2026-08-03T09:01:00.000Z', resumeTo: 'recording',
+    }));
+    fs.writeFileSync(
+      path.join(DATA, 'meetings', CAP, 'meta.json'),
+      JSON.stringify({
+        id: CAP, title: 'Cap', body: '', location: '', date: '2026-08-03', status: 'recording',
+        createdAt: '2026-08-03T08:00:00.000Z', startedAt: '08:00', expectedAttendees: [], apologies: [], agenda: [],
+        pauses: full,
+      }),
+    );
+    fs.writeFileSync(path.join(DATA, 'meetings', CAP, 'audio.pcm'), Buffer.alloc(110 * 32_000));
+    const capPost = async (route, body) => {
+      const r = await fetch(`${BASE}/api/meetings/${CAP}/${route}`, {
+        method: 'POST',
+        ...(body === undefined ? {} : { headers: { 'Content-Type': 'application/json' }, body: JSON.stringify(body) }),
+      });
+      return { status: r.status, meta: await r.json() };
+    };
+    const capPaused = await capPost('pause', { reason: 'muted' });
+    const capLast = capPaused.meta.pauses?.at(-1);
+    check(
+      'at 200 pauses a new pause is not refused: it folds into the last entry (R4)',
+      capPaused.status === 200 &&
+        capPaused.meta.status === 'paused' &&
+        capPaused.meta.pauses.length === 200 &&
+        capLast.at === 99.5 &&
+        capLast.reason === 'muted' &&
+        capLast.pausedAt === '2026-08-03T09:00:00.000Z' &&
+        !('resumedAt' in capLast),
+      `${capPaused.status} ${capPaused.meta.pauses?.length} ${JSON.stringify(capLast)}`,
+    );
+    const capResumed = await capPost('resume');
+    fs.appendFileSync(path.join(DATA, 'meetings', CAP, 'audio.pcm'), Buffer.alloc(32_000));
+    const capReported = await capPost('resume', { pause: { reason: 'stalled', pausedAt: new Date().toISOString() } });
+    check(
+      'and a pause reported with a resume folds too',
+      capResumed.status === 200 && capResumed.meta.status === 'recording' &&
+        capReported.status === 200 && capReported.meta.pauses.length === 200 && capReported.meta.pauses.at(-1).reason === 'stalled',
+      `${capReported.status} ${capReported.meta.pauses?.length} ${JSON.stringify(capReported.meta.pauses?.at(-1))}`,
+    );
+    await fetch(`${BASE}/api/meetings/${CAP}`, { method: 'DELETE' });
+  }
+
   const rcGone = await fetch(`${BASE}/api/meetings/${rc.id}`, { method: 'DELETE' });
   check('(the roll-call meeting is deleted)', rcGone.ok, `${rcGone.status}`);
 

@@ -30,7 +30,15 @@ import { createLiveSession } from './live-session.js';
 import { flushLedger, meetingUsage, monthUsage, SpendLimitError } from './spend.js';
 import { registerUploadRoutes, UPLOAD_GONE } from './upload.js';
 import { deleteMeeting, STOPPED_FOR_DELETE } from './meeting-delete.js';
-import { gapRow, gapsIn, linesWithGaps, pauseReason, recordingClock } from './pauses.js';
+import {
+  gapRow,
+  gapsIn,
+  linesWithGaps,
+  pauseReason,
+  recordingClock,
+  reportedPause,
+  withPause,
+} from './pauses.js';
 import type {
   FailedReason,
   FailedStage,
@@ -284,18 +292,42 @@ app.post(
         // itself and mark where it ended.
         resumeTo: meta.status === 'roll_call' ? 'roll_call' : 'recording',
       };
-      return { status: 'paused', pauses: [...(meta.pauses ?? []), pause] };
+      // A second pause with no audio since reuses the entry, and the list is
+      // capped (withPause).
+      return { status: 'paused', pauses: withPause(meta.pauses, pause) };
     });
     res.json(updated);
   }),
 );
 
-/** Back to the phase the pause left. Safe to repeat, like pause. */
+/**
+ * Back to the phase the pause left. Safe to repeat, like pause.
+ *
+ * The body may carry `{ pause: { reason, pausedAt } }`: a pause the phone made
+ * whose request never got through (no signal while a call held the line, say).
+ * When the meeting is still recording, that pause is recorded now, already
+ * resumed, so the gap still shows in the transcript. A meeting that is paused
+ * already knows its pause, and the body is ignored.
+ */
 app.post(
   '/api/meetings/:id/resume',
   wrap(async (req, res) => {
-    const updated = await store.updateMeta(req.params.id!, (meta) => {
-      if (meta.status === 'recording' || meta.status === 'roll_call') return null;
+    const id = req.params.id!;
+    const body = (req.body ?? {}) as { pause?: unknown };
+    const updated = await store.updateMeta(id, async (meta) => {
+      if (meta.status === 'recording' || meta.status === 'roll_call') {
+        const now = new Date();
+        const missed = reportedPause(body.pause, meta.createdAt, now);
+        if (!missed) return null;
+        const pause: Pause = {
+          at: await store.recordedSeconds(id),
+          reason: missed.reason,
+          pausedAt: missed.pausedAt,
+          resumedAt: now.toISOString(),
+          resumeTo: meta.status,
+        };
+        return { pauses: withPause(meta.pauses, pause) };
+      }
       requireStatus(meta, 'resume', ['paused']);
       const pauses = [...(meta.pauses ?? [])];
       const last = pauses.at(-1);
