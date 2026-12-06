@@ -19,6 +19,8 @@ import net from 'node:net';
 import os from 'node:os';
 import path from 'node:path';
 import { Readable, Writable } from 'node:stream';
+import v8 from 'node:v8';
+import vm from 'node:vm';
 
 // Assigned, not defaulted: nothing here may run against a real project.
 process.env.GOOGLE_CLOUD_PROJECT = 'spend-test';
@@ -2379,6 +2381,198 @@ try {
     check('a new connection is told again', fresh === 'month', fresh || 'none');
     three.ws.close();
     resetLimits();
+  }
+
+  /* ------------------------------------------------- live text in an outage --- */
+
+  section('9b. Live text during a model or network outage (#22)');
+  {
+    const { createLiveSession } = await import('../dist/live-session.js');
+    const { bytesPerSecond } = await import('../dist/config.js');
+    const MB = (bytes) => `${(bytes / 1e6).toFixed(1)} MB`;
+    const mins = (ms) => `${(ms / 60_000).toFixed(1)} min`;
+    /** What fetch throws: the reason is a code on its cause. */
+    const fetchFailed = (code, message) =>
+      new TypeError('fetch failed', { cause: Object.assign(new Error(message), { code }) });
+    const headersTimeout = () => fetchFailed('UND_ERR_HEADERS_TIMEOUT', 'Headers Timeout Error');
+    const connectTimeout = () => fetchFailed('UND_ERR_CONNECT_TIMEOUT', 'Connect Timeout Error');
+
+    /**
+     * Meeting time in virtual milliseconds. A model call that fails after a
+     * while, and callVertex's 2s/4s/8s backoffs, wait on this clock; each
+     * second of audio handed to the live session moves it on. An hour of
+     * meeting runs in a few seconds, with chunks arriving at their real rate.
+     */
+    function virtualClock() {
+      let now = 0;
+      const timers = [];
+      return {
+        now: () => now,
+        after: (ms) => new Promise((fire) => timers.push({ at: now + ms, fire })),
+        waiting: () => timers.length,
+        /** Fire every timer due by `t`, in order, letting what each one starts run first. */
+        async runTo(t, settle) {
+          for (;;) {
+            await settle();
+            timers.sort((a, b) => a.at - b.at);
+            if (timers.length === 0 || timers[0].at > t) break;
+            const next = timers.shift();
+            now = next.at;
+            next.fire();
+          }
+          now = Math.max(now, t);
+        },
+      };
+    }
+
+    /** A full collection, so what is still referenced can be measured. */
+    v8.setFlagsFromString('--expose-gc');
+    const gc = vm.runInNewContext('gc');
+    const buffersHeld = () => {
+      gc();
+      return process.memoryUsage().arrayBuffers;
+    };
+
+    /**
+     * A meeting of `seconds` with every live call failing `failAfterMs` after
+     * it is sent, then ended as the websocket closing ends it. Returns the most
+     * memory held in buffers in each half of the meeting, measured each minute
+     * after a collection, and how long after the end idle() resolved.
+     */
+    async function outage({ failAfterMs, error, seconds }) {
+      const clock = virtualClock();
+      useLedger(memStorage());
+      const n0 = requests.length;
+      sdk = (req) => {
+        // The test's own list of requests must not hold the audio.
+        req.contents = [];
+        return clock.after(failAfterMs).then(() => {
+          throw error();
+        });
+      };
+      onBackoff = (ms) => clock.after(ms);
+      const live = createLiveSession({ meetingId: '2026-12-06-outage01', send: () => {}, rollCall: false });
+      /** Whether the live session had nothing left to do, as of the last chunk queued. */
+      let probe = null;
+      /** Until the live steps are waiting on the clock, or have nothing left to do. */
+      const settle = async () => {
+        if (!probe) {
+          const p = { quiet: false };
+          probe = p;
+          void live.idle().then(() => (p.quiet = true));
+        }
+        for (let i = 0; i < 20_000; i++) {
+          if (clock.waiting() > 0) return;
+          if (probe.quiet) return void (probe = null);
+          await (i < 500 ? new Promise((r) => setImmediate(r)) : sleep(1));
+        }
+        throw new Error('the live steps neither finished nor waited on the clock');
+      };
+      const baseline = buffersHeld();
+      /** The most held in the first half of the meeting, and in the second. */
+      const peak = [0, 0];
+      try {
+        for (let s = 1; s <= seconds; s++) {
+          const before = live.chunkIndex;
+          live.hold(Buffer.alloc(bytesPerSecond));
+          live.reached(s);
+          if (live.chunkIndex > before) probe = null;
+          await clock.runTo(s * 1000, settle);
+          if (s % 60 === 59) {
+            const half = s <= seconds / 2 ? 0 : 1;
+            peak[half] = Math.max(peak[half], buffersHeld() - baseline);
+          }
+        }
+        // The end of the meeting, as the websocket closing does it.
+        live.discardPending();
+        const endedAt = clock.now();
+        const callsBeforeEnd = requests.length;
+        let idleAt = null;
+        void live.idle().then(() => (idleAt = clock.now()));
+        while (idleAt === null && clock.now() < endedAt + 24 * 3_600_000) {
+          await clock.runTo(clock.now() + 60_000, settle);
+          await new Promise((r) => setImmediate(r));
+        }
+        return {
+          peak,
+          chunks: live.chunkIndex,
+          calls: requests.length - n0,
+          callsAfterEnd: requests.length - callsBeforeEnd,
+          idleAfterEnd: idleAt === null ? Infinity : idleAt - endedAt,
+        };
+      } finally {
+        sdk = null;
+        onBackoff = null;
+        spend.__setLedgerForTests(L);
+      }
+    }
+
+    // Google takes the request and never answers. fetch gives up after
+    // undici's five minutes without headers, which callVertex does not retry.
+    const hang = await outage({ failAfterMs: 300_000, error: headersTimeout, seconds: 3_600 });
+    // Bounded: no more held in the second half hour than in the first, give
+    // or take one 60s chunk, and never more than about eight minutes of audio.
+    const [firstHalf, secondHalf] = hang.peak;
+    check(
+      'an hour of live calls that hang until fetch gives up: the audio held does not grow with the outage',
+      secondHalf <= firstHalf + 60 * bytesPerSecond && Math.max(firstHalf, secondHalf) < 16e6,
+      `${hang.chunks} chunks, ${hang.calls - hang.callsAfterEnd} calls during the meeting; ` +
+        `at most ${MB(firstHalf)} of buffers held in the first half hour, ${MB(secondHalf)} in the second`,
+    );
+    check(
+      'and at the end, idle() waits no longer than the one call in flight (5 min), not for the backlog',
+      hang.idleAfterEnd <= 300_000,
+      `idle() resolved ${mins(hang.idleAfterEnd)} after the end, after ${hang.callsAfterEnd} more calls`,
+    );
+
+    // Through the websocket: a meeting whose live calls hang, then the socket
+    // closes. Nobody is left to read live text.
+    const acks = (events) => events.filter((e) => e.type === 'chunk_ack').length;
+    const M = (await api(base, 'POST', '/api/meetings', { title: 'ws' })).body.id;
+    await api(base, 'POST', `/api/meetings/${M}/start`);
+    await api(base, 'POST', `/api/meetings/${M}/roll-call-done`);
+    const hung = [];
+    sdk = () => {
+      const call = deferred();
+      hung.push(call);
+      return call.promise;
+    };
+    const ws = new WebSocket(`ws://127.0.0.1:${new URL(base).port}/ws?meeting=${M}`);
+    const events = [];
+    ws.on('message', (d) => events.push(JSON.parse(d.toString())));
+    ws.on('error', () => {});
+    const closed = new Promise((resolve) => ws.on('close', resolve));
+    await new Promise((resolve) => ws.on('open', resolve));
+    await until(() => events.some((e) => e.type === 'ready'));
+    // Ten minutes, a second at a time, each acknowledged before the next.
+    for (let i = 1; i <= 600; i++) {
+      ws.send(ONE_SECOND);
+      const end = Date.now() + 2_000;
+      while (acks(events) < i && Date.now() < end) await sleep(1);
+    }
+    const startedWhileOpen = hung.length;
+    /** Live chunks made by the last second, the first of them in flight. */
+    const made = events.filter((e) => e.type === 'chunk_ack').at(-1)?.index ?? 0;
+    ws.close();
+    await closed;
+    await sleep(50);
+    // The outage goes on: the call in flight, and every one after it, fails
+    // to connect.
+    const atClose = requests.length;
+    sdk = () => {
+      throw connectTimeout();
+    };
+    for (const call of hung) call.reject(connectTimeout());
+    await until(() => requests.length - atClose >= MAX_ATTEMPTS * made - startedWhileOpen, 3_000);
+    await sleep(100);
+    const afterClose = requests.length - atClose;
+    sdk = null;
+    check(
+      'when the socket closes, the live chunks still waiting are dropped: at most the call in flight retries',
+      afterClose <= MAX_ATTEMPTS - 1,
+      `${afterClose} live call(s) after the close: ${made} chunks made, ${startedWhileOpen} call started ` +
+        `while open, the rest queued behind it; up to ${MAX_ATTEMPTS} attempts each`,
+    );
   }
 
   /* ----------------------------------------------- bucket and cold starts --- */
